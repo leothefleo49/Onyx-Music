@@ -256,5 +256,46 @@ class ScrobbleImportExportTest {
 
         val ytVideo = result.events.first { it.sourceAppName == "YouTube" }
         assertEquals(ScrobbleMediaCategory.VIDEO, ytVideo.mediaCategory)
+        assertEquals("com.google.android.apps.youtube.music.takeout", ytMusicSong.sourcePackage)
+        assertEquals("com.google.android.youtube.takeout", ytVideo.sourcePackage)
+    }
+
+    @Test
+    fun `streaming JSON array parser handles unfiltered YouTube plus Shorts plus YT Music cleanly`() {
+        val json = """
+            [
+              {
+                "header": "YouTube Music",
+                "title": "Watched Nikes",
+                "titleUrl": "https://music.youtube.com/watch?v=11111111111",
+                "subtitles": [{"name": "Frank Ocean - Topic"}],
+                "time": "2024-05-01T12:00:00Z"
+              },
+              {
+                "header": "YouTube",
+                "title": "Watched Funny Cat Moment",
+                "titleUrl": "https://www.youtube.com/shorts/22222222222",
+                "subtitles": [{"name": "Frank Ocean"}],
+                "time": "2024-05-01T12:02:00Z"
+              },
+              {
+                "header": "YouTube",
+                "title": "Watched Kendrick Lamar - Not Like Us (Official Music Video)",
+                "titleUrl": "https://www.youtube.com/watch?v=33333333333",
+                "subtitles": [{"name": "Kendrick Lamar"}],
+                "time": "2024-05-01T12:10:00Z"
+              }
+            ]
+        """.trimIndent()
+        val res = ScrobbleImportExport.importFromStream(
+            java.io.ByteArrayInputStream(json.toByteArray(Charsets.UTF_8)),
+            fileNameHint = "watch-history.json",
+        )
+        assertEquals(3, res.events.size)
+        val musicEvents = res.events.filter { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
+        val videoEvents = res.events.filter { !ScrobbleMediaCategory.isMusic(it.mediaCategory) }
+        assertEquals(2, musicEvents.size)
+        assertEquals(1, videoEvents.size)
+        assertTrue(videoEvents.first().title.contains("Funny Cat"))
     }
 }

@@ -1,0 +1,482 @@
+package com.lastwave.app.data.scrobble
+
+import java.util.Calendar
+import java.util.Locale
+import kotlin.math.abs
+
+/**
+ * User-selectable scope for duplicate listening history cleanup.
+ *
+ * All modes preserve legitimate consecutive/back-to-back replays of the same song.
+ */
+enum class DedupScope(
+    val title: String,
+    val subtitle: String,
+) {
+    CROSS_SOURCE_ONLY(
+        title = "Cross-Source Doubles Only (Safest)",
+        subtitle = "Only merges plays logged twice by two different apps/syncs (e.g., Onyx + Last.fm or YT Music History). Never touches single-source replays.",
+    ),
+    ONYX_ERA_ONLY(
+        title = "Since Onyx Installed Only",
+        subtitle = "Only cleans duplicates on or after your earliest Onyx Music play — leaves all older pre-Onyx history 100% untouched.",
+    ),
+    ALL_SAFE_OVERLAPS(
+        title = "Cross-Source + Rapid Glitch Doubles",
+        subtitle = "Merges cross-source doubles plus impossible <30s double-fire glitches while keeping all real back-to-back replays.",
+    ),
+}
+
+data class DuplicateMatchPreview(
+    val keep: ScrobbleEventEntity,
+    val remove: ScrobbleEventEntity,
+    val reason: String,
+)
+
+data class DedupPlan(
+    val scope: DedupScope,
+    val matches: List<DuplicateMatchPreview>,
+    val idsToDelete: List<Long>,
+    val updatedWinners: List<ScrobbleEventEntity>,
+    val pairBreakdown: Map<String, Int>,
+    val onyxEraStartMs: Long?,
+) {
+    val duplicateCount: Int get() = idsToDelete.size
+}
+
+/**
+ * Pure-Kotlin, 1-to-1 origin-aware scrobble deduplication engine.
+ *
+ * Key safety guarantees:
+ *  1. Same-origin events (e.g. two Last.fm scrobbles from 2022 played back-to-back)
+ *     are NEVER merged unless they are physically impossible rapid glitches (< 30s apart)
+ *     and same-origin glitch cleanup is enabled.
+ *  2. Cross-origin events (e.g. Onyx + Last.fm, Spotify + Last.fm, YT Takeout + Last.fm)
+ *     use closest-pair 1-to-1 matching per origin so playing a song twice in a row on BOTH
+ *     Onyx and Last.fm (4 raw rows) cleanly reduces to EXACTLY 2 plays — never 1!
+ *  3. Recognizes both tagged `YouTube Music History` (`FEmusic_history`) synthetic rows AND
+ *     legacy v1.2.x synthetic `YouTube Music` bucket rows (`HH:MM:00.000` with `MM % 4 == 0`).
+ */
+object ScrobbleDeduplicator {
+
+    const val SAME_ORIGIN_GLITCH_MS = 30_000L
+    const val CROSS_ORIGIN_ALIGN_TOLERANCE_MS = 120_000L
+    const val SYNTHETIC_YT_DAY_TOLERANCE = 1L
+    const val SYNTHETIC_YT_SELF_WINDOW_DAYS = 7L
+
+    private const val DAY_MS = 86_400_000L
+
+    fun originBucketOf(event: ScrobbleEventEntity, ownPackage: String): String {
+        val pkg = event.sourcePackage.trim().lowercase(Locale.ROOT)
+        val ownLower = ownPackage.trim().lowercase(Locale.ROOT)
+        if (pkg == ownLower || pkg == "com.leothefleo49.onyxmusic" || pkg == "com.lastwave.app") {
+            return "onyx"
+        }
+        if (isSyntheticYtHistory(event)) {
+            return "ytm_synthetic"
+        }
+        return when (pkg) {
+            "com.google.android.apps.youtube.music.takeout" -> "ytm_takeout"
+            "com.google.android.youtube.takeout" -> "yt_takeout"
+            "com.spotify.music.export" -> "spotify_export"
+            "com.spotify.music.api" -> "spotify_api"
+            "com.spotify.music", "com.spotify.lite" -> "spotify_live"
+            "fm.last.android.sync" -> "lastfm_sync"
+            "fm.last.android.import" -> "lastfm_import"
+            "fm.last.android" -> {
+                if (event.sourceAppName.contains("import", ignoreCase = true) ||
+                    event.sourceAppName.contains("csv", ignoreCase = true)
+                ) {
+                    "lastfm_import"
+                } else {
+                    "lastfm_sync"
+                }
+            }
+            else -> pkg.ifBlank { event.sourceAppName.trim().lowercase(Locale.ROOT).ifBlank { "unknown" } }
+        }
+    }
+
+    /**
+     * Detects synthetic-timestamped `FEmusic_history` rows (both current tagged rows and
+     * legacy v1.2.x rows created by `anchorTimestampForYtBucket` on exact 4-minute marks
+     * between 12:00 and 19:56 with zero seconds/millis).
+     */
+    fun isSyntheticYtHistory(e: ScrobbleEventEntity): Boolean {
+        val pkg = e.sourcePackage.trim().lowercase(Locale.ROOT)
+        if (pkg == "com.google.android.apps.youtube.music.history" ||
+            e.sourceAppName.equals("YouTube Music History", ignoreCase = true)
+        ) {
+            return true
+        }
+        // Legacy v1.2.x synthetic rows had package com.google.android.apps.youtube.music,
+        // appName "YouTube Music", startedAtMs == scrobbledAtMs on exact 4-minute marks
+        // with 0 seconds & 0 millis, and SYNCED status.
+        if (pkg == "com.google.android.apps.youtube.music" &&
+            e.sourceAppName.equals("YouTube Music", ignoreCase = true) &&
+            e.startedAtMs == e.scrobbledAtMs &&
+            e.scrobbledAtMs > 0L &&
+            e.scrobbledAtMs % 60_000L == 0L &&
+            e.lastFmSyncStatus == ScrobbleSyncStatus.SYNCED
+        ) {
+            val cal = Calendar.getInstance().apply { timeInMillis = e.scrobbledAtMs }
+            val sec = cal.get(Calendar.SECOND)
+            val ms = cal.get(Calendar.MILLISECOND)
+            val min = cal.get(Calendar.MINUTE)
+            val hour = cal.get(Calendar.HOUR_OF_DAY)
+            if (sec == 0 && ms == 0 && min % 4 == 0 && hour in 12..19) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun sourceRichnessScore(e: ScrobbleEventEntity, ownPackage: String): Int {
+        var s = 0
+        val bucket = originBucketOf(e, ownPackage)
+        when (bucket) {
+            "onyx" -> s += 7
+            "spotify_export" -> s += 6 // Exact ms_played & completion metadata
+            "spotify_live", "spotify_api" -> s += 5
+            "ytm_takeout", "yt_takeout" -> s += 4
+            "lastfm_sync", "lastfm_import" -> s += 3
+            "ytm_synthetic" -> s += 1
+            else -> s += 2
+        }
+        if (!e.artworkUrl.isNullOrBlank()) s += 2
+        if (e.genre.isNotBlank()) s += 2
+        if (e.album.isNotBlank()) s += 1
+        if (e.outputDevice.isNotBlank()) s += 1
+        if (e.listenedMs > 0L && e.listenedMs != 210_000L) s += 2
+        return s
+    }
+
+    fun mergeMetadata(
+        primary: ScrobbleEventEntity,
+        secondary: ScrobbleEventEntity,
+    ): ScrobbleEventEntity {
+        val bestListened = when {
+            primary.listenedMs > 0L && primary.listenedMs != 210_000L -> primary.listenedMs
+            secondary.listenedMs > 0L && secondary.listenedMs != 210_000L -> secondary.listenedMs
+            else -> maxOf(primary.listenedMs, secondary.listenedMs)
+        }
+        val bestDuration = when {
+            primary.durationMs > 0L && primary.durationMs != 210_000L -> primary.durationMs
+            secondary.durationMs > 0L && secondary.durationMs != 210_000L -> secondary.durationMs
+            else -> maxOf(primary.durationMs, secondary.durationMs)
+        }
+        return primary.copy(
+            album = primary.album.ifBlank { secondary.album },
+            genre = primary.genre.ifBlank { secondary.genre },
+            artworkUrl = primary.artworkUrl?.takeIf { it.isNotBlank() } ?: secondary.artworkUrl,
+            outputDevice = primary.outputDevice.ifBlank { secondary.outputDevice },
+            listenedMs = bestListened,
+            durationMs = bestDuration,
+            isLoved = primary.isLoved || secondary.isLoved,
+        )
+    }
+
+    /**
+     * Checks whether a newly arriving event (live playback or batch import) represents the
+     * exact same play as an existing event, respecting same-origin vs cross-origin rules so
+     * legitimate back-to-back replays are NEVER dropped.
+     *
+     * @return non-null alignment delta (ms) if same play, or null if distinct play.
+     */
+    fun matchDeltaMsOrNull(
+        a: ScrobbleEventEntity,
+        b: ScrobbleEventEntity,
+        ownPackage: String,
+        allowSameOriginGlitch: Boolean = true,
+    ): Long? {
+        val originA = originBucketOf(a, ownPackage)
+        val originB = originBucketOf(b, ownPackage)
+
+        // Synthetic YT Music FEmusic_history bucket rows only know the calendar bucket, not exact seconds.
+        val synA = originA == "ytm_synthetic"
+        val synB = originB == "ytm_synthetic"
+        if (synA != synB) {
+            val dayA = effectiveStartMs(a) / DAY_MS
+            val dayB = effectiveStartMs(b) / DAY_MS
+            if (abs(dayA - dayB) <= SYNTHETIC_YT_DAY_TOLERANCE) {
+                return 1_000_000L + abs(a.scrobbledAtMs - b.scrobbledAtMs)
+            }
+            return null
+        }
+        if (synA && synB) {
+            val dayDiff = abs((effectiveStartMs(a) / DAY_MS) - (effectiveStartMs(b) / DAY_MS))
+            if (dayDiff <= SYNTHETIC_YT_SELF_WINDOW_DAYS) {
+                return 2_000_000L + abs(a.scrobbledAtMs - b.scrobbledAtMs)
+            }
+            return null
+        }
+
+        if (originA == originB) {
+            if (!allowSameOriginGlitch) return null
+            val minDur = minOf(
+                a.durationMs.takeIf { it > 0L } ?: 210_000L,
+                b.durationMs.takeIf { it > 0L } ?: 210_000L,
+            )
+            val glitchLimit = minOf(SAME_ORIGIN_GLITCH_MS, (minDur * 0.35).toLong().coerceAtLeast(15_000L))
+            val delta = abs(effectiveStartMs(a) - effectiveStartMs(b))
+            return if (delta < glitchLimit) delta else null
+        }
+
+        // Cross-origin real-timestamped play alignment (handles start-time vs 50%-mark vs end-time reporting).
+        val delta = crossOriginAlignmentDeltaMs(a, b)
+        return if (delta <= CROSS_ORIGIN_ALIGN_TOLERANCE_MS) delta else null
+    }
+
+    /**
+     * Builds a complete, non-destructive preview + execution plan for cleaning duplicate rows.
+     */
+    fun planDeduplication(
+        allEvents: List<ScrobbleEventEntity>,
+        ownPackage: String,
+        scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY,
+        customCutoffMs: Long? = null,
+    ): DedupPlan {
+        if (allEvents.size < 2) {
+            return DedupPlan(scope, emptyList(), emptyList(), emptyList(), emptyMap(), null)
+        }
+
+        val onyxEraStartMs = customCutoffMs ?: allEvents
+            .asSequence()
+            .filter { originBucketOf(it, ownPackage) == "onyx" && it.scrobbledAtMs > 0L }
+            .minOfOrNull { effectiveStartMs(it) }
+
+        val effectiveCutoffMs = when (scope) {
+            DedupScope.ONYX_ERA_ONLY -> onyxEraStartMs ?: return DedupPlan(
+                scope = scope,
+                matches = emptyList(),
+                idsToDelete = emptyList(),
+                updatedWinners = emptyList(),
+                pairBreakdown = emptyMap(),
+                onyxEraStartMs = null,
+            )
+            else -> customCutoffMs
+        }
+
+        val byTrack = allEvents.groupBy { canonicalScrobbleKey(it.artist, it.title) }
+
+        val matches = mutableListOf<DuplicateMatchPreview>()
+        val idsToDelete = LinkedHashSet<Long>()
+        val updatedById = LinkedHashMap<Long, ScrobbleEventEntity>()
+        val pairBreakdown = LinkedHashMap<String, Int>()
+
+        for ((cKey, group) in byTrack) {
+            if (cKey.isBlank() || group.size < 2) continue
+
+            // Mutable working state per cluster (initially each event is its own cluster).
+            val clusters = ArrayList<EventCluster>(group.size)
+            val sortedGroup = group.sortedBy { effectiveStartMs(it) }
+            for (ev in sortedGroup) {
+                clusters += EventCluster(
+                    winner = ev,
+                    origins = hashSetOf(originBucketOf(ev, ownPackage)),
+                    dirty = false,
+                )
+            }
+
+            // Phase 1 (Optional): Same-origin rapid glitch doubles (< 30s) when enabled.
+            if (scope == DedupScope.ALL_SAFE_OVERLAPS || scope == DedupScope.ONYX_ERA_ONLY) {
+                val byOrigin = clusters.groupBy { it.origins.first() }
+                for ((origin, originClusters) in byOrigin) {
+                    if (originClusters.size < 2) continue
+                    var prev = originClusters.first()
+                    for (i in 1 until originClusters.size) {
+                        val cur = originClusters[i]
+                        if (effectiveCutoffMs != null &&
+                            effectiveStartMs(prev.winner) < effectiveCutoffMs &&
+                            effectiveStartMs(cur.winner) < effectiveCutoffMs
+                        ) {
+                            prev = cur
+                            continue
+                        }
+                        val delta = matchDeltaMsOrNull(
+                            prev.winner,
+                            cur.winner,
+                            ownPackage = ownPackage,
+                            allowSameOriginGlitch = true,
+                        )
+                        if (delta != null) {
+                            val reason = if (origin == "ytm_synthetic") {
+                                "Shifted YT Music history bucket"
+                            } else {
+                                "Rapid glitch double (${delta / 1000L}s apart)"
+                            }
+                            mergeClusters(
+                                a = prev,
+                                b = cur,
+                                ownPackage = ownPackage,
+                                reason = reason,
+                                matches = matches,
+                                idsToDelete = idsToDelete,
+                                pairBreakdown = pairBreakdown,
+                            )
+                        } else {
+                            prev = cur
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Cross-origin 1-to-1 closest-pair matching (preserves back-to-back replays!).
+            val activeClusters = clusters.filter { !it.deleted }
+            if (activeClusters.size >= 2) {
+                data class Edge(
+                    val left: EventCluster,
+                    val right: EventCluster,
+                    val deltaMs: Long,
+                    val reason: String,
+                )
+
+                val edges = mutableListOf<Edge>()
+                for (i in activeClusters.indices) {
+                    val left = activeClusters[i]
+                    for (j in i + 1 until activeClusters.size) {
+                        val right = activeClusters[j]
+                        // Never merge two clusters that already share an origin!
+                        if (left.origins.any { it in right.origins }) continue
+                        if (effectiveCutoffMs != null &&
+                            effectiveStartMs(left.winner) < effectiveCutoffMs &&
+                            effectiveStartMs(right.winner) < effectiveCutoffMs
+                        ) {
+                            continue
+                        }
+                        val delta = matchDeltaMsOrNull(
+                            left.winner,
+                            right.winner,
+                            ownPackage = ownPackage,
+                            allowSameOriginGlitch = false,
+                        ) ?: continue
+                        val synPair = ("ytm_synthetic" in left.origins) != ("ytm_synthetic" in right.origins)
+                        val reason = if (synPair) {
+                            "Synthetic YT Music History overlaps real play"
+                        } else {
+                            "Same play across ${labelOf(left.winner)} & ${labelOf(right.winner)} (${delta / 1000L}s apart)"
+                        }
+                        edges += Edge(left, right, delta, reason)
+                    }
+                }
+
+                // Closest timestamp pairs merge first; each origin can only contribute ONCE per play!
+                edges.sortBy { it.deltaMs }
+                for (edge in edges) {
+                    val rootA = edge.left.root()
+                    val rootB = edge.right.root()
+                    if (rootA === rootB || rootA.deleted || rootB.deleted) continue
+                    // Enforce strict 1-to-1 per origin: if rootA and rootB already contain the
+                    // same origin, they represent TWO distinct consecutive plays — NEVER merge!
+                    if (rootA.origins.any { it in rootB.origins }) continue
+                    mergeClusters(
+                        a = rootA,
+                        b = rootB,
+                        ownPackage = ownPackage,
+                        reason = edge.reason,
+                        matches = matches,
+                        idsToDelete = idsToDelete,
+                        pairBreakdown = pairBreakdown,
+                    )
+                }
+            }
+
+            for (c in clusters) {
+                if (!c.deleted && c.dirty && c.winner.id > 0L) {
+                    updatedById[c.winner.id] = c.winner
+                }
+            }
+        }
+
+        val sortedBreakdown = pairBreakdown.entries
+            .sortedByDescending { it.value }
+            .associate { it.key to it.value }
+
+        return DedupPlan(
+            scope = scope,
+            matches = matches,
+            idsToDelete = idsToDelete.toList(),
+            updatedWinners = updatedById.values.toList(),
+            pairBreakdown = sortedBreakdown,
+            onyxEraStartMs = onyxEraStartMs,
+        )
+    }
+
+    private class EventCluster(
+        var winner: ScrobbleEventEntity,
+        val origins: MutableSet<String>,
+        var dirty: Boolean = false,
+        var deleted: Boolean = false,
+        var mergedInto: EventCluster? = null,
+    ) {
+        fun root(): EventCluster {
+            var cur = this
+            while (cur.mergedInto != null) {
+                cur = cur.mergedInto!!
+            }
+            return cur
+        }
+    }
+
+    private fun mergeClusters(
+        a: EventCluster,
+        b: EventCluster,
+        ownPackage: String,
+        reason: String,
+        matches: MutableList<DuplicateMatchPreview>,
+        idsToDelete: MutableSet<Long>,
+        pairBreakdown: MutableMap<String, Int>,
+    ) {
+        val scoreA = sourceRichnessScore(a.winner, ownPackage)
+        val scoreB = sourceRichnessScore(b.winner, ownPackage)
+        val (survivor, absorbed) = if (scoreB > scoreA) b to a else a to b
+        val mergedEntity = mergeMetadata(primary = survivor.winner, secondary = absorbed.winner)
+        val pairKey = listOf(labelOf(survivor.winner), labelOf(absorbed.winner)).sorted().joinToString(" + ")
+        pairBreakdown[pairKey] = (pairBreakdown[pairKey] ?: 0) + 1
+        matches += DuplicateMatchPreview(
+            keep = mergedEntity,
+            remove = absorbed.winner,
+            reason = reason,
+        )
+        if (absorbed.winner.id > 0L) {
+            idsToDelete += absorbed.winner.id
+        }
+        survivor.winner = mergedEntity
+        survivor.origins.addAll(absorbed.origins)
+        survivor.dirty = true
+        absorbed.deleted = true
+        absorbed.mergedInto = survivor
+    }
+
+    private fun labelOf(e: ScrobbleEventEntity): String =
+        if (isSyntheticYtHistory(e)) "YT Music History"
+        else e.sourceAppName.ifBlank { "Onyx Music" }
+
+    internal fun effectiveStartMs(e: ScrobbleEventEntity): Long =
+        if (e.startedAtMs > 0L) minOf(e.startedAtMs, e.scrobbledAtMs.takeIf { it > 0L } ?: e.startedAtMs)
+        else e.scrobbledAtMs
+
+    private fun effectiveDurationMs(e: ScrobbleEventEntity): Long =
+        maxOf(e.durationMs, e.listenedMs).takeIf { it > 0L } ?: 210_000L
+
+    private fun crossOriginAlignmentDeltaMs(a: ScrobbleEventEntity, b: ScrobbleEventEntity): Long {
+        val startA = effectiveStartMs(a)
+        val durA = effectiveDurationMs(a)
+        val endA = startA + durA
+        val midA = startA + (durA / 2L)
+
+        val startB = effectiveStartMs(b)
+        val durB = effectiveDurationMs(b)
+        val endB = startB + durB
+        val midB = startB + (durB / 2L)
+
+        return minOf(
+            abs(startA - startB),
+            abs(endA - endB),
+            abs(startA - endB),
+            abs(endA - startB),
+            abs(startA - midB),
+            abs(midA - startB),
+            abs(a.scrobbledAtMs - b.scrobbledAtMs),
+        )
+    }
+}

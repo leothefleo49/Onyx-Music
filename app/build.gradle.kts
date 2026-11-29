@@ -245,10 +245,11 @@ android {
     defaultConfig {
         applicationId = if (vivoOrigin) "com.tencent.qqmusic" else "com.leothefleo49.onyxmusic"
         buildConfigField("boolean", "VIVO_ORIGIN", vivoOrigin.toString())
+        buildConfigField("int", "SHELL_VERSION", "1")
         minSdk = (project.findProperty("minSdk") as? String)?.toIntOrNull() ?: 29
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.2.9"
+        versionCode = 13
+        versionName = "1.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         (project.findProperty("targetAbis") as? String)?.let { prop ->

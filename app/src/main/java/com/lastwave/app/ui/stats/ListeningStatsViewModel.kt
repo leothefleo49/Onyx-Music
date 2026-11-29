@@ -53,6 +53,7 @@ class ListeningStatsViewModel @Inject constructor(
     private val downloadedTrackDao: DownloadedTrackDao,
     private val homeRepository: HomeRepository,
     private val sessionPreferences: SessionPreferences,
+    private val scrobblerPreferences: com.lastwave.app.data.local.ScrobblerPreferences,
     private val tasteProfileProvider: TasteProfileProvider,
 ) : ViewModel() {
 
@@ -64,10 +65,32 @@ class ListeningStatsViewModel @Inject constructor(
     private var localStatsCache: LocalStatsRepository.LocalStats? = null
     private var tasteTags: List<String> = emptyList()
     private var downloadedFallbackList: List<DownloadedTrackEntity> = emptyList()
+    @Volatile private var historyExplicitlyReset: Boolean = false
+    @Volatile private var hasLastFmConnectedFlag: Boolean = false
     private var autoGenreBackfillTriggered = false
     private var recalcJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            scrobblerPreferences.settings.collect { s ->
+                val changed = historyExplicitlyReset != s.historyExplicitlyReset
+                historyExplicitlyReset = s.historyExplicitlyReset
+                if (changed) {
+                    if (historyExplicitlyReset) {
+                        rawSongPlayStats = emptyList()
+                        localStatsCache = null
+                    }
+                    recalculate()
+                }
+            }
+        }
+        viewModelScope.launch {
+            sessionPreferences.session.collect { sess ->
+                hasLastFmConnectedFlag = sess.username.isNotBlank() &&
+                    !sess.username.equals("Guest User", ignoreCase = true) &&
+                    sess.apiKey.isNotBlank()
+            }
+        }
         viewModelScope.launch {
             scrobbleEventDao.observeAll().collect { events ->
                 allEvents = events
@@ -145,7 +168,14 @@ class ListeningStatsViewModel @Inject constructor(
     fun syncListenBrainzNow() = historySyncManager.syncListenBrainzFullHistory()
     fun syncYouTubeMusicNow() = historySyncManager.syncYouTubeMusicHistory()
     fun syncSpotifyRecentNow() = historySyncManager.syncSpotifyRecentHistory()
-    fun deduplicateHistoryNow() = historySyncManager.deduplicateHistory()
+    suspend fun previewDuplicates(scope: com.lastwave.app.data.scrobble.DedupScope) =
+        historySyncManager.previewDuplicates(scope)
+    fun deduplicateHistoryNow(scope: com.lastwave.app.data.scrobble.DedupScope = com.lastwave.app.data.scrobble.DedupScope.CROSS_SOURCE_ONLY) =
+        historySyncManager.deduplicateHistory(scope)
+    fun resetAllListeningHistory(resyncLastFmAfter: Boolean) =
+        historySyncManager.resetAllListeningHistory(resyncLastFmAfter)
+    fun isLastFmConnected(): Boolean = hasLastFmConnectedFlag
+    fun totalStoredEventsCount(): Int = allEvents.size
     fun importHistoryFromUri(uri: Uri, fileNameHint: String? = null) = historySyncManager.importFromUri(uri, fileNameHint)
     fun importHistoryFromGoogleDriveLink(urlOrId: String) = historySyncManager.importFromGoogleDriveLink(urlOrId)
     fun cancelHistorySync() = historySyncManager.cancelActiveSync()
@@ -416,6 +446,9 @@ class ListeningStatsViewModel @Inject constructor(
      */
     private fun effectiveEvents(): List<ScrobbleEventEntity> {
         if (allEvents.isNotEmpty()) return allEvents
+        // After Danger Zone -> Reset All Listening History, show a clean 0-play slate
+        // instead of synthesizing phantom plays from downloaded songs or old caches.
+        if (historyExplicitlyReset) return emptyList()
 
         if (rawSongPlayStats.isNotEmpty()) {
             return rawSongPlayStats.flatMap { s ->

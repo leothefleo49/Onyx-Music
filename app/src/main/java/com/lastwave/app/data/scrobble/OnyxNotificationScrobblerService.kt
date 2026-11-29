@@ -43,6 +43,7 @@ class OnyxNotificationScrobblerService : NotificationListenerService() {
     @Inject lateinit var scrobblerPreferences: ScrobblerPreferences
     @Inject lateinit var appFilterDao: ScrobbleAppFilterDao
     @Inject lateinit var spotifySilentMirrorManager: SpotifySilentMirrorManager
+    @Inject lateinit var musicPlayer: dagger.Lazy<com.lastwave.app.playback.MusicPlayer>
 
     private val serviceScope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default +
@@ -253,6 +254,21 @@ class OnyxNotificationScrobblerService : NotificationListenerService() {
 
         val cleaned = ScrobbleRulesEngine.cleanMetadata(ScrobbleMetadata(rawTitle, rawArtist, rawAlbum))
         val trackKey = normalizeScrobbleTrackKey(cleaned.artist, cleaned.title)
+        val canonicalKey = canonicalScrobbleKey(cleaned.artist, cleaned.title)
+        // If Onyx Music itself is currently playing this exact song (e.g. mirrored Spotify session,
+        // Cast receiver, or Bluetooth/system echo controller), skip external scrobbling so Onyx
+        // never logs the same play twice!
+        val ownState = runCatching { musicPlayer.get().state.value }.getOrNull()
+        val ownTrack = ownState?.current
+        if (ownState != null && ownState.isPlaying && ownTrack != null) {
+            val ownCanonical = canonicalScrobbleKey(ownTrack.artist, ownTrack.title)
+            if (ownCanonical.isNotBlank() && ownCanonical == canonicalKey) {
+                if (activeTracked.remove(pkg) != null) {
+                    syncEngine.clearNowPlaying(pkg)
+                }
+                return
+            }
+        }
         val nowElapsed = SystemClock.elapsedRealtime()
         val reportedPos = playbackState?.position?.coerceAtLeast(0L) ?: 0L
 

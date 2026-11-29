@@ -78,6 +78,7 @@ class UniversalHistorySyncManager @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val sessionPreferences: SessionPreferences,
     private val scrobblerPreferences: ScrobblerPreferences,
+    private val songPlayStatsDao: com.lastwave.app.data.local.db.SongPlayStatsDao,
     private val googleDriveStreamImporter: GoogleDriveStreamImporter,
     private val externalScope: CoroutineScope,
 ) {
@@ -112,26 +113,30 @@ class UniversalHistorySyncManager @Inject constructor(
         if (!force && now - lastAutoSyncAtMs.get() < AUTO_SYNC_MIN_GAP_MS) return
         lastAutoSyncAtMs.set(now)
 
+        // Only auto-sync Spotify recent API (exact ISO timestamps). YouTube Music's
+        // FEmusic_history endpoint lacks exact timestamps (returns coarse day/week buckets),
+        // so auto-polling it in the background caused duplicate scrobbles; keep YT Music
+        // history sync manual / Google Takeout-driven instead.
         if (spotifyPreferences.isConnected.first()) {
             runCatching { syncSpotifyRecentInternal(silent = true) }
         }
-        if (ytAuth.connection.value.isConnected) {
-            runCatching { syncYouTubeMusicInternal(maxPages = 4, silent = true) }
-        }
     }
 
-    fun deduplicateHistory() {
+    suspend fun previewDuplicates(scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY): DedupPlan =
+        scrobbleSyncEngine.previewDeduplication(scope = scope)
+
+    fun deduplicateHistory(scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY) {
         startSyncJob("Deduplicate") {
             _progress.value = HistorySyncProgress(
                 isRunning = true,
                 sourceName = "Cleanup",
-                statusText = "Scanning for duplicate plays across sources…",
+                statusText = "Scanning for duplicate plays (${scope.title})…",
             )
-            val removed = scrobbleSyncEngine.deduplicateDatabase()
+            val removed = scrobbleSyncEngine.deduplicateDatabase(scope = scope)
             val summary = if (removed > 0) {
-                "Cleaned up $removed duplicate plays"
+                "Cleaned up $removed duplicate plays (legitimate replays preserved)"
             } else {
-                "No duplicate plays found — your history is clean!"
+                "No duplicate plays found for ${scope.title} — your history is clean!"
             }
             _progress.update {
                 it.copy(
@@ -140,6 +145,49 @@ class UniversalHistorySyncManager @Inject constructor(
                     lastCompletedSummary = summary,
                     lastError = null,
                 )
+            }
+        }
+    }
+
+    /**
+     * Danger Zone: permanently wipes all local listening history (`scrobble_events` +
+     * `song_play_stats` + recent sync cursors) while preserving connected accounts,
+     * playlists, liked songs, downloads, settings, and auto-edit rules.
+     * Optionally starts a clean all-time Last.fm pull immediately afterward.
+     */
+    fun resetAllListeningHistory(resyncLastFmAfter: Boolean = false) {
+        startSyncJob("Reset History") {
+            _progress.value = HistorySyncProgress(
+                isRunning = true,
+                sourceName = "Reset History",
+                statusText = "Clearing local listening history…",
+            )
+            scrobbleSyncEngine.clearAllScrobbles()
+            runCatching { songPlayStatsDao.clearAll() }
+            runCatching { spotifyPreferences.saveLastHistorySyncAfterMs(0L) }
+            runCatching { scrobblerPreferences.setLastLovedSyncAt(0L) }
+
+            if (resyncLastFmAfter) {
+                _progress.update {
+                    it.copy(
+                        sourceName = "Last.fm",
+                        statusText = "History cleared — pulling full all-time Last.fm history…",
+                    )
+                }
+                runLastFmFullHistorySyncInternal()
+            } else {
+                val summary = "Listening history reset to 0 plays. Ready for a clean Last.fm / Spotify / YouTube Takeout import."
+                _progress.update {
+                    it.copy(
+                        isRunning = false,
+                        fetchedCount = 0,
+                        importedCount = 0,
+                        skippedCount = 0,
+                        statusText = summary,
+                        lastCompletedSummary = summary,
+                        lastError = null,
+                    )
+                }
             }
         }
     }
@@ -167,153 +215,164 @@ class UniversalHistorySyncManager @Inject constructor(
      */
     fun syncLastFmFullHistory() {
         startSyncJob("Last.fm") {
-            val session = sessionPreferences.awaitLoadedSession()
-            if (session.username.isBlank() || session.username.equals("Guest User", ignoreCase = true) || session.apiKey.isBlank()) {
-                _progress.update {
-                    it.copy(
-                        isRunning = false,
-                        lastError = "Connect your Last.fm account in Settings first",
-                        statusText = "Last.fm not connected",
-                    )
-                }
-                return@startSyncJob
-            }
+            runLastFmFullHistorySyncInternal()
+        }
+    }
 
-            _progress.value = HistorySyncProgress(
-                isRunning = true,
-                sourceName = "Last.fm",
-                statusText = "Connecting to Last.fm for ${session.username}…",
-            )
-
-            var page = 1
-            var totalPages = 1
-            var totalFetched = 0
-            var totalImported = 0
-            var totalSkipped = 0
-            val pendingBatch = mutableListOf<ScrobbleEventEntity>()
-            var consecutiveFailures = 0
-
-            while (page <= totalPages) {
-                currentCoroutineContext().ensureActive()
-                val result = homeRepository.fetchRecentTracks(
-                    page = page,
-                    limit = LASTFM_PAGE_SIZE,
-                    username = session.username,
-                    forceRefresh = true,
-                )
-                val data = result.getOrNull()
-                if (data == null) {
-                    consecutiveFailures++
-                    if (consecutiveFailures >= MAX_PAGE_RETRIES) {
-                        val errMsg = result.exceptionOrNull()?.message ?: "Last.fm paused after page $page"
-                        if (pendingBatch.isNotEmpty()) {
-                            val saved = scrobbleSyncEngine.importScrobbleEvents(pendingBatch, "Last.fm Sync")
-                            totalImported += saved.events.size
-                            totalSkipped += saved.skippedCount
-                            pendingBatch.clear()
-                        }
-                        _progress.update {
-                            it.copy(
-                                isRunning = false,
-                                fetchedCount = totalFetched,
-                                importedCount = totalImported,
-                                skippedCount = totalSkipped,
-                                lastError = errMsg,
-                                statusText = if (totalImported > 0) {
-                                    "Saved $totalImported plays before Last.fm rate-limited ($errMsg)"
-                                } else {
-                                    "Last.fm sync failed: $errMsg"
-                                },
-                            )
-                        }
-                        return@startSyncJob
-                    }
-                    val backoffMs = 1_500L * consecutiveFailures
-                    _progress.update {
-                        it.copy(statusText = "Last.fm busy on page $page — retrying in ${backoffMs / 1000}s…")
-                    }
-                    delay(backoffMs)
-                    continue
-                }
-
-                consecutiveFailures = 0
-                totalPages = data.totalPages.coerceAtLeast(page)
-                if (data.tracks.isEmpty()) break
-
-                data.tracks.filterNot { it.isNowPlaying }.forEach { track ->
-                    val seconds = track.date?.uts?.toLongOrNull() ?: return@forEach
-                    val cleanTitle = track.name.trim()
-                    val cleanArtist = track.artist.displayName.trim()
-                    val cleanAlbum = track.album.displayName.trim()
-                    if (cleanTitle.isBlank() || cleanArtist.isBlank()) return@forEach
-                    val tsMs = seconds * 1000L
-                    pendingBatch += ScrobbleEventEntity(
-                        trackKey = normalizeScrobbleTrackKey(cleanArtist, cleanTitle),
-                        title = cleanTitle,
-                        artist = cleanArtist,
-                        album = cleanAlbum,
-                        artworkUrl = track.artworkUrl?.takeIf { it.isNotBlank() },
-                        durationMs = 210_000L,
-                        listenedMs = 210_000L,
-                        startedAtMs = tsMs,
-                        scrobbledAtMs = tsMs,
-                        sourcePackage = "fm.last.android",
-                        sourceAppName = "Last.fm",
-                        lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
-                        listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
-                        mediaCategory = ScrobbleMediaCategory.MUSIC,
-                    )
-                    totalFetched++
-                }
-
-                // Commit every 2 pages (up to 400 tracks) so Stats updates live and survives interruption.
-                if (pendingBatch.size >= COMMIT_BATCH_SIZE || page >= totalPages) {
-                    val saved = scrobbleSyncEngine.importScrobbleEvents(pendingBatch, "Last.fm Sync")
-                    totalImported += saved.events.size
-                    totalSkipped += saved.skippedCount
-                    pendingBatch.clear()
-                }
-
-                _progress.update {
-                    it.copy(
-                        isRunning = true,
-                        fetchedCount = totalFetched,
-                        importedCount = totalImported,
-                        skippedCount = totalSkipped,
-                        currentPage = page,
-                        totalPages = totalPages,
-                        statusText = "Last.fm: $totalFetched fetched · $totalImported new (page $page/$totalPages)",
-                    )
-                }
-
-                page++
-                // Polite pacing keeps Last.fm under 5 req/sec so large libraries never trip error 29.
-                delay(LASTFM_PAGE_DELAY_MS)
-            }
-
-            val summary = if (totalImported > 0) {
-                "Synced $totalImported new plays from Last.fm ($totalSkipped already saved)"
-            } else if (totalFetched > 0) {
-                "Last.fm is up to date ($totalFetched plays checked)"
-            } else {
-                "No Last.fm history found for ${session.username}"
-            }
+    private suspend fun runLastFmFullHistorySyncInternal() {
+        val session = sessionPreferences.awaitLoadedSession()
+        if (session.username.isBlank() || session.username.equals("Guest User", ignoreCase = true) || session.apiKey.isBlank()) {
             _progress.update {
                 it.copy(
                     isRunning = false,
+                    lastError = "Connect your Last.fm account in Settings first",
+                    statusText = "Last.fm not connected",
+                )
+            }
+            return
+        }
+
+        _progress.value = HistorySyncProgress(
+            isRunning = true,
+            sourceName = "Last.fm",
+            statusText = "Connecting to Last.fm for ${session.username}…",
+        )
+
+        val importSession = scrobbleSyncEngine.openImportSession()
+        var page = 1
+        var totalPages = 1
+        var totalExpectedScrobbles = 0L
+        var totalFetched = 0
+        var totalImported = 0
+        var totalSkipped = 0
+        val pendingBatch = mutableListOf<ScrobbleEventEntity>()
+        var consecutiveFailures = 0
+
+        while (page <= totalPages) {
+            currentCoroutineContext().ensureActive()
+            val result = homeRepository.fetchRecentTracks(
+                page = page,
+                limit = LASTFM_PAGE_SIZE,
+                username = session.username,
+                forceRefresh = true,
+            )
+            val data = result.getOrNull()
+            if (data == null) {
+                consecutiveFailures++
+                if (consecutiveFailures >= MAX_PAGE_RETRIES) {
+                    val errMsg = result.exceptionOrNull()?.message ?: "Last.fm paused after page $page"
+                    if (pendingBatch.isNotEmpty()) {
+                        val saved = importSession.commitBatch(pendingBatch, "Last.fm Sync")
+                        totalImported += saved.events.size
+                        totalSkipped += saved.skippedCount
+                        pendingBatch.clear()
+                    }
+                    _progress.update {
+                        it.copy(
+                            isRunning = false,
+                            fetchedCount = totalFetched,
+                            importedCount = totalImported,
+                            skippedCount = totalSkipped,
+                            lastError = errMsg,
+                            statusText = if (totalImported > 0) {
+                                "Saved $totalImported plays before Last.fm rate-limited ($errMsg)"
+                            } else {
+                                "Last.fm sync failed: $errMsg"
+                            },
+                        )
+                    }
+                    return
+                }
+                val backoffMs = minOf(20_000L, 2_000L * consecutiveFailures * consecutiveFailures)
+                _progress.update {
+                    it.copy(statusText = "Last.fm busy on page $page — retrying in ${backoffMs / 1000}s…")
+                }
+                delay(backoffMs)
+                continue
+            }
+
+            consecutiveFailures = 0
+            totalPages = data.totalPages.coerceAtLeast(page)
+            if (data.totalScrobbles > totalExpectedScrobbles) {
+                totalExpectedScrobbles = data.totalScrobbles
+            }
+            if (data.tracks.isEmpty()) break
+
+            data.tracks.filterNot { it.isNowPlaying }.forEach { track ->
+                val seconds = track.date?.uts?.toLongOrNull() ?: return@forEach
+                val cleanTitle = track.name.trim()
+                val cleanArtist = track.artist.displayName.trim()
+                val cleanAlbum = track.album.displayName.trim()
+                if (cleanTitle.isBlank() || cleanArtist.isBlank()) return@forEach
+                val tsMs = seconds * 1000L
+                pendingBatch += ScrobbleEventEntity(
+                    trackKey = normalizeScrobbleTrackKey(cleanArtist, cleanTitle),
+                    title = cleanTitle,
+                    artist = cleanArtist,
+                    album = cleanAlbum,
+                    artworkUrl = track.artworkUrl?.takeIf { it.isNotBlank() },
+                    durationMs = 210_000L,
+                    listenedMs = 210_000L,
+                    startedAtMs = tsMs,
+                    scrobbledAtMs = tsMs,
+                    sourcePackage = "fm.last.android.sync",
+                    sourceAppName = "Last.fm",
+                    lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
+                    listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
+                    mediaCategory = ScrobbleMediaCategory.MUSIC,
+                )
+                totalFetched++
+            }
+
+            // Commit every 2 pages (up to 400 tracks) using the indexed session so Stats
+            // updates live and survives interruption without re-scanning SQLite on every page.
+            if (pendingBatch.size >= COMMIT_BATCH_SIZE || page >= totalPages) {
+                val saved = importSession.commitBatch(pendingBatch, "Last.fm Sync")
+                totalImported += saved.events.size
+                totalSkipped += saved.skippedCount
+                pendingBatch.clear()
+            }
+
+            val totalHint = if (totalExpectedScrobbles > 0L) " / $totalExpectedScrobbles" else ""
+            _progress.update {
+                it.copy(
+                    isRunning = true,
                     fetchedCount = totalFetched,
                     importedCount = totalImported,
                     skippedCount = totalSkipped,
-                    statusText = summary,
-                    lastCompletedSummary = summary,
-                    lastError = null,
+                    currentPage = page,
+                    totalPages = totalPages,
+                    statusText = "Last.fm: $totalFetched$totalHint fetched · $totalImported new (page $page/$totalPages)",
                 )
             }
-            // Enrich newly imported artists with genres in background.
-            if (totalImported > 0) {
-                externalScope.launch(Dispatchers.IO) {
-                    runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
-                }
+
+            page++
+            // Polite pacing keeps Last.fm under 5 req/sec so large libraries never trip error 29.
+            delay(LASTFM_PAGE_DELAY_MS)
+        }
+
+        val summary = if (totalImported > 0) {
+            "Synced $totalImported all-time plays from Last.fm ($totalSkipped already saved)"
+        } else if (totalFetched > 0) {
+            "Last.fm is up to date ($totalFetched all-time plays checked)"
+        } else {
+            "No Last.fm history found for ${session.username}"
+        }
+        _progress.update {
+            it.copy(
+                isRunning = false,
+                fetchedCount = totalFetched,
+                importedCount = totalImported,
+                skippedCount = totalSkipped,
+                statusText = summary,
+                lastCompletedSummary = summary,
+                lastError = null,
+            )
+        }
+        // Enrich newly imported artists with genres in background.
+        if (totalImported > 0) {
+            externalScope.launch(Dispatchers.IO) {
+                runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
             }
         }
     }
@@ -530,7 +589,7 @@ class UniversalHistorySyncManager @Inject constructor(
                 listenedMs = durMs,
                 startedAtMs = startedMs,
                 scrobbledAtMs = startedMs,
-                sourcePackage = "com.spotify.music",
+                sourcePackage = "com.spotify.music.api",
                 sourceAppName = "Spotify",
                 lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
                 listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
@@ -646,8 +705,8 @@ class UniversalHistorySyncManager @Inject constructor(
                 listenedMs = durMs,
                 startedAtMs = anchoredTs,
                 scrobbledAtMs = anchoredTs,
-                sourcePackage = "com.google.android.apps.youtube.music",
-                sourceAppName = "YouTube Music",
+                sourcePackage = "com.google.android.apps.youtube.music.history",
+                sourceAppName = "YouTube Music History",
                 lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
                 listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
                 mediaCategory = category,
@@ -906,7 +965,7 @@ class UniversalHistorySyncManager @Inject constructor(
         private const val LASTFM_PAGE_SIZE = 200
         private const val COMMIT_BATCH_SIZE = 350
         private const val LASTFM_PAGE_DELAY_MS = 260L
-        private const val MAX_PAGE_RETRIES = 4
+        private const val MAX_PAGE_RETRIES = 6
         private const val MAX_LB_PAGES = 250
         private const val AUTO_SYNC_INTERVAL_MS = 15L * 60L * 1000L
         private const val AUTO_SYNC_MIN_GAP_MS = 5L * 60L * 1000L

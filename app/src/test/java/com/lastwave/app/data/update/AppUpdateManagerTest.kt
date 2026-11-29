@@ -196,4 +196,27 @@ class AppUpdateManagerTest {
         assertThat(AppUpdateManager.isSelfOwnedInstallerResult(35, pkg, pkg, "com.android.vending")).isFalse()
         assertThat(AppUpdateManager.isSelfOwnedInstallerResult(35, pkg, "com.sec.android.app.myfiles", null)).isFalse()
     }
+
+    @Test
+    fun shellUpgradeRequired_matchesMiniMuseShellTagProtocol() {
+        // Routine app release with no shell bump -> hot-swap inside evergreen Shell (ZERO OS prompt)
+        assertThat(AppUpdateManager.parseRequiredShellVersion("Bug fixes and new UI")).isNull()
+        assertThat(AppUpdateManager.isShellUpgradeRequired("Bug fixes and new UI", installedShellVersion = 1)).isFalse()
+        assertThat(AppUpdateManager.isShellUpgradeRequired("<!-- onyx-shell: 1 -->\nHot-swap build", installedShellVersion = 1)).isFalse()
+
+        // Explicit shell bump -> requires APK Shell update
+        assertThat(AppUpdateManager.parseRequiredShellVersion("Notes\n<!-- onyx-shell: 2 -->")).isEqualTo(2)
+        assertThat(AppUpdateManager.isShellUpgradeRequired("Notes\n<!-- onyx-shell: 2 -->", installedShellVersion = 1)).isTrue()
+        assertThat(AppUpdateManager.isShellUpgradeRequired("Notes\n<!-- onyx-shell: 2 -->", installedShellVersion = 2)).isFalse()
+    }
+
+    @Test
+    fun selectPayloadAsset_prefersExplicitPayloadApkWhenPresent() {
+        val withPayload = sampleAssets + ReleaseAsset(
+            name = "onyx-app-payload-1.3.1.apk",
+            downloadUrl = "https://github.com/leothefleo49/Onyx-Music/releases/download/v1.3.1/onyx-app-payload-1.3.1.apk",
+        )
+        assertThat(AppUpdateManager.selectPayloadAsset(withPayload)?.name).isEqualTo("onyx-app-payload-1.3.1.apk")
+        assertThat(AppUpdateManager.selectPayloadAsset(sampleAssets)).isNull()
+    }
 }

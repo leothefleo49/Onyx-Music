@@ -40,12 +40,20 @@ data class ScrobblerSettings(
     val twoWayLoveSync: Boolean = true,
     /** Push Onyx plays outbound to Last.fm API. Turn off to track locally only. */
     val pushToLastFm: Boolean = true,
-    /** Automatically pause outbound Last.fm API pushes for Onyx plays when an external
-     *  scrobbler (official Last.fm app, Pano Scrobbler, etc.) is active on this device
-     *  so tracks are never double-scrobbled on Last.fm or double-counted in Onyx Stats. */
+    /** Automatically pause outbound Last.fm API pushes when an external scrobbler
+     *  (official Last.fm app, Pano Scrobbler, etc.) is active on this device so tracks
+     *  are never double-scrobbled on Last.fm or double-counted in Onyx Stats. */
     val avoidExternalScrobblerDuplicates: Boolean = true,
-    /** Automatically sync YT Music & Spotify recent listening history on launch/resume. */
+    /** Skip pushing captured Spotify plays outbound to Last.fm (default ON) because
+     *  Last.fm's built-in server-side Spotify integration already scrobbles Spotify
+     *  directly; Onyx still saves every Spotify play locally in Onyx Stats. */
+    val skipSpotifyLastFmPush: Boolean = true,
+    /** Automatically sync Spotify recent listening history on launch/resume. */
     val autoSyncHistoryEnabled: Boolean = true,
+    /** True after the user runs Danger Zone -> Reset All Listening History until the
+     *  first new play or import arrives, preventing synthetic fallback stats from
+     *  re-populating an intentionally cleared history. */
+    val historyExplicitlyReset: Boolean = false,
     /** Optional ListenBrainz submission toggle + user token. */
     val listenBrainzEnabled: Boolean = false,
     val listenBrainzToken: String = "",
@@ -69,7 +77,9 @@ class ScrobblerPreferences @Inject constructor(
         val TWO_WAY_LOVE_SYNC = booleanPreferencesKey("lw_scrobbler_two_way_love")
         val PUSH_TO_LASTFM = booleanPreferencesKey("lw_scrobbler_push_lastfm")
         val AVOID_EXTERNAL_DUPES = booleanPreferencesKey("lw_scrobbler_avoid_ext_dupes")
+        val SKIP_SPOTIFY_LASTFM_PUSH = booleanPreferencesKey("lw_scrobbler_skip_spotify_lastfm_push")
         val AUTO_SYNC_HISTORY = booleanPreferencesKey("lw_scrobbler_auto_sync_history")
+        val HISTORY_EXPLICITLY_RESET = booleanPreferencesKey("lw_scrobbler_history_reset")
         val BLOCKED_ARTISTS = stringSetPreferencesKey("lw_scrobbler_blocked_artists")
         val LB_ENABLED = booleanPreferencesKey("lw_scrobbler_lb_enabled")
         val LB_TOKEN = stringPreferencesKey("lw_scrobbler_lb_token")
@@ -92,7 +102,9 @@ class ScrobblerPreferences @Inject constructor(
                 twoWayLoveSync = p.readSafely(Keys.TWO_WAY_LOVE_SYNC) ?: true,
                 pushToLastFm = p.readSafely(Keys.PUSH_TO_LASTFM) ?: true,
                 avoidExternalScrobblerDuplicates = p.readSafely(Keys.AVOID_EXTERNAL_DUPES) ?: true,
+                skipSpotifyLastFmPush = p.readSafely(Keys.SKIP_SPOTIFY_LASTFM_PUSH) ?: true,
                 autoSyncHistoryEnabled = p.readSafely(Keys.AUTO_SYNC_HISTORY) ?: true,
+                historyExplicitlyReset = p.readSafely(Keys.HISTORY_EXPLICITLY_RESET) ?: false,
                 listenBrainzEnabled = p.readSafely(Keys.LB_ENABLED) ?: false,
                 listenBrainzToken = p.readSafely(Keys.LB_TOKEN) ?: "",
                 listenBrainzUsername = p.readSafely(Keys.LB_USERNAME) ?: "",
@@ -170,8 +182,16 @@ class ScrobblerPreferences @Inject constructor(
         dataStore.edit { it[Keys.AVOID_EXTERNAL_DUPES] = enabled }
     }
 
+    suspend fun setSkipSpotifyLastFmPush(enabled: Boolean) {
+        dataStore.edit { it[Keys.SKIP_SPOTIFY_LASTFM_PUSH] = enabled }
+    }
+
     suspend fun setAutoSyncHistoryEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.AUTO_SYNC_HISTORY] = enabled }
+    }
+
+    suspend fun setHistoryExplicitlyReset(reset: Boolean) {
+        dataStore.edit { it[Keys.HISTORY_EXPLICITLY_RESET] = reset }
     }
 
     suspend fun addBlockedArtist(artist: String) {

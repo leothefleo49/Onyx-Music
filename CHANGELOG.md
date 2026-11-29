@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.3.0] - 2026-11-29
+
+### ✨ What's New
+* **MiniMuse-Style Evergreen Shell + Zero-Prompt Hot-Swappable App Auto-Updater (`SHELL_VERSION = 1`):**
+  * Added a pure-Java evergreen Android Shell bootstrap (`OnyxShellComponentFactory`, `OnyxPayloadClassLoader`, `OnyxShellBridge`) registered via Android's public `AppComponentFactory.instantiateClassLoader` API (Android 10+ / API 29+).
+  * Routine GitHub releases (or custom feed releases signed with your release key — even a completely different app!) now download in the background, verify their **RSA-4096 signing certificate** against the installed Shell via `GET_SIGNING_CERTIFICATES`, lock strictly read-only (`chmod 0444`, Android 14+ DCL compliant), and hot-swap directly inside the Shell with **ZERO Samsung / Android PackageInstaller prompts**!
+  * Only rare native Shell/Manifest upgrades explicitly declaring `<!-- onyx-shell: N -->` (`N > BuildConfig.SHELL_VERSION`) trigger an APK reinstall — matching MiniMuse's exact shell-vs-app update protocol.
+  * Added automatic crash-loop boot watchdog (`MAX_BOOT_ATTEMPTS = 2` with SHA-256 quarantine & instant rollback to `previous/payload.apk` or bundled Shell), payload `Resources` wrapping with Shell-pinned SystemUI notification/icon resolution, and one-tap **Roll Back App Version** / **Reset to Bundled Shell App** controls in **Settings → About & Updates**.
+* **Safe 1-to-1 Duplicate Cleanup Tool with Live Preview (`SafeDuplicateCleanupDialog`):**
+  * Built a pure-Kotlin `ScrobbleDeduplicator` that uses **strict 1-to-1 closest-pair cross-origin matching** — if you played a song twice in a row on BOTH Onyx and Last.fm (4 raw rows), it reduces cleanly to **2 plays** (never 1!), and **pre-Onyx back-to-back replays from the same source are NEVER deleted**.
+  * Added an interactive **"Preview & Clean Duplicate Plays…"** sheet in both **Stats → Sync Hub** and **Scrobbler Settings** with 3 safe scopes (**Cross-Source Doubles Only [Safest]**, **Since Onyx Installed Only**, and **Cross-Source + Rapid Glitch Doubles [< 30s]**), showing exact counts, source-pair breakdowns, and sample matched pairs before deleting a single row.
+* **Danger Zone: Reset All Listening History + Clean All-Time Rebuild (`DangerResetHistoryDialog`):**
+  * Added a double-confirmed (type `RESET`) **Reset All Listening History** control in **Scrobbler Settings → Danger Zone** and **Stats → Sync Hub** that wipes `scrobble_events`, `song_play_stats`, and sync cursors while keeping connected accounts, playlists, liked songs, downloads, settings, and auto-edit rules 100% safe — with a one-tap **"Reset & Re-Sync All-Time Last.fm"** flow and a clean 0-play state (no phantom plays synthesized from downloads).
+
+### 🛠️ Fixed
+* **Eliminated All Root Causes of Double-Logged Songs:**
+  * Stopped the 15-minute background auto-sync from repeatedly polling YouTube Music's `FEmusic_history` endpoint (which lacks real timestamps and was re-importing Onyx listens with shifting synthetic `20:00` timestamps that bypassed deduplication), tagged manual `FEmusic_history` rows cleanly as `YouTube Music History`, and added legacy v1.2.x synthetic bucket detection so cleanup removes all old broken duplicates.
+  * Broadened `ScrobbleSyncEngine.isDoubleScrobbleGuardActive` to pause outbound Last.fm pushes across **all** sources whenever an external NotificationListener scrobbler (official Last.fm app, Pano Scrobbler, etc.) is active, added a **Skip pushing Spotify plays to Last.fm** toggle (default ON to prevent doubling with Last.fm's built-in server-side Spotify scrobbling), and prevented `OnyxNotificationScrobblerService` from tracking echoes of tracks actively playing inside Onyx Music.
+  * Replaced the 90s live dedup check with origin-aware start/mid/end alignment (`±120s` cross-origin, `<30s` same-origin glitch only) and tagged distinct pipeline origins (`onyx`, `lastfm_sync`, `lastfm_import`, `spotify_live`, `spotify_api`, `spotify_export`, `ytm_takeout`, `yt_takeout`, `ytm_synthetic`) while preserving clean app names in Stats.
+* **Unfiltered YouTube / YouTube Music Takeout + Spotify Extended + Last.fm All-Time Import Accuracy:**
+  * Added a low-memory **streaming JSON array parser** (`parseStreamingJsonArray`) so massive 50–250 MB unfiltered Google Takeout `watch-history.json` and Spotify Extended History files import smoothly without OOMing, explicitly routing YouTube Shorts to `Videos & Other` while promoting unfiltered YouTube songs by the user's known music artists (from Last.fm / Spotify / YT Music) to `Music`.
+  * Upgraded `syncLastFmFullHistory()` with a single indexed `BatchImportSession` across all pages (eliminating repeated full-table reloads), `totalScrobbles` progress reporting, and 6-attempt backoff retries so full ALL-TIME Last.fm pulls preserve every legitimate back-to-back replay and show exact totals.
+
 ## [1.2.9] - 2026-11-29
 
 ### 🛠️ Fixed

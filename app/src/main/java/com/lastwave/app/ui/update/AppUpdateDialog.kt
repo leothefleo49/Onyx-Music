@@ -136,13 +136,13 @@ private fun AppUpdateDialog(
                     }
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                if (info.isShellUpgradeRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     !(info.isSelfOwnedInstaller && info.canInstallUnknownApps)
                 ) {
                     val statusText = if (!info.canInstallUnknownApps) {
-                        "Allow 'Install unknown apps' once to enable silent auto-updates"
+                        "This release upgrades the native Shell — allow 'Install unknown apps' once to install"
                     } else {
-                        "Confirm this update once so all future updates install silently"
+                        "Confirm this Shell update once — routine app updates apply inside the Shell with zero prompts"
                     }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -153,6 +153,19 @@ private fun AppUpdateDialog(
                             text = statusText,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                } else if (!info.isShellUpgradeRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Hot-swap Shell update • Applies directly inside Onyx Shell with zero Android/Samsung install prompts",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
@@ -200,7 +213,7 @@ private fun AppUpdateDialog(
                         onCheckedChange = onToggleAutoInstall,
                     )
                     Text(
-                        "Auto-install future updates silently in background (Android 12+)",
+                        "Auto-update inside Shell silently in background (zero install prompts)",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -244,6 +257,7 @@ private fun AppUpdateDialog(
                     val primaryLabel = when {
                         info.isInstalling -> "Updating…"
                         info.hasPendingConfirmation -> "Confirm"
+                        info.isPayloadReadyToRestart -> "Restart & Apply"
                         info.isStagedReady -> "Apply now"
                         else -> "Update now"
                     }

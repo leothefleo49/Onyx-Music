@@ -83,10 +83,58 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
         // so new users aren't hit with stacked system permission popups on first launch.
     }
 
+    private var payloadThemeCache: android.content.res.Resources.Theme? = null
+
     override fun attachBaseContext(newBase: Context) {
+        com.lastwave.app.shell.OnyxShellBridge.captureShellResources(newBase)
         // FragmentActivity gets no AppCompat locale backport, so pin the
         // selected locale here on every creation (all API levels).
         super.attachBaseContext(AppLocaleManager.wrap(newBase))
+    }
+
+    override fun getResources(): android.content.res.Resources {
+        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
+            val payloadRes = com.lastwave.app.shell.OnyxShellBridge.getOrCreatePayloadResources(baseContext)
+            if (payloadRes != null) return payloadRes
+        }
+        return super.getResources()
+    }
+
+    override fun getAssets(): android.content.res.AssetManager {
+        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
+            val payloadRes = com.lastwave.app.shell.OnyxShellBridge.getOrCreatePayloadResources(baseContext)
+            if (payloadRes != null) return payloadRes.assets
+        }
+        return super.getAssets()
+    }
+
+    override fun getTheme(): android.content.res.Resources.Theme {
+        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
+            payloadThemeCache?.let { return it }
+            val payloadRes = com.lastwave.app.shell.OnyxShellBridge.getOrCreatePayloadResources(baseContext)
+            if (payloadRes != null) {
+                val created = payloadRes.newTheme()
+                val splashThemeId = payloadRes.getIdentifier("Theme.LastWave.Splash", "style", packageName)
+                if (splashThemeId != 0) {
+                    created.applyStyle(splashThemeId, true)
+                } else {
+                    created.applyStyle(android.R.style.Theme_DeviceDefault_NoActionBar, true)
+                }
+                payloadThemeCache = created
+                return created
+            }
+        }
+        return super.getTheme()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
+            com.lastwave.app.shell.OnyxShellBridge.syncPayloadConfiguration(
+                newConfig,
+                super.getResources().displayMetrics,
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -213,9 +261,17 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
                         (themeState.colorScheme.onPrimary.blue * 255f).toInt(),
                     )
                     val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val shellIconId = runCatching {
+                            val entryName = resources.getResourceEntryName(themeState.appIcon.mipmapRes)
+                            com.lastwave.app.shell.OnyxShellBridge.resolveShellMipmapId(
+                                this@MainShellActivity,
+                                entryName,
+                                themeState.appIcon.mipmapRes,
+                            )
+                        }.getOrDefault(themeState.appIcon.mipmapRes)
                         android.app.ActivityManager.TaskDescription.Builder()
                             .setLabel(getString(R.string.app_name))
-                            .setIcon(themeState.appIcon.mipmapRes)
+                            .setIcon(shellIconId)
                             .setPrimaryColor(primaryArgb)
                             .build()
                     } else {
@@ -298,6 +354,7 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
                             window.decorView.viewTreeObserver.removeOnPreDrawListener(this)
                         }
                         StartupTrail.mark("activity.firstFrame")
+                        com.lastwave.app.shell.OnyxShellBridge.markBootHealthy()
                         return true
                     }
                 },

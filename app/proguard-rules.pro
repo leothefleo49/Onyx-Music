@@ -8,6 +8,12 @@
 
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
 
+# Evergreen Shell <-> Hot-Swap App Payload boundary (must stay stable across releases).
+-keep class com.lastwave.app.shell.** { *; }
+-keep class com.lastwave.app.LastWaveApplication { *; }
+-keep class com.lastwave.app.MainShellActivity { *; }
+-keep class com.lastwave.app.MainActivity { *; }
+
 # JNI exports use the Kotlin class and method names verbatim.
 -keep class com.lastwave.app.playback.NativeAudioEngine { *; }
 -keep class com.lastwave.app.data.lossless.NativeSecrets { *; }

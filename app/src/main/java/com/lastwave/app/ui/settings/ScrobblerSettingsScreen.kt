@@ -240,6 +240,10 @@ class ScrobblerSettingsViewModel @Inject constructor(
         viewModelScope.launch { scrobblerPreferences.setAvoidExternalScrobblerDuplicates(enabled) }
     }
 
+    fun setSkipSpotifyLastFmPush(enabled: Boolean) {
+        viewModelScope.launch { scrobblerPreferences.setSkipSpotifyLastFmPush(enabled) }
+    }
+
     fun setAutoSyncHistory(enabled: Boolean) {
         viewModelScope.launch { scrobblerPreferences.setAutoSyncHistoryEnabled(enabled) }
     }
@@ -260,7 +264,12 @@ class ScrobblerSettingsViewModel @Inject constructor(
     }
 
     fun syncSpotifyRecentHistoryNow() = historySyncManager.syncSpotifyRecentHistory()
-    fun deduplicateHistoryNow() = historySyncManager.deduplicateHistory()
+    suspend fun previewDuplicates(scope: com.lastwave.app.data.scrobble.DedupScope) =
+        historySyncManager.previewDuplicates(scope)
+    fun deduplicateHistoryNow(scope: com.lastwave.app.data.scrobble.DedupScope = com.lastwave.app.data.scrobble.DedupScope.CROSS_SOURCE_ONLY) =
+        historySyncManager.deduplicateHistory(scope)
+    fun resetAllListeningHistory(resyncLastFmAfter: Boolean) =
+        historySyncManager.resetAllListeningHistory(resyncLastFmAfter)
 
     private fun rebuildAppList(
         settings: ScrobblerSettings,
@@ -528,6 +537,8 @@ fun ScrobblerSettingsScreen(
     var showAddRuleDialog by remember { mutableStateOf(false) }
     var showAddAppPicker by remember { mutableStateOf(false) }
     var showDriveImportDialog by remember { mutableStateOf(false) }
+    var showDedupDialog by remember { mutableStateOf(false) }
+    var showResetHistoryDialog by remember { mutableStateOf(false) }
     var driveLinkInput by remember { mutableStateOf("") }
     var blockedArtistInput by remember { mutableStateOf("") }
     var lbTokenInput by remember(uiState.settings.listenBrainzToken) {
@@ -721,9 +732,15 @@ fun ScrobblerSettingsScreen(
                         )
                         ToggleSettingRow(
                             title = "Prevent Last.fm double-scrobbles",
-                            subtitle = "Pause outbound Last.fm pushes for Onyx plays whenever the Last.fm app or another scrobbler is active",
+                            subtitle = "Pause outbound Last.fm pushes whenever the Last.fm app, Pano Scrobbler, or another scrobbler is active",
                             checked = uiState.settings.avoidExternalScrobblerDuplicates,
                             onCheckedChange = viewModel::setAvoidExternalDuplicates,
+                        )
+                        ToggleSettingRow(
+                            title = "Skip pushing Spotify plays to Last.fm",
+                            subtitle = "Recommended if Last.fm's built-in Spotify connection is active — Onyx still saves every Spotify play locally",
+                            checked = uiState.settings.skipSpotifyLastFmPush,
+                            onCheckedChange = viewModel::setSkipSpotifyLastFmPush,
                         )
                         ToggleSettingRow(
                             title = "Push plays to Last.fm",
@@ -732,17 +749,17 @@ fun ScrobblerSettingsScreen(
                             onCheckedChange = viewModel::setPushToLastFm,
                         )
                         ToggleSettingRow(
-                            title = "Auto-sync Spotify & YT Music history",
-                            subtitle = "Periodically pull new plays from connected accounts into your Onyx timeline",
+                            title = "Auto-sync Spotify recent history",
+                            subtitle = "Periodically pull exact-timestamped Spotify plays into your Onyx timeline (YT Music sync stays manual/Takeout to prevent duplicates)",
                             checked = uiState.settings.autoSyncHistoryEnabled,
                             onCheckedChange = viewModel::setAutoSyncHistory,
                         )
                         OutlinedButton(
-                            onClick = viewModel::deduplicateHistoryNow,
+                            onClick = { showDedupDialog = true },
                             enabled = !uiState.syncProgress.isRunning,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Clean Up Duplicate Plays Now")
+                            Text("Preview & Clean Duplicate Plays…")
                         }
                     }
                 }
@@ -1347,7 +1364,76 @@ fun ScrobblerSettingsScreen(
                     }
                 }
             }
+
+            // 8. Danger Zone: Clean Reset & Rebuild All-Time History
+            item {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Danger Zone",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            text = "Start over with a clean listening history slate. Wipes local scrobbles & play counts while keeping all connected accounts, playlists, liked songs, downloads, and settings intact — then optionally re-pulls your full ALL-TIME Last.fm history so you can import Spotify Extended & YouTube/YT Music Takeout cleanly on top.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedButton(
+                            onClick = { showResetHistoryDialog = true },
+                            enabled = !uiState.syncProgress.isRunning && !uiState.isBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Delete,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Reset All Listening History…",
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    if (showDedupDialog) {
+        com.lastwave.app.ui.stats.SafeDuplicateCleanupDialog(
+            totalLocalPlays = uiState.totalLocalScrobbles,
+            onLoadPreview = { scope -> viewModel.previewDuplicates(scope) },
+            onConfirmClean = { scope ->
+                showDedupDialog = false
+                viewModel.deduplicateHistoryNow(scope)
+            },
+            onDismiss = { showDedupDialog = false },
+        )
+    }
+
+    if (showResetHistoryDialog) {
+        com.lastwave.app.ui.stats.DangerResetHistoryDialog(
+            totalLocalPlays = uiState.totalLocalScrobbles,
+            hasLastFmConnected = uiState.lastFmUsername.isNotBlank() &&
+                !uiState.lastFmUsername.equals("Guest User", ignoreCase = true),
+            onConfirmReset = { resyncLastFm ->
+                showResetHistoryDialog = false
+                viewModel.resetAllListeningHistory(resyncLastFm)
+            },
+            onDismiss = { showResetHistoryDialog = false },
+        )
     }
 
     if (showAddAppPicker) {

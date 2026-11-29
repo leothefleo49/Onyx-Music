@@ -77,9 +77,13 @@ object MediaCategoryClassifier {
     )
 
     private val VIDEO_NON_MUSIC_REGEX = Regex(
-        """(\bvlog\b|\bgameplay\b|\bwalkthrough\b|\bplaythrough\b|\blet'?s\s+play\b|\btutorial\b|\bhow\s+to\b|\breview\b|\bunboxing\b|\breaction\b|\breacts?\s+to\b|\btrailer\b|\bteaser\b|\bshorts\b|\blivestream\b|\bvod\b|\bhighlights?\b|\bcompilation\b|\btier\s+list\b|\bexplained\b|\bdocumentary\b|\bvideo\s+essay\b|\bnews\b|\bpatch\s+notes\b|\bspeedrun\b|\bchallenge\b|\bprank\b|\brecipe\b|\bcooking\b|\bworkout\b|\basmr\b|\bpart\s+\d+\b|\bpt\.?\s*\d+\b|\bday\s+in\s+the\s+life\b|\branked\b|\btop\s+\d+\b|\bvs\.?\b|\bminecraft\b|\bfortnite\b|\bvalorant\b|\broblox\b|\bsetup\s+tour\b|\btech\b|\bbenchmark\b)""",
+        """(\bvlog\b|\bgameplay\b|\bwalkthrough\b|\bplaythrough\b|\blet'?s\s+play\b|\btutorial\b|\bhow\s+to\b|\breview\b|\bunboxing\b|\breaction\b|\breacts?\s+to\b|\btrailer\b|\bteaser\b|\bshorts\b|\blivestream\b|\bvod\b|\bhighlights?\b|\bcompilation\b|\btier\s+list\b|\bexplained\b|\bdocumentary\b|\bvideo\s+essay\b|\bnews\b|\bpatch\s+notes\b|\bspeedrun\b|\bchallenge\b|\bprank\b|\brecipe\b|\bcooking\b|\bworkout\b|\basmr\b|\bpart\s+\d+\b|\bpt\.?\s*\d+\b|\bday\s+in\s+the\s+life\b|\branked\b|\btop\s+\d+\b|\bvs\.?\b|\bminecraft\b|\bfortnite\b|\bvalorant\b|\broblox\b|\bsetup\s+tour\b|\btech\b|\bbenchmark\b|\binterview\b|\bbehind\s+the\s+scenes\b|\bmaking\s+of\b|\bq&a\b|\bpodcast\b)""",
         RegexOption.IGNORE_CASE,
     )
+
+    /** True when a YouTube title strongly indicates a non-music video/interview/vlog/podcast. */
+    fun isDefinitelyNonMusicTitle(title: String): Boolean =
+        VIDEO_NON_MUSIC_REGEX.containsMatchIn(title) || PODCAST_TITLE_REGEX.containsMatchIn(title)
 
     private val NON_MUSIC_GENRES = setOf(
         "podcast",

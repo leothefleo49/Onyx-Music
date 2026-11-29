@@ -78,6 +78,19 @@ data class UpdateInfo(
     val hasPendingConfirmation: Boolean = false,
     /** Custom GitHub Releases API URL override (blank = default leothefleo49/Onyx-Music). */
     val customReleaseApiUrl: String = "",
+    /** Installed evergreen Shell API level (incremented only when Manifest/native Shell changes). */
+    val shellVersion: Int = BuildConfig.SHELL_VERSION,
+    /** True ONLY when the release declares `<!-- onyx-shell: N -->` with N > shellVersion. */
+    val isShellUpgradeRequired: Boolean = false,
+    /** True when the current process is executing a hot-swapped payload inside the evergreen Shell. */
+    val isRunningHotSwapPayload: Boolean = false,
+    /** True when a previous hot-swapped payload is saved for instant rollback. */
+    val hasPreviousPayload: Boolean = false,
+    val previousPayloadVersion: String = "",
+    /** True when a verified hot-swap payload is staged and ready to activate on restart (ZERO Samsung UI). */
+    val isPayloadReadyToRestart: Boolean = false,
+    /** Non-blank if the boot watchdog automatically rolled back a crashing payload. */
+    val lastRollbackReason: String? = null,
 )
 
 data class ReleaseAsset(
@@ -147,8 +160,9 @@ class AppUpdateManager @Inject constructor(
     fun setAutoInstallUpdates(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_INSTALL, enabled).apply()
         _updateInfo.update { it.copy(autoInstallUpdates = enabled) }
-        if (enabled && _updateInfo.value.isUpdateAvailable && !_updateInfo.value.isInstalling) {
-            if (hasInstallPermission()) {
+        val info = _updateInfo.value
+        if (enabled && info.isUpdateAvailable && !info.isInstalling) {
+            if (!info.isShellUpgradeRequired || hasInstallPermission()) {
                 downloadAndInstall(context, silentBackground = true)
             }
         }
@@ -205,24 +219,39 @@ class AppUpdateManager @Inject constructor(
     fun refreshInstallCapabilities() {
         val canInstall = hasInstallPermission()
         val selfOwned = isSelfOwnedInstaller()
+        val runtime = com.lastwave.app.shell.OnyxShellBridge.getStatus(context)
         _updateInfo.update {
             it.copy(
                 currentVersion = getCurrentVersion(),
                 canInstallUnknownApps = canInstall,
                 isSelfOwnedInstaller = selfOwned,
+                shellVersion = runtime.shellApiVersion,
+                isRunningHotSwapPayload = runtime.isPayloadActive,
+                hasPreviousPayload = runtime.hasPreviousPayload,
+                previousPayloadVersion = runtime.previousPayloadVersion,
+                isPayloadReadyToRestart = it.isPayloadReadyToRestart || runtime.hasStagedPayload,
+                isStagedReady = it.isStagedReady || runtime.hasStagedPayload,
             )
         }
     }
 
     /**
-     * Called from [MainShellActivity.onResume]. Refreshes install ownership,
-     * delivers any pending OS confirmation directly from the resumed Activity
-     * (never blocked by Android 10+ / One UI background-start restrictions),
-     * continues one-tap ownership setup after returning from system Settings,
-     * applies any staged update when idle, and runs a throttled ETag update check.
+     * Called from [MainShellActivity.onResume]. Refreshes shell/payload & install status,
+     * announces completed hot-swap updates or crash-watchdog rollbacks, delivers any
+     * pending rare shell-APK confirmation from the foreground Activity, and runs a
+     * throttled ETag update check.
      */
     fun onAppForegrounded(activity: Activity? = AppVisibility.resumedActivity) {
         refreshInstallCapabilities()
+
+        // Surface any automatic crash-loop rollback from OnyxShellBridge clearly.
+        val rollbackReason = com.lastwave.app.shell.OnyxShellBridge.consumeLastRollbackReason()
+        if (rollbackReason.isNotBlank()) {
+            _updateInfo.update { it.copy(lastRollbackReason = rollbackReason, installMessage = rollbackReason) }
+            mainHandler.post {
+                Toast.makeText(context.applicationContext, rollbackReason, Toast.LENGTH_LONG).show()
+            }
+        }
 
         // Confirm a completed silent auto-update cleanly on the next open.
         val autoUpdatedTo = prefs.getString(KEY_JUST_AUTO_UPDATED_TO, null)
@@ -247,7 +276,7 @@ class AppUpdateManager @Inject constructor(
             }
         }
 
-        // Layer 1 confirmation delivery: launch pending OS prompt directly from foreground Activity.
+        // Layer 1 confirmation delivery (rare native Shell upgrades only).
         val pending = pendingConfirmationIntent
         if (pending != null && !pendingConfirmationAutoLaunched && activity != null && !activity.isFinishing) {
             pendingConfirmationAutoLaunched = true
@@ -255,10 +284,10 @@ class AppUpdateManager @Inject constructor(
             return
         }
 
-        // If an update APK is already staged and music is paused/idle, commit silently now.
+        // If a rare Shell APK is already staged and music is paused/idle, commit it.
         val stagedFile = existingStagedApk()
-        if (stagedFile != null && isAutoInstallEnabled() && !_updateInfo.value.isInstalling &&
-            !isMusicActivelyPlaying()
+        if (stagedFile != null && _updateInfo.value.isShellUpgradeRequired && isAutoInstallEnabled() &&
+            !_updateInfo.value.isInstalling && !isMusicActivelyPlaying()
         ) {
             scope.launch {
                 commitApkFiles(
@@ -299,10 +328,13 @@ class AppUpdateManager @Inject constructor(
         checkForUpdate(isSilent = true)
     }
 
-    fun getCurrentVersion(): String = try {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: BuildConfig.VERSION_NAME
-    } catch (_: Exception) {
-        BuildConfig.VERSION_NAME
+    fun getCurrentVersion(): String {
+        val bundled = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: BuildConfig.VERSION_NAME
+        } catch (_: Exception) {
+            BuildConfig.VERSION_NAME
+        }
+        return com.lastwave.app.shell.OnyxShellBridge.getActiveAppVersion(bundled)
     }
 
     fun checkForUpdate(isSilent: Boolean = false) {
@@ -385,12 +417,22 @@ class AppUpdateManager @Inject constructor(
                     }
                 }
 
-                val bestAsset = selectBestAsset(
-                    assets = apkAssets,
-                    isUncompressed = isUncompressedBuild(),
-                    sdkInt = Build.VERSION.SDK_INT,
-                    isVivoOrigin = BuildConfig.VIVO_ORIGIN,
-                )
+                val shellUpgradeRequired = isShellUpgradeRequired(releaseNotes, BuildConfig.SHELL_VERSION)
+                val bestAsset = if (!shellUpgradeRequired) {
+                    selectPayloadAsset(apkAssets) ?: selectBestAsset(
+                        assets = apkAssets,
+                        isUncompressed = isUncompressedBuild(),
+                        sdkInt = Build.VERSION.SDK_INT,
+                        isVivoOrigin = BuildConfig.VIVO_ORIGIN,
+                    )
+                } else {
+                    selectBestAsset(
+                        assets = apkAssets,
+                        isUncompressed = isUncompressedBuild(),
+                        sdkInt = Build.VERSION.SDK_INT,
+                        isVivoOrigin = BuildConfig.VIVO_ORIGIN,
+                    )
+                }
                 val downloadUrl = bestAsset?.downloadUrl ?: releaseUrl
                 val downloadFileName = bestAsset?.name
 
@@ -404,14 +446,23 @@ class AppUpdateManager @Inject constructor(
                 val isDismissed = dismissedVersion == cleanTag
                 val canInstall = hasInstallPermission()
                 val selfOwned = isSelfOwnedInstaller()
+                val runtimeStatus = com.lastwave.app.shell.OnyxShellBridge.getStatus(context)
 
+                // Hot-swap payload updates NEVER need PackageInstaller or "Install unknown apps"!
+                // Only rare native Shell upgrades (`<!-- onyx-shell: N -->` > BuildConfig.SHELL_VERSION)
+                // require Android's PackageInstaller permission.
                 val alreadyAttemptedForTag = lastAutoAttemptedVersion == cleanTag && cleanTag.isNotBlank()
                 val canAutoInstall = isSilent && hasNewer && !isDismissed && isAutoInstallEnabled() &&
-                    !bestAsset?.downloadUrl.isNullOrBlank() && canInstall
+                    !bestAsset?.downloadUrl.isNullOrBlank() && (!shellUpgradeRequired || canInstall)
                 val autoOpen = isSilent && hasNewer && !isDismissed && !alreadyAttemptedForTag && !canAutoInstall
                 if (autoOpen) lastAutoAttemptedVersion = cleanTag
 
-                val alreadyStaged = hasNewer && stagedApkFile(cleanTag).let { it.isFile && it.length() > MIN_APK_BYTES }
+                val alreadyStagedPayload = hasNewer && !shellUpgradeRequired &&
+                    runtimeStatus.hasStagedPayload &&
+                    runtimeStatus.stagedPayloadVersion == cleanTag
+                val alreadyStagedApk = hasNewer && shellUpgradeRequired &&
+                    stagedApkFile(cleanTag).let { it.isFile && it.length() > MIN_APK_BYTES }
+                val alreadyStaged = alreadyStagedPayload || alreadyStagedApk
                 if (alreadyStaged) stagedVersion = cleanTag
 
                 _updateInfo.update {
@@ -432,14 +483,23 @@ class AppUpdateManager @Inject constructor(
                         autoInstallUpdates = isAutoInstallEnabled(),
                         canInstallUnknownApps = canInstall,
                         isSelfOwnedInstaller = selfOwned,
+                        isShellUpgradeRequired = shellUpgradeRequired,
+                        isRunningHotSwapPayload = runtimeStatus.isPayloadActive,
+                        hasPreviousPayload = runtimeStatus.hasPreviousPayload,
+                        previousPayloadVersion = runtimeStatus.previousPayloadVersion,
+                        isPayloadReadyToRestart = alreadyStagedPayload,
                         isStagedReady = alreadyStaged,
                         message = if (!isSilent) {
-                            if (hasNewer) "New version $cleanTag available!" else "You're on the latest version ($currentVersion)"
+                            if (hasNewer) {
+                                if (shellUpgradeRequired) "Shell update $cleanTag available!" else "App update $cleanTag available (instant hot-swap)!"
+                            } else {
+                                "You're on the latest version ($currentVersion)"
+                            }
                         } else null,
                     )
                 }
 
-                if (canAutoInstall && !alreadyAttemptedForTag) {
+                if (canAutoInstall && !alreadyAttemptedForTag && !alreadyStagedPayload) {
                     lastAutoAttemptedVersion = cleanTag
                     downloadAndInstall(context, silentBackground = true)
                 }
@@ -566,9 +626,28 @@ class AppUpdateManager @Inject constructor(
     }
 
     /**
-     * Immediately applies a previously downloaded & staged update APK.
+     * Immediately applies a previously downloaded & staged update:
+     * - For hot-swap payloads: promotes to `active/payload.apk` and restarts the app process
+     *   in-place with ZERO Samsung PackageInstaller UI!
+     * - For rare native Shell APK upgrades: commits the staged APK via PackageInstaller.
      */
     fun applyStagedUpdateNow(hostContext: Context) {
+        val runtime = com.lastwave.app.shell.OnyxShellBridge.getStatus(context)
+        if (!_updateInfo.value.isShellUpgradeRequired &&
+            (runtime.hasStagedPayload || _updateInfo.value.isPayloadReadyToRestart)
+        ) {
+            deferredCommitWatcher?.cancel()
+            val targetVer = runtime.stagedPayloadVersion.ifBlank { _updateInfo.value.latestVersion }
+            if (runtime.hasStagedPayload) {
+                com.lastwave.app.shell.OnyxShellBridge.promoteStagedPayloadNow(context)
+            }
+            if (targetVer.isNotBlank()) {
+                prefs.edit().putString(KEY_JUST_AUTO_UPDATED_TO, targetVer).apply()
+            }
+            runCatching { musicPlayer.get().persistPlaybackSessionNow() }
+            com.lastwave.app.shell.OnyxShellBridge.restartProcessInPlace(hostContext)
+            return
+        }
         val staged = existingStagedApk()
         if (staged == null) {
             downloadAndInstall(hostContext, silentBackground = false)
@@ -585,19 +664,49 @@ class AppUpdateManager @Inject constructor(
     }
 
     /**
-     * Downloads and verifies the release APK, then either commits it silently
-     * immediately (if idle or user-initiated) or stages it to install the moment
-     * playback pauses (so silent background updates never cut off a song mid-listen).
+     * Rolls back from the currently active hot-swapped payload to the saved previous payload
+     * (exact mirror of MiniMuse's `previous.whl` rollback) and restarts cleanly in-place.
+     */
+    fun rollbackToPreviousPayload(hostContext: Context): Boolean {
+        val ok = com.lastwave.app.shell.OnyxShellBridge.rollbackToPreviousPayload(context)
+        if (!ok) {
+            _updateInfo.update { it.copy(installMessage = "No previous app version available to roll back to.") }
+            return false
+        }
+        runCatching { musicPlayer.get().persistPlaybackSessionNow() }
+        com.lastwave.app.shell.OnyxShellBridge.restartProcessInPlace(hostContext)
+        return true
+    }
+
+    /**
+     * Clears hot-swapped payloads and restarts directly into the built-in Shell APK.
+     */
+    fun resetToBundledShell(hostContext: Context) {
+        com.lastwave.app.shell.OnyxShellBridge.resetToBundledShell(context)
+        runCatching { musicPlayer.get().persistPlaybackSessionNow() }
+        com.lastwave.app.shell.OnyxShellBridge.restartProcessInPlace(hostContext)
+    }
+
+    /**
+     * Downloads and verifies the release:
+     * - Routine releases (`!isShellUpgradeRequired`): uses MiniMuse-style **evergreen Shell +
+     *   hot-swappable payload** — verifies the RSA-4096 certificate against the installed Shell,
+     *   locks the payload strictly read-only (`0444`), and applies with **ZERO Samsung PackageInstaller UI**!
+     * - Rare native Shell upgrades (`<!-- onyx-shell: N -->` > BuildConfig.SHELL_VERSION):
+     *   commits the Shell APK via Android's PackageInstaller.
      */
     fun downloadAndInstall(hostContext: Context, silentBackground: Boolean = false) {
-        val url = _updateInfo.value.downloadUrl?.takeIf { it.isNotBlank() }
+        val info = _updateInfo.value
+        val url = info.downloadUrl?.takeIf { it.isNotBlank() }
             ?: return openReleasePage(hostContext)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !hasInstallPermission()) {
+        val useHotSwapPayload = !info.isShellUpgradeRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+        if (!useHotSwapPayload && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !hasInstallPermission()) {
             _updateInfo.update {
                 it.copy(
                     showDialog = true,
                     canInstallUnknownApps = false,
-                    installMessage = "Allow Onyx Music to install unknown apps, then tap Update again.",
+                    installMessage = "Allow Onyx Music to install unknown apps for this Shell update, then tap Update again.",
                 )
             }
             if (!silentBackground) {
@@ -607,14 +716,24 @@ class AppUpdateManager @Inject constructor(
         }
         if (_updateInfo.value.isInstalling) return
 
-        val targetVersion = _updateInfo.value.latestVersion.ifBlank { "latest" }
-        val existingStaged = stagedApkFile(targetVersion).takeIf { it.isFile && it.length() > MIN_APK_BYTES }
-        if (existingStaged != null && verifyApkFile(existingStaged)) {
-            stagedVersion = targetVersion
-            scope.launch {
-                handleVerifiedApkReady(existingStaged, targetVersion, silentBackground)
+        val targetVersion = info.latestVersion.ifBlank { "latest" }
+        if (useHotSwapPayload) {
+            val runtime = com.lastwave.app.shell.OnyxShellBridge.getStatus(context)
+            if (runtime.hasStagedPayload && runtime.stagedPayloadVersion == targetVersion) {
+                if (!silentBackground) {
+                    applyStagedUpdateNow(hostContext)
+                }
+                return
             }
-            return
+        } else {
+            val existingStaged = stagedApkFile(targetVersion).takeIf { it.isFile && it.length() > MIN_APK_BYTES }
+            if (existingStaged != null && verifyApkFile(existingStaged)) {
+                stagedVersion = targetVersion
+                scope.launch {
+                    handleVerifiedApkReady(existingStaged, targetVersion, silentBackground)
+                }
+                return
+            }
         }
 
         scope.launch {
@@ -623,7 +742,11 @@ class AppUpdateManager @Inject constructor(
                     isInstalling = true,
                     installProgress = 0f,
                     hasPendingConfirmation = false,
-                    installMessage = "Downloading update…",
+                    installMessage = if (useHotSwapPayload) {
+                        "Downloading v$targetVersion app update…"
+                    } else {
+                        "Downloading Shell update…"
+                    },
                 )
             }
             val tempFile = File(context.cacheDir, "onyx_update_tmp_${System.currentTimeMillis()}.apk")
@@ -644,7 +767,7 @@ class AppUpdateManager @Inject constructor(
                                 copied += read
                                 if (total > 0L) {
                                     _updateInfo.update {
-                                        it.copy(installProgress = (copied.toFloat() / total).coerceIn(0f, 0.94f))
+                                        it.copy(installProgress = (copied.toFloat() / total).coerceIn(0f, 0.92f))
                                     }
                                 }
                             }
@@ -661,6 +784,77 @@ class AppUpdateManager @Inject constructor(
 
                 if (!verifyApkFile(tempFile)) {
                     error("Downloaded file failed APK integrity check")
+                }
+
+                if (useHotSwapPayload) {
+                    _updateInfo.update {
+                        it.copy(
+                            installProgress = 0.95f,
+                            installMessage = "Verifying signature & activating v$targetVersion…",
+                        )
+                    }
+                    val verify = com.lastwave.app.shell.OnyxShellBridge.verifyPayloadSignatureMatchesShell(
+                        context,
+                        tempFile,
+                    )
+                    if (!verify.valid) {
+                        error(verify.reason.ifBlank { "Payload signature mismatch" })
+                    }
+                    val playing = isMusicActivelyPlaying()
+                    val activateNow = !silentBackground || !playing
+                    val stagedOk = com.lastwave.app.shell.OnyxShellBridge.stageOrActivatePayload(
+                        context,
+                        tempFile,
+                        targetVersion,
+                        verify.sha256,
+                        activeReleaseApiUrl(),
+                        verify.entryApplication,
+                        verify.entryActivity,
+                        activateNow,
+                    )
+                    runCatching { tempFile.delete() }
+                    if (!stagedOk) {
+                        error("Could not stage read-only app payload")
+                    }
+                    stagedVersion = targetVersion
+                    prefs.edit().putString(KEY_JUST_AUTO_UPDATED_TO, targetVersion).apply()
+
+                    if (!silentBackground) {
+                        _updateInfo.update {
+                            it.copy(
+                                isInstalling = false,
+                                installProgress = 1f,
+                                isStagedReady = true,
+                                isPayloadReadyToRestart = true,
+                                installMessage = "Restarting into v$targetVersion…",
+                            )
+                        }
+                        runCatching { musicPlayer.get().persistPlaybackSessionNow() }
+                        delay(250L)
+                        com.lastwave.app.shell.OnyxShellBridge.restartProcessInPlace(hostContext)
+                        return@launch
+                    }
+
+                    // Silent background hot-swap: ZERO Samsung UI, ZERO audio interruption!
+                    _updateInfo.update {
+                        it.copy(
+                            isInstalling = false,
+                            installProgress = 1f,
+                            isStagedReady = true,
+                            isPayloadReadyToRestart = true,
+                            installMessage = if (activateNow) {
+                                "v$targetVersion installed inside Shell — ready on next launch (or tap Apply now)."
+                            } else {
+                                "v$targetVersion downloaded — activates automatically as soon as playback pauses."
+                            },
+                        )
+                    }
+                    postUpdatedSuccessNotification(context, targetVersion)
+                    if (!activateNow) {
+                        watchForIdlePayloadPromote(targetVersion)
+                    }
+                    refreshInstallCapabilities()
+                    return@launch
                 }
 
                 cleanupOldStagedApks(keepName = stagedApkFile(targetVersion).name)
@@ -683,6 +877,35 @@ class AppUpdateManager @Inject constructor(
                         showDialog = !silentBackground || it.showDialog,
                         installMessage = "Update download failed: ${error.message ?: "unknown error"}",
                     )
+                }
+            }
+        }
+    }
+
+    private fun watchForIdlePayloadPromote(targetVersion: String) {
+        deferredCommitWatcher?.cancel()
+        deferredCommitWatcher = scope.launch {
+            var idleSinceMs = 0L
+            while (isActive) {
+                delay(1_000L)
+                if (!isAutoInstallEnabled()) return@launch
+                if (!isMusicActivelyPlaying()) {
+                    if (idleSinceMs == 0L) {
+                        idleSinceMs = SystemClock.elapsedRealtime()
+                    } else if (SystemClock.elapsedRealtime() - idleSinceMs >= PLAYBACK_IDLE_SETTLE_MS) {
+                        com.lastwave.app.shell.OnyxShellBridge.promoteStagedPayloadNow(context)
+                        refreshInstallCapabilities()
+                        _updateInfo.update {
+                            it.copy(
+                                isStagedReady = true,
+                                isPayloadReadyToRestart = true,
+                                installMessage = "v$targetVersion ready — will launch automatically next time you open Onyx, or tap Apply now.",
+                            )
+                        }
+                        return@launch
+                    }
+                } else {
+                    idleSinceMs = 0L
                 }
             }
         }
@@ -994,6 +1217,30 @@ class AppUpdateManager @Inject constructor(
         private const val RESUME_CHECK_COOLDOWN_MS = 15L * 60L * 1000L
         private const val PERIODIC_CHECK_INTERVAL_MS = 2L * 60L * 60L * 1000L
         private const val PLAYBACK_IDLE_SETTLE_MS = 2_000L
+        private val SHELL_TAG_REGEX = Regex("""<!--\s*onyx-shell:\s*(\d+)\s*-->""", RegexOption.IGNORE_CASE)
+
+        /** Parses optional `<!-- onyx-shell: N -->` from GitHub release notes (MiniMuse convention). */
+        fun parseRequiredShellVersion(releaseBody: String?): Int? {
+            if (releaseBody.isNullOrBlank()) return null
+            return SHELL_TAG_REGEX.find(releaseBody)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        }
+
+        /**
+         * Returns true ONLY when the GitHub release explicitly declares a newer native
+         * Shell API version (`<!-- onyx-shell: N -->` with `N > installedShellVersion`).
+         * Routine app updates return false and apply inside the evergreen Shell with ZERO OS prompts.
+         */
+        fun isShellUpgradeRequired(releaseBody: String?, installedShellVersion: Int): Boolean {
+            val declared = parseRequiredShellVersion(releaseBody) ?: return false
+            return declared > installedShellVersion
+        }
+
+        /** Selects an explicit payload asset (`*payload*.apk`) if attached to a release. */
+        fun selectPayloadAsset(assets: List<ReleaseAsset>): ReleaseAsset? =
+            assets.firstOrNull { asset ->
+                val lower = asset.name.lowercase()
+                lower.endsWith(".apk") && lower.contains("payload") && asset.downloadUrl.isNotBlank()
+            }
 
         @Volatile internal var activeInstance: AppUpdateManager? = null
 
@@ -1083,8 +1330,13 @@ class AppUpdateManager @Inject constructor(
                 confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 piFlags,
             )
+            val shellIcon = com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                context,
+                "ic_lastwave_logo_mono",
+                R.drawable.ic_lastwave_logo_mono,
+            )
             val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_lastwave_logo_mono)
+                .setSmallIcon(shellIcon)
                 .setContentTitle("Onyx Music update ready")
                 .setContentText("Tap once to confirm — future updates install silently")
                 .setAutoCancel(true)
@@ -1103,8 +1355,13 @@ class AppUpdateManager @Inject constructor(
             val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
             val pendingIntent = PendingIntent.getActivity(context, UPDATE_NOTIFICATION_ID + 1, launch, piFlags)
+            val shellIcon = com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                context,
+                "ic_lastwave_logo_mono",
+                R.drawable.ic_lastwave_logo_mono,
+            )
             val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_lastwave_logo_mono)
+                .setSmallIcon(shellIcon)
                 .setContentTitle("Onyx Music updated")
                 .setContentText("Automatically updated to v$versionName")
                 .setAutoCancel(true)

@@ -144,9 +144,11 @@ class ScrobbleRulesEngineTest {
         val keyB = normalizeScrobbleTrackKey("  RADIOHEAD ", "nude")
         val otherKey = normalizeScrobbleTrackKey("Radiohead", "Reckoner")
 
-        assertTrue(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 1_120_000L))
-        assertTrue(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 900_000L))
-        assertFalse(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 1_120_001L))
+        assertTrue(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 1_045_000L))
+        assertFalse(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 1_045_001L))
+        assertTrue(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 1_120_000L, windowMs = 120_000L))
+        assertTrue(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 900_000L, windowMs = 120_000L))
+        assertFalse(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, keyB, 1_120_001L, windowMs = 120_000L))
         assertFalse(ScrobbleRulesEngine.isDuplicateScrobble(keyA, 1_000_000L, otherKey, 1_010_000L))
     }
 

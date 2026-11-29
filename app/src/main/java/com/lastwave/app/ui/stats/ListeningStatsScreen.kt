@@ -95,6 +95,8 @@ fun ListeningStatsScreen(
     var showWrapped by remember { mutableStateOf(false) }
     var showSyncHubSheet by remember { mutableStateOf(false) }
     var showDriveImportDialog by remember { mutableStateOf(false) }
+    var showDedupDialog by remember { mutableStateOf(false) }
+    var showResetHistoryDialog by remember { mutableStateOf(false) }
     var driveLinkInput by remember { mutableStateOf("") }
 
     val importFileLauncher = rememberLauncherForActivityResult(
@@ -961,12 +963,24 @@ fun ListeningStatsScreen(
                 ) {
                     TextButton(
                         onClick = {
-                            viewModel.deduplicateHistoryNow()
                             showSyncHubSheet = false
+                            showDedupDialog = true
                         },
                         enabled = !uiState.syncProgress.isRunning,
                     ) {
-                        Text("Clean Up Duplicates")
+                        Text("Clean Duplicates…")
+                    }
+                    TextButton(
+                        onClick = {
+                            showSyncHubSheet = false
+                            showResetHistoryDialog = true
+                        },
+                        enabled = !uiState.syncProgress.isRunning,
+                    ) {
+                        Text(
+                            text = "Reset History…",
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                     TextButton(
                         onClick = {
@@ -974,11 +988,35 @@ fun ListeningStatsScreen(
                             showScrobblerControls = true
                         },
                     ) {
-                        Text("Scrobbler Settings")
+                        Text("Settings")
                     }
                 }
             }
         }
+    }
+
+    if (showDedupDialog) {
+        SafeDuplicateCleanupDialog(
+            totalLocalPlays = viewModel.totalStoredEventsCount(),
+            onLoadPreview = { scope -> viewModel.previewDuplicates(scope) },
+            onConfirmClean = { scope ->
+                showDedupDialog = false
+                viewModel.deduplicateHistoryNow(scope)
+            },
+            onDismiss = { showDedupDialog = false },
+        )
+    }
+
+    if (showResetHistoryDialog) {
+        DangerResetHistoryDialog(
+            totalLocalPlays = viewModel.totalStoredEventsCount(),
+            hasLastFmConnected = viewModel.isLastFmConnected(),
+            onConfirmReset = { resyncLastFm ->
+                showResetHistoryDialog = false
+                viewModel.resetAllListeningHistory(resyncLastFm)
+            },
+            onDismiss = { showResetHistoryDialog = false },
+        )
     }
 
     if (showDriveImportDialog) {

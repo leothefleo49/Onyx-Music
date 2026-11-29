@@ -133,6 +133,8 @@ class SettingsViewModel @Inject constructor(
     fun setAutoInstallUpdates(enabled: Boolean) = appUpdateManager.setAutoInstallUpdates(enabled)
     fun claimSilentUpdateOwnership(context: android.content.Context) = appUpdateManager.claimSilentUpdateOwnership(context)
     fun applyStagedUpdate(context: android.content.Context) = appUpdateManager.applyStagedUpdateNow(context)
+    fun rollbackHotSwapUpdate(context: android.content.Context) = appUpdateManager.rollbackToPreviousPayload(context)
+    fun resetToBundledShell(context: android.content.Context) = appUpdateManager.resetToBundledShell(context)
     fun setCustomReleaseFeed(rawUrl: String): String = appUpdateManager.setCustomReleaseApiUrl(rawUrl)
     fun setAutoBestAudioOutput(enabled: Boolean) = launchSettingsAction("update auto-best output") {
         settingsPreferences.setAutoBestAudioOutput(enabled)

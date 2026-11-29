@@ -402,8 +402,43 @@ internal fun MusicPlaybackService.buildNotification(state: MusicPlayerState, art
             // rows) show these titles verbatim — "Play or pause" looked broken,
             // so the play action always reads the actual current state.
             val playPauseLabel = if (state.isPlaying) "Pause" else "Play"
+            val shellSmallIcon = com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                this,
+                "ic_lastwave_logo_mono",
+                R.drawable.ic_lastwave_logo_mono,
+            )
+            val shellLikeIcon = runCatching {
+                com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                    this,
+                    resources.getResourceEntryName(likeIcon),
+                    likeIcon,
+                )
+            }.getOrDefault(likeIcon)
+            val shellPrevIcon = com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                this,
+                "ic_widget_skip_previous",
+                R.drawable.ic_widget_skip_previous,
+            )
+            val playIconRes = if (state.isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
+            val shellPlayIcon = com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                this,
+                if (state.isPlaying) "ic_widget_pause" else "ic_widget_play",
+                playIconRes,
+            )
+            val shellNextIcon = com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                this,
+                "ic_widget_skip_next",
+                R.drawable.ic_widget_skip_next,
+            )
+            val shellRepeatIcon = runCatching {
+                com.lastwave.app.shell.OnyxShellBridge.resolveShellDrawableId(
+                    this,
+                    resources.getResourceEntryName(repeatIcon),
+                    repeatIcon,
+                )
+            }.getOrDefault(repeatIcon)
             return builder
-                .setSmallIcon(R.drawable.ic_lastwave_logo_mono)
+                .setSmallIcon(shellSmallIcon)
                 .setContentTitle(state.current?.title ?: "Onyx Music")
                 .setContentText(state.current?.artist ?: "Music player")
                 .setSubText(state.current?.album)
@@ -416,11 +451,11 @@ internal fun MusicPlaybackService.buildNotification(state: MusicPlayerState, art
                 .setColor(notificationAccentColor)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setStyle(mediaStyle)
-                .addAction(Notification.Action.Builder(likeIcon, likeLabel, serviceAction(ACTION_LIKE, 7)).build())
-                .addAction(Notification.Action.Builder(R.drawable.ic_widget_skip_previous, "Previous", serviceAction(ACTION_PREVIOUS, 1)).build())
-                .addAction(Notification.Action.Builder(if (state.isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play, playPauseLabel, serviceAction(ACTION_TOGGLE, 2)).build())
-                .addAction(Notification.Action.Builder(R.drawable.ic_widget_skip_next, "Next", serviceAction(ACTION_NEXT, 3)).build())
-                .addAction(Notification.Action.Builder(repeatIcon, repeatLabel, serviceAction(ACTION_TOGGLE_REPEAT, 6)).build())
+                .addAction(Notification.Action.Builder(shellLikeIcon, likeLabel, serviceAction(ACTION_LIKE, 7)).build())
+                .addAction(Notification.Action.Builder(shellPrevIcon, "Previous", serviceAction(ACTION_PREVIOUS, 1)).build())
+                .addAction(Notification.Action.Builder(shellPlayIcon, playPauseLabel, serviceAction(ACTION_TOGGLE, 2)).build())
+                .addAction(Notification.Action.Builder(shellNextIcon, "Next", serviceAction(ACTION_NEXT, 3)).build())
+                .addAction(Notification.Action.Builder(shellRepeatIcon, repeatLabel, serviceAction(ACTION_TOGGLE_REPEAT, 6)).build())
                 .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Stop", serviceAction(ACTION_STOP, 4)).build())
                 .apply {
                     // setColorized is API 26+; calling it on Android 7.x throws

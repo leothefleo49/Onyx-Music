@@ -125,11 +125,22 @@ class ScrobbleSyncEngine @Inject constructor(
         return installed
     }
 
-    /** True when outbound Last.fm push for Onyx playback should be skipped to prevent doubling. */
+    /**
+     * True when outbound Last.fm push should be skipped to prevent doubling on Last.fm
+     * (local Onyx stats are ALWAYS still saved!):
+     *  - Global push switch is off
+     *  - An external NotificationListener scrobbler (Last.fm app, Pano, etc.) is active
+     *    on this device (it watches both Onyx AND external players!)
+     *  - Source is Spotify and `skipSpotifyLastFmPush` is enabled (prevents doubling with
+     *    Last.fm's built-in server-side Spotify scrobbling integration)
+     */
     fun isDoubleScrobbleGuardActive(settings: ScrobblerSettings, sourcePackage: String): Boolean {
         if (!settings.pushToLastFm) return true
+        val pkgLower = sourcePackage.trim().lowercase()
+        if (settings.skipSpotifyLastFmPush && pkgLower.startsWith("com.spotify.")) {
+            return true
+        }
         if (!settings.avoidExternalScrobblerDuplicates) return false
-        if (sourcePackage != context.packageName) return false
         return detectActiveExternalScrobblers().isNotEmpty()
     }
 
@@ -290,19 +301,73 @@ class ScrobbleSyncEngine @Inject constructor(
         val trackKey = normalizeScrobbleTrackKey(edited.artist, edited.title)
         val canonicalKey = canonicalScrobbleKey(edited.artist, edited.title)
 
-        // Deduplicate rapid/mirror/cross-source scrobbles within +/- 5 minutes using canonical keys
-        val nearby = eventDao.getWindow(
-            minTimeMs = canonicalTsMs - CROSS_SOURCE_DEDUP_WINDOW_MS,
-            maxTimeMs = canonicalTsMs + CROSS_SOURCE_DEDUP_WINDOW_MS,
+        val effectiveDuration = if (durationMs > 0L) durationMs else 210_000L
+        val effectiveListened = if (listenedMs > 0L) listenedMs else effectiveDuration
+
+        val candidatePreview = ScrobbleEventEntity(
+            trackKey = trackKey,
+            title = edited.title,
+            artist = edited.artist,
+            album = edited.album,
+            genre = genre.trim(),
+            artworkUrl = artworkUrl,
+            durationMs = effectiveDuration,
+            listenedMs = effectiveListened,
+            startedAtMs = startedAtMs,
+            scrobbledAtMs = canonicalTsMs,
+            sourcePackage = sourcePackage,
+            sourceAppName = sourceAppName.ifBlank { DEFAULT_OWN_APP_NAME },
+            mediaCategory = resolvedCategory,
         )
-        val existing = nearby.firstOrNull { prev ->
-            (prev.trackKey == trackKey || canonicalScrobbleKey(prev.artist, prev.title) == canonicalKey) &&
-                kotlin.math.abs(prev.scrobbledAtMs - canonicalTsMs) <= LIVE_DEDUP_WINDOW_MS
-        }
+
+        // Origin-aware live deduplication:
+        //  - Same origin: only suppresses rapid <30s glitch double-fires (preserves real consecutive replays!)
+        //  - Cross-origin: checks start/mid/end alignment within ±2 min (prevents Onyx + external / Last.fm / Spotify doubling!)
+        val nearbyWindowMs = maxOf(CROSS_SOURCE_DEDUP_WINDOW_MS, effectiveDuration + 180_000L)
+            .coerceAtMost(MAX_CROSS_SOURCE_DEDUP_WINDOW_MS)
+        val nearby = eventDao.getWindow(
+            minTimeMs = canonicalTsMs - nearbyWindowMs,
+            maxTimeMs = canonicalTsMs + nearbyWindowMs,
+        )
+        val existing = nearby
+            .asSequence()
+            .filter { prev -> prev.trackKey == trackKey || canonicalScrobbleKey(prev.artist, prev.title) == canonicalKey }
+            .mapNotNull { prev ->
+                val delta = ScrobbleDeduplicator.matchDeltaMsOrNull(
+                    a = prev,
+                    b = candidatePreview,
+                    ownPackage = context.packageName,
+                    allowSameOriginGlitch = true,
+                )
+                if (delta != null) prev to delta else null
+            }
+            .minByOrNull { it.second }
+            ?.first
         if (existing != null) {
-            // Merge better duration/listened time if the new report is richer.
-            if (listenedMs > existing.listenedMs) {
-                eventDao.updateFinalListened(existing.id, listenedMs, existing.completed, existing.wasSkipped)
+            // Merge better duration/listened time/metadata if the new report is richer.
+            val merged = ScrobbleDeduplicator.mergeMetadata(
+                primary = if (ScrobbleDeduplicator.sourceRichnessScore(candidatePreview, context.packageName) >
+                    ScrobbleDeduplicator.sourceRichnessScore(existing, context.packageName)
+                ) {
+                    candidatePreview.copy(
+                        id = existing.id,
+                        lastFmSyncStatus = existing.lastFmSyncStatus,
+                        listenBrainzSyncStatus = existing.listenBrainzSyncStatus,
+                    )
+                } else {
+                    existing
+                },
+                secondary = if (ScrobbleDeduplicator.sourceRichnessScore(candidatePreview, context.packageName) >
+                    ScrobbleDeduplicator.sourceRichnessScore(existing, context.packageName)
+                ) {
+                    existing
+                } else {
+                    candidatePreview
+                },
+            )
+            if (merged != existing) {
+                eventDao.update(merged)
+                _scrobbleEvents.tryEmit(Unit)
             }
             return@withContext RemoteResult.Success
         }
@@ -316,8 +381,9 @@ class ScrobbleSyncEngine @Inject constructor(
             session.sessionKey.isNotBlank()
         val wantsListenBrainz = isMusic && settings.listenBrainzEnabled && settings.listenBrainzToken.isNotBlank()
 
-        val effectiveDuration = if (durationMs > 0L) durationMs else 210_000L
-        val effectiveListened = if (listenedMs > 0L) listenedMs else effectiveDuration
+        if (settings.historyExplicitlyReset) {
+            runCatching { scrobblerPreferences.setHistoryExplicitlyReset(false) }
+        }
         val activeOutputLabel = runCatching {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
             val outs = am?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
@@ -783,125 +849,52 @@ class ScrobbleSyncEngine @Inject constructor(
     }
 
     /**
-     * Scans the entire scrobble database and removes cross-source duplicate plays
-     * (same canonical artist + track within a duration-aware window across Onyx,
-     * Last.fm, Spotify Extended/Account exports, and YouTube / YT Music Takeout),
-     * merging richer metadata (artwork, genre, album, exact ms_played, loved flag)
-     * into the surviving row so nothing is lost and nothing is double-counted.
-     * @return number of duplicate rows removed.
+     * Non-destructive duplicate scan returning exact counts, source-pair breakdown,
+     * and sample pairs so the user can review before removing anything.
+     * Guarantees legitimate consecutive/back-to-back replays are NEVER deleted.
      */
-    suspend fun deduplicateDatabase(): Int = withContext(Dispatchers.IO) {
-        val all = eventDao.getAll().sortedBy { minTimestampOf(it) }
-        if (all.size < 2) return@withContext 0
-
-        val lastKeptByKey = HashMap<String, ScrobbleEventEntity>()
-        val idsToDelete = mutableListOf<Long>()
-        val updatedWinners = LinkedHashMap<Long, ScrobbleEventEntity>()
-
-        for (ev in all) {
-            val cKey = canonicalScrobbleKey(ev.artist, ev.title)
-            if (cKey.isBlank()) continue
-            val prev = lastKeptByKey[cKey]
-            if (prev != null && areSamePlayEvent(prev, ev)) {
-                val (winner, loser) = if (sourceRichnessScore(ev) > sourceRichnessScore(prev)) {
-                    mergeScrobbleMetadata(primary = ev, secondary = prev) to prev
-                } else {
-                    mergeScrobbleMetadata(primary = prev, secondary = ev) to ev
-                }
-                idsToDelete += loser.id
-                updatedWinners.remove(loser.id)
-                updatedWinners[winner.id] = winner
-                lastKeptByKey[cKey] = winner
-            } else {
-                lastKeptByKey[cKey] = ev
-            }
-        }
-        if (updatedWinners.isNotEmpty()) {
-            updatedWinners.values.forEach { winner -> eventDao.update(winner) }
-        }
-        if (idsToDelete.isNotEmpty()) {
-            idsToDelete.chunked(400).forEach { chunk -> eventDao.deleteByIds(chunk) }
-            _scrobbleEvents.tryEmit(Unit)
-        }
-        idsToDelete.size
+    suspend fun previewDeduplication(
+        scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY,
+        customCutoffMs: Long? = null,
+    ): DedupPlan = withContext(Dispatchers.IO) {
+        val all = eventDao.getAll()
+        ScrobbleDeduplicator.planDeduplication(
+            allEvents = all,
+            ownPackage = context.packageName,
+            scope = scope,
+            customCutoffMs = customCutoffMs,
+        )
     }
-
-    private fun minTimestampOf(e: ScrobbleEventEntity): Long =
-        if (e.startedAtMs > 0L) minOf(e.startedAtMs, e.scrobbledAtMs) else e.scrobbledAtMs
-
-    private fun sourceRichnessScore(e: ScrobbleEventEntity): Int {
-        var s = 0
-        when {
-            e.sourcePackage == context.packageName -> s += 6
-            e.sourcePackage == "com.spotify.music" -> s += 5 // Exact ms_played & timestamps
-            e.sourcePackage == "com.google.android.apps.youtube.music" && !isSyntheticYtHistory(e) -> s += 4
-            e.sourcePackage == "fm.last.android" -> s += 3
-            isSyntheticYtHistory(e) -> s += 1
-            else -> s += 2
-        }
-        if (!e.artworkUrl.isNullOrBlank()) s += 2
-        if (e.genre.isNotBlank()) s += 2
-        if (e.album.isNotBlank()) s += 1
-        if (e.outputDevice.isNotBlank()) s += 1
-        if (e.listenedMs > 0L && e.listenedMs != 210_000L) s += 2
-        return s
-    }
-
-    private fun isSyntheticYtHistory(e: ScrobbleEventEntity): Boolean =
-        e.sourceAppName.equals("YouTube Music History", ignoreCase = true) ||
-            e.sourcePackage == "com.google.android.apps.youtube.music.history"
 
     /**
-     * Checks whether two events for the same canonical song represent the same play
-     * across Last.fm (start/threshold timestamp), Spotify (start/end timestamp),
-     * YouTube Takeout (start timestamp), and Onyx playback.
+     * Applies a safe, 1-to-1 origin-aware deduplication pass over the scrobble database,
+     * merging richer metadata into surviving rows and preserving all genuine back-to-back replays.
+     * @return number of duplicate rows removed.
      */
-    private fun areSamePlayEvent(a: ScrobbleEventEntity, b: ScrobbleEventEntity): Boolean {
-        val maxDurMs = maxOf(a.durationMs, b.durationMs, a.listenedMs, b.listenedMs)
-            .takeIf { it > 0L } ?: 210_000L
-        val dynamicWindowMs = maxOf(CROSS_SOURCE_DEDUP_WINDOW_MS, maxDurMs + 180_000L)
-            .coerceAtMost(MAX_CROSS_SOURCE_DEDUP_WINDOW_MS)
-
-        val aTimes = longArrayOf(a.scrobbledAtMs, a.startedAtMs.takeIf { it > 0L } ?: a.scrobbledAtMs)
-        val bTimes = longArrayOf(b.scrobbledAtMs, b.startedAtMs.takeIf { it > 0L } ?: b.scrobbledAtMs)
-        for (ta in aTimes) {
-            for (tb in bTimes) {
-                if (kotlin.math.abs(ta - tb) <= dynamicWindowMs) return true
-            }
+    suspend fun deduplicateDatabase(
+        scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY,
+        customCutoffMs: Long? = null,
+    ): Int = withContext(Dispatchers.IO) {
+        val plan = previewDeduplication(scope = scope, customCutoffMs = customCutoffMs)
+        if (plan.updatedWinners.isNotEmpty()) {
+            plan.updatedWinners.forEach { winner -> eventDao.update(winner) }
         }
-        // Synthetic FEmusic_history rows only know the calendar day (not exact seconds):
-        // collapse them into any real-timestamped play of the same song on the same day.
-        if (isSyntheticYtHistory(a) != isSyntheticYtHistory(b)) {
-            val dayA = a.scrobbledAtMs / 86_400_000L
-            val dayB = b.scrobbledAtMs / 86_400_000L
-            if (kotlin.math.abs(dayA - dayB) <= 1L) return true
+        if (plan.idsToDelete.isNotEmpty()) {
+            plan.idsToDelete.chunked(400).forEach { chunk -> eventDao.deleteByIds(chunk) }
+            _scrobbleEvents.tryEmit(Unit)
         }
-        return false
+        plan.idsToDelete.size
     }
 
-    private fun mergeScrobbleMetadata(
-        primary: ScrobbleEventEntity,
-        secondary: ScrobbleEventEntity,
-    ): ScrobbleEventEntity {
-        val bestListened = when {
-            primary.listenedMs > 0L && primary.listenedMs != 210_000L -> primary.listenedMs
-            secondary.listenedMs > 0L && secondary.listenedMs != 210_000L -> secondary.listenedMs
-            else -> maxOf(primary.listenedMs, secondary.listenedMs)
-        }
-        val bestDuration = when {
-            primary.durationMs > 0L && primary.durationMs != 210_000L -> primary.durationMs
-            secondary.durationMs > 0L && secondary.durationMs != 210_000L -> secondary.durationMs
-            else -> maxOf(primary.durationMs, secondary.durationMs)
-        }
-        return primary.copy(
-            album = primary.album.ifBlank { secondary.album },
-            genre = primary.genre.ifBlank { secondary.genre },
-            artworkUrl = primary.artworkUrl?.takeIf { it.isNotBlank() } ?: secondary.artworkUrl,
-            outputDevice = primary.outputDevice.ifBlank { secondary.outputDevice },
-            listenedMs = bestListened,
-            durationMs = bestDuration,
-            isLoved = primary.isLoved || secondary.isLoved,
-        )
+    /**
+     * Permanently erases all local scrobble events and marks history as explicitly reset
+     * (so Stats displays a clean 0-play slate instead of synthesizing fallback rows from downloads).
+     * Does NOT touch accounts, playlists, liked songs, downloads, settings, or auto-edit rules.
+     */
+    suspend fun clearAllScrobbles() = withContext(Dispatchers.IO) {
+        eventDao.clearAll()
+        runCatching { scrobblerPreferences.setHistoryExplicitlyReset(true) }
+        _scrobbleEvents.tryEmit(Unit)
     }
 
     /**
@@ -957,7 +950,7 @@ class ScrobbleSyncEngine @Inject constructor(
         onProgress: ((String) -> Unit)? = null,
     ): ScrobbleImportExport.ImportResult = withContext(Dispatchers.IO) {
         val parsed = ScrobbleImportExport.importFromStream(inputStream, fileNameHint, onProgress)
-        importScrobbleEvents(parsed.events, parsed.formatDetected, parsed.skippedCount)
+        importScrobbleEvents(parsed.events, parsed.formatDetected, parsed.skippedCount, onProgress = onProgress)
     }
 
     suspend fun importFromZipChannel(
@@ -965,92 +958,209 @@ class ScrobbleSyncEngine @Inject constructor(
         onProgress: ((String) -> Unit)? = null,
     ): ScrobbleImportExport.ImportResult = withContext(Dispatchers.IO) {
         val parsed = ScrobbleImportExport.importFromZipChannel(channel, onProgress)
-        importScrobbleEvents(parsed.events, parsed.formatDetected, parsed.skippedCount)
+        importScrobbleEvents(parsed.events, parsed.formatDetected, parsed.skippedCount, onProgress = onProgress)
+    }
+
+    /**
+     * Stateful indexed import session for multi-page cloud syncs (e.g. Last.fm All-Time
+     * across 200+ pages) so existing rows are indexed ONCE instead of re-reading the entire
+     * Room table on every batch.
+     */
+    inner class BatchImportSession internal constructor(
+        private val rules: List<ScrobbleEditRuleEntity>,
+        existing: List<ScrobbleEventEntity>,
+    ) {
+        private inner class IndexedRow(
+            var entity: ScrobbleEventEntity,
+            val origins: MutableSet<String>,
+        )
+
+        private val byKey = HashMap<String, MutableList<IndexedRow>>(existing.size / 2 + 32)
+        private val knownMusicArtists = HashSet<String>(512)
+
+        init {
+            for (ex in existing) {
+                val cKey = canonicalScrobbleKey(ex.artist, ex.title)
+                if (cKey.isNotBlank()) {
+                    val origin = ScrobbleDeduplicator.originBucketOf(ex, context.packageName)
+                    byKey.getOrPut(cKey) { mutableListOf() }.add(IndexedRow(ex, hashSetOf(origin)))
+                }
+                if (ScrobbleMediaCategory.isMusic(ex.mediaCategory)) {
+                    val normArtist = ex.artist.trim().lowercase()
+                    if (normArtist.length >= 2 && normArtist != "youtube" && normArtist != "unknown artist") {
+                        knownMusicArtists += normArtist
+                    }
+                }
+            }
+        }
+
+        suspend fun commitBatch(
+            events: List<ScrobbleEventEntity>,
+            formatLabel: String,
+            initialSkipped: Int = 0,
+            onProgress: ((String) -> Unit)? = null,
+        ): ScrobbleImportExport.ImportResult = withContext(Dispatchers.IO) {
+            if (events.isEmpty()) {
+                return@withContext ScrobbleImportExport.ImportResult(emptyList(), formatLabel, initialSkipped)
+            }
+
+            // Learn known music artists from this incoming batch first (e.g. YouTube Music entries
+            // inside an unfiltered Takeout archive help recognize the same artists on regular YouTube!).
+            for (rawEvent in events) {
+                if (ScrobbleMediaCategory.isMusic(rawEvent.mediaCategory)) {
+                    val normArtist = rawEvent.artist.trim().lowercase()
+                    if (normArtist.length >= 2 && normArtist != "youtube" && normArtist != "unknown artist") {
+                        knownMusicArtists += normArtist
+                    }
+                }
+            }
+
+            val toInsert = mutableListOf<ScrobbleEventEntity>()
+            val updatedExisting = LinkedHashMap<Long, ScrobbleEventEntity>()
+            var skippedDupes = 0
+            val ownPkg = context.packageName
+
+            for (rawEvent in events) {
+                val cleaned = ScrobbleRulesEngine.cleanMetadata(
+                    ScrobbleMetadata(rawEvent.title, rawEvent.artist, rawEvent.album),
+                )
+                val edited = ScrobbleRulesEngine.applyRules(cleaned, rules)
+                if (edited.artist.isBlank() || edited.title.isBlank()) {
+                    skippedDupes++
+                    continue
+                }
+                val key = normalizeScrobbleTrackKey(edited.artist, edited.title)
+                val cKey = canonicalScrobbleKey(edited.artist, edited.title)
+
+                // For unfiltered YouTube Takeout: if a video's artist matches a known music artist
+                // from the user's Last.fm / Spotify / YT Music history and its title is NOT a vlog/
+                // interview/gameplay/short, promote it to MUSIC so true music totals include it!
+                var resolvedCategory = rawEvent.mediaCategory
+                if (resolvedCategory == ScrobbleMediaCategory.VIDEO &&
+                    (rawEvent.sourcePackage == "com.google.android.youtube.takeout" ||
+                        rawEvent.sourcePackage == "com.google.android.youtube") &&
+                    edited.artist.trim().lowercase() in knownMusicArtists &&
+                    !MediaCategoryClassifier.isDefinitelyNonMusicTitle(edited.title)
+                ) {
+                    resolvedCategory = ScrobbleMediaCategory.MUSIC
+                }
+
+                val candidate = rawEvent.copy(
+                    trackKey = key,
+                    title = edited.title,
+                    artist = edited.artist,
+                    album = edited.album,
+                    mediaCategory = resolvedCategory,
+                )
+                val candOrigin = ScrobbleDeduplicator.originBucketOf(candidate, ownPkg)
+                val bucket = byKey[cKey]
+
+                // Strict 1-to-1 origin-aware matching:
+                //  - Same origin: ONLY skips rapid <30s glitches (preserves all legitimate back-to-back replays!)
+                //  - Cross origin: picks closest unmatched play where this origin hasn't already merged!
+                val bestMatch = bucket
+                    ?.asSequence()
+                    ?.mapNotNull { row ->
+                        val sameOrigin = candOrigin in row.origins
+                        val delta = if (sameOrigin) {
+                            // Never allow a second play from an already-represented origin to
+                            // consume a cross-origin slot — only suppress rapid <30s glitches!
+                            val gap = kotlin.math.abs(
+                                ScrobbleDeduplicator.effectiveStartMs(row.entity) -
+                                    ScrobbleDeduplicator.effectiveStartMs(candidate),
+                            )
+                            val minDur = minOf(
+                                row.entity.durationMs.takeIf { it > 0L } ?: 210_000L,
+                                candidate.durationMs.takeIf { it > 0L } ?: 210_000L,
+                            )
+                            val glitchLimit = minOf(
+                                ScrobbleDeduplicator.SAME_ORIGIN_GLITCH_MS,
+                                (minDur * 0.35).toLong().coerceAtLeast(15_000L),
+                            )
+                            if (gap < glitchLimit) gap else null
+                        } else {
+                            ScrobbleDeduplicator.matchDeltaMsOrNull(
+                                a = row.entity,
+                                b = candidate,
+                                ownPackage = ownPkg,
+                                allowSameOriginGlitch = false,
+                            )
+                        }
+                        if (delta != null) row to delta else null
+                    }
+                    ?.minByOrNull { it.second }
+                    ?.first
+
+                if (bestMatch != null) {
+                    val prev = bestMatch.entity
+                    bestMatch.origins += candOrigin
+                    if (prev.id > 0L) {
+                        val merged = if (ScrobbleDeduplicator.sourceRichnessScore(candidate, ownPkg) >
+                            ScrobbleDeduplicator.sourceRichnessScore(prev, ownPkg)
+                        ) {
+                            ScrobbleDeduplicator.mergeMetadata(
+                                primary = candidate.copy(id = prev.id),
+                                secondary = prev,
+                            )
+                        } else {
+                            ScrobbleDeduplicator.mergeMetadata(primary = prev, secondary = candidate)
+                        }
+                        if (merged != prev) {
+                            bestMatch.entity = merged
+                            updatedExisting[prev.id] = merged
+                        }
+                    }
+                    skippedDupes++
+                    continue
+                }
+
+                byKey.getOrPut(cKey) { mutableListOf() }.add(IndexedRow(candidate, hashSetOf(candOrigin)))
+                toInsert += candidate
+            }
+
+            if (updatedExisting.isNotEmpty()) {
+                updatedExisting.values.forEach { merged -> eventDao.update(merged) }
+            }
+            if (toInsert.isNotEmpty()) {
+                val totalToWrite = toInsert.size
+                var written = 0
+                toInsert.chunked(300).forEach { chunk ->
+                    eventDao.insertAll(chunk)
+                    written += chunk.size
+                    if (totalToWrite >= 1_000) {
+                        onProgress?.invoke("Saving plays ($written / $totalToWrite)…")
+                    }
+                }
+                runCatching { scrobblerPreferences.setHistoryExplicitlyReset(false) }
+            }
+            if (toInsert.isNotEmpty() || updatedExisting.isNotEmpty()) {
+                _scrobbleEvents.tryEmit(Unit)
+            }
+            ScrobbleImportExport.ImportResult(
+                events = toInsert,
+                formatDetected = formatLabel,
+                skippedCount = initialSkipped + skippedDupes,
+            )
+        }
+    }
+
+    suspend fun openImportSession(): BatchImportSession = withContext(Dispatchers.IO) {
+        val rules = runCatching { editRuleDao.getEnabledRules() }.getOrDefault(emptyList())
+        val existing = eventDao.getAll()
+        BatchImportSession(rules, existing)
     }
 
     suspend fun importScrobbleEvents(
         events: List<ScrobbleEventEntity>,
         formatLabel: String,
         initialSkipped: Int = 0,
+        onProgress: ((String) -> Unit)? = null,
     ): ScrobbleImportExport.ImportResult = withContext(Dispatchers.IO) {
         if (events.isEmpty()) {
             return@withContext ScrobbleImportExport.ImportResult(emptyList(), formatLabel, initialSkipped)
         }
-
-        val rules = runCatching { editRuleDao.getEnabledRules() }.getOrDefault(emptyList())
-        val existing = eventDao.getAll()
-        // Duration-aware cross-source deduplication (checking BOTH startedAtMs & scrobbledAtMs
-        // across Last.fm, Onyx, Spotify full exports, and YouTube / YT Music Takeout) with
-        // metadata merging so Last.fm + Spotify/YT full exports NEVER double-count plays!
-        val keptByKey = HashMap<String, MutableList<ScrobbleEventEntity>>(existing.size / 2 + 16)
-        for (ex in existing) {
-            val cKey = canonicalScrobbleKey(ex.artist, ex.title)
-            if (cKey.isNotBlank()) {
-                keptByKey.getOrPut(cKey) { mutableListOf() }.add(ex)
-            }
-        }
-
-        val toInsert = mutableListOf<ScrobbleEventEntity>()
-        val updatedExisting = LinkedHashMap<Long, ScrobbleEventEntity>()
-        var skippedDupes = 0
-        for (rawEvent in events) {
-            val cleaned = ScrobbleRulesEngine.cleanMetadata(
-                ScrobbleMetadata(rawEvent.title, rawEvent.artist, rawEvent.album),
-            )
-            val edited = ScrobbleRulesEngine.applyRules(cleaned, rules)
-            if (edited.artist.isBlank() || edited.title.isBlank()) {
-                skippedDupes++
-                continue
-            }
-            val key = normalizeScrobbleTrackKey(edited.artist, edited.title)
-            val cKey = canonicalScrobbleKey(edited.artist, edited.title)
-            val candidate = rawEvent.copy(
-                trackKey = key,
-                title = edited.title,
-                artist = edited.artist,
-                album = edited.album,
-            )
-            val bucket = keptByKey[cKey]
-            val matchIdx = bucket?.indexOfFirst { prev -> areSamePlayEvent(prev, candidate) } ?: -1
-            if (matchIdx >= 0 && bucket != null) {
-                val prev = bucket[matchIdx]
-                // Merge richer metadata into existing persisted row (e.g. upgrading a Last.fm
-                // scrobble with Spotify's exact ms_played, or copying Last.fm artwork/album
-                // onto a Spotify/Takeout play) without creating a duplicate row.
-                if (prev.id > 0L) {
-                    val merged = if (sourceRichnessScore(candidate) > sourceRichnessScore(prev)) {
-                        mergeScrobbleMetadata(
-                            primary = candidate.copy(id = prev.id),
-                            secondary = prev,
-                        )
-                    } else {
-                        mergeScrobbleMetadata(primary = prev, secondary = candidate)
-                    }
-                    if (merged != prev) {
-                        bucket[matchIdx] = merged
-                        updatedExisting[prev.id] = merged
-                    }
-                }
-                skippedDupes++
-                continue
-            }
-            keptByKey.getOrPut(cKey) { mutableListOf() }.add(candidate)
-            toInsert += candidate
-        }
-        if (updatedExisting.isNotEmpty()) {
-            updatedExisting.values.forEach { merged -> eventDao.update(merged) }
-        }
-        if (toInsert.isNotEmpty()) {
-            toInsert.chunked(250).forEach { chunk -> eventDao.insertAll(chunk) }
-        }
-        if (toInsert.isNotEmpty() || updatedExisting.isNotEmpty()) {
-            _scrobbleEvents.tryEmit(Unit)
-        }
-        ScrobbleImportExport.ImportResult(
-            events = toInsert,
-            formatDetected = formatLabel,
-            skippedCount = initialSkipped + skippedDupes,
-        )
+        val session = openImportSession()
+        session.commitBatch(events, formatLabel, initialSkipped, onProgress)
     }
 
     suspend fun exportJson(): String = withContext(Dispatchers.IO) {

@@ -146,14 +146,32 @@ object ScrobbleImportExport {
         if (isGzipHeader || lowerHint.endsWith(".tgz") || lowerHint.endsWith(".tar.gz") || lowerHint.endsWith(".gz")) {
             return importFromGzipStream(buffered, fileNameHint = lowerHint, onProgress = onProgress)
         }
-        val text = buffered.bufferedReader(Charsets.UTF_8).readText()
+        // Stream huge top-level JSON arrays (e.g. 50-200 MB unfiltered YouTube Takeout
+        // watch-history.json or Spotify Extended History JSON) object-by-object so we never OOM.
+        buffered.mark(256)
+        val probeBytes = ByteArray(256)
+        val probeRead = buffered.read(probeBytes)
+        buffered.reset()
+        val probeHead = if (probeRead > 0) {
+            String(probeBytes, 0, probeRead, Charsets.UTF_8).trimStart().removePrefix("\uFEFF")
+        } else {
+            ""
+        }
         if (lowerHint.endsWith(".html") ||
             lowerHint.endsWith(".htm") ||
-            text.trimStart().startsWith("<!DOCTYPE html", ignoreCase = true) ||
-            text.trimStart().startsWith("<html", ignoreCase = true)
+            probeHead.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+            probeHead.startsWith("<html", ignoreCase = true)
         ) {
-            return parseYouTubeTakeoutHtml(text)
+            return parseYouTubeTakeoutHtmlStream(buffered, onProgress = onProgress)
         }
+        if (probeHead.startsWith("[")) {
+            return parseStreamingJsonArray(
+                input = buffered,
+                entryLabel = fileNameHint ?: "history.json",
+                onProgress = onProgress,
+            )
+        }
+        val text = buffered.bufferedReader(Charsets.UTF_8).readText()
         return importFromText(text)
     }
 
@@ -193,7 +211,7 @@ object ScrobbleImportExport {
                     runCatching {
                         onProgress?.invoke("Reading $baseName…")
                         zipFile.getInputStream(entry).use { entryStream ->
-                            val parsed = parseArchiveEntryStream(entryKind, entryStream)
+                            val parsed = parseArchiveEntryStream(entryKind, entryStream, baseName, onProgress)
                             if (parsed != null && parsed.events.isNotEmpty()) {
                                 acc.add(entryKind, parsed)
                             }
@@ -247,7 +265,7 @@ object ScrobbleImportExport {
                 if (entryKind == ZipEntryKind.SKIP) continue
                 runCatching {
                     onProgress?.invoke("Reading $baseName…")
-                    val parsed = parseArchiveEntryStream(entryKind, zis)
+                    val parsed = parseArchiveEntryStream(entryKind, zis, baseName, onProgress)
                     if (parsed != null && parsed.events.isNotEmpty()) {
                         acc.add(entryKind, parsed)
                     }
@@ -281,7 +299,7 @@ object ScrobbleImportExport {
                         if (entryKind == ZipEntryKind.SKIP) continue
                         runCatching {
                             onProgress?.invoke("Reading $baseName…")
-                            val parsed = parseArchiveEntryStream(entryKind, tis)
+                            val parsed = parseArchiveEntryStream(entryKind, tis, baseName, onProgress)
                             if (parsed != null && parsed.events.isNotEmpty()) {
                                 acc.add(entryKind, parsed)
                             }
@@ -305,9 +323,21 @@ object ScrobbleImportExport {
         return magic == "ustar"
     }
 
-    private fun parseArchiveEntryStream(entryKind: ZipEntryKind, entryStream: InputStream): ImportResult? =
+    private fun parseArchiveEntryStream(
+        entryKind: ZipEntryKind,
+        entryStream: InputStream,
+        entryLabel: String = "history",
+        onProgress: ((String) -> Unit)? = null,
+    ): ImportResult? =
         when (entryKind) {
-            ZipEntryKind.YOUTUBE_HTML -> parseYouTubeTakeoutHtmlStream(entryStream)
+            ZipEntryKind.YOUTUBE_HTML -> parseYouTubeTakeoutHtmlStream(entryStream, onProgress = onProgress)
+            ZipEntryKind.YOUTUBE_JSON,
+            ZipEntryKind.SPOTIFY_EXTENDED,
+            ZipEntryKind.SPOTIFY_ACCOUNT -> parseStreamingJsonArray(
+                input = entryStream,
+                entryLabel = entryLabel,
+                onProgress = onProgress,
+            )
             else -> {
                 val entryBytes = readBoundedEntry(entryStream, MAX_ZIP_ENTRY_BYTES)
                 if (entryBytes != null && entryBytes.isNotEmpty()) {
@@ -315,6 +345,124 @@ object ScrobbleImportExport {
                 } else null
             }
         }
+
+    /**
+     * Streams a top-level JSON array (`[ {...}, {...}, ... ]`) object-by-object so multi-year
+     * unfiltered Google Takeout `watch-history.json` (50–250 MB) and Spotify Extended History
+     * archives parse cleanly in < 20 MB RAM without ever building a giant DOM tree or OOMing.
+     */
+    private fun parseStreamingJsonArray(
+        input: InputStream,
+        entryLabel: String,
+        onProgress: ((String) -> Unit)? = null,
+    ): ImportResult {
+        val reader = java.io.BufferedReader(java.io.InputStreamReader(input, Charsets.UTF_8), 64 * 1024)
+        val results = mutableListOf<ScrobbleEventEntity>()
+        var totalSkipped = 0
+        var detectedFormat = ""
+        val chunkObjs = ArrayList<JsonObject>(256)
+        var parsedObjects = 0
+
+        fun flushChunk() {
+            if (chunkObjs.isEmpty()) return
+            val parsed = parseJsonElement(JsonArray(chunkObjs))
+            if (detectedFormat.isBlank() && parsed.formatDetected.isNotBlank() &&
+                !parsed.formatDetected.startsWith("Unsupported") && !parsed.formatDetected.startsWith("Empty")
+            ) {
+                detectedFormat = parsed.formatDetected
+            }
+            results += parsed.events
+            totalSkipped += parsed.skippedCount
+            chunkObjs.clear()
+        }
+
+        val objBuf = StringBuilder(1024)
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var startedArray = false
+
+        val readBuf = CharArray(32 * 1024)
+        while (true) {
+            val n = reader.read(readBuf)
+            if (n <= 0) break
+            var i = 0
+            while (i < n) {
+                val ch = readBuf[i++]
+                if (!startedArray) {
+                    if (ch == '[') {
+                        startedArray = true
+                    } else if (ch == '{') {
+                        // Fallback: top-level JSON object (e.g. Onyx JSON or Last.fm JSON), not array.
+                        val rest = StringBuilder(4096)
+                        rest.append('{')
+                        if (i < n) rest.append(readBuf, i, n - i)
+                        while (true) {
+                            val m = reader.read(readBuf)
+                            if (m <= 0) break
+                            if (rest.length + m > MAX_ZIP_ENTRY_BYTES) break
+                            rest.append(readBuf, 0, m)
+                        }
+                        return importFromText(rest.toString())
+                    }
+                    continue
+                }
+                if (depth == 0) {
+                    if (ch == '{') {
+                        depth = 1
+                        inString = false
+                        escaped = false
+                        objBuf.setLength(0)
+                        objBuf.append('{')
+                    } else if (ch == ']') {
+                        break
+                    }
+                } else {
+                    objBuf.append(ch)
+                    if (inString) {
+                        if (escaped) {
+                            escaped = false
+                        } else if (ch == '\\') {
+                            escaped = true
+                        } else if (ch == '"') {
+                            inString = false
+                        }
+                    } else {
+                        when (ch) {
+                            '"' -> inString = true
+                            '{' -> depth++
+                            '}' -> {
+                                depth--
+                                if (depth == 0) {
+                                    val obj = runCatching {
+                                        rawJson.parseToJsonElement(objBuf.toString()) as? JsonObject
+                                    }.getOrNull()
+                                    if (obj != null) {
+                                        chunkObjs += obj
+                                    } else {
+                                        totalSkipped++
+                                    }
+                                    parsedObjects++
+                                    if (chunkObjs.size >= 250) {
+                                        flushChunk()
+                                        if (parsedObjects % 2_000 == 0) {
+                                            onProgress?.invoke("Reading $entryLabel ($parsedObjects entries)…")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        flushChunk()
+        return ImportResult(
+            events = results,
+            formatDetected = detectedFormat.ifBlank { "JSON History" },
+            skippedCount = totalSkipped,
+        )
+    }
 
     private class ArchiveAccumulator {
         val extendedSpotifyEvents = mutableListOf<ScrobbleEventEntity>()
@@ -710,7 +858,7 @@ object ScrobbleImportExport {
                 listenedMs = msPlayed,
                 startedAtMs = startedMs,
                 scrobbledAtMs = startedMs,
-                sourcePackage = "com.spotify.music",
+                sourcePackage = "com.spotify.music.export",
                 sourceAppName = "Spotify",
                 lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
                 listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
@@ -758,7 +906,7 @@ object ScrobbleImportExport {
                 listenedMs = msPlayed,
                 startedAtMs = startedMs,
                 scrobbledAtMs = startedMs,
-                sourcePackage = "com.spotify.music",
+                sourcePackage = "com.spotify.music.export",
                 sourceAppName = "Spotify",
                 lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
                 listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
@@ -778,7 +926,9 @@ object ScrobbleImportExport {
             val isAd = (obj["details"] as? JsonArray)?.any { detail ->
                 (detail as? JsonObject)?.str("name")?.contains("Google Ads", ignoreCase = true) == true
             } == true
-            if (isAd || rawTitle.isBlank() || rawTitle.startsWith("Watched a video that has been removed", ignoreCase = true)) {
+            if (isAd || rawTitle.isBlank() || rawTitle.startsWith("Watched a video that has been removed", ignoreCase = true) ||
+                rawTitle.startsWith("Searched for ", ignoreCase = true)
+            ) {
                 skipped++
                 continue
             }
@@ -791,8 +941,12 @@ object ScrobbleImportExport {
                 ?.firstOrNull()
                 ?.let { (it as? JsonObject)?.str("name")?.trim() }
                 .orEmpty()
-            val isYtMusic = header.equals("YouTube Music", ignoreCase = true) ||
-                obj.str("titleUrl").contains("music.youtube.com", ignoreCase = true)
+            val titleUrl = obj.str("titleUrl")
+            val isShort = titleUrl.contains("/shorts/", ignoreCase = true)
+            val isYtMusic = !isShort && (
+                header.contains("YouTube Music", ignoreCase = true) ||
+                    titleUrl.contains("music.youtube.com", ignoreCase = true)
+                )
 
             val (parsedArtist, parsedTitle) = splitYouTubeTitleAndArtist(
                 rawTitle = strippedTitle,
@@ -804,15 +958,19 @@ object ScrobbleImportExport {
                 continue
             }
             val tsMs = parseIsoTimestampMs(obj.str("time")) ?: run { skipped++; continue }
-            val sourcePkg = if (isYtMusic) "com.google.android.apps.youtube.music" else "com.google.android.youtube"
-            val sourceApp = if (isYtMusic) "YouTube Music" else "YouTube"
-            val category = if (isYtMusic) {
-                ScrobbleMediaCategory.MUSIC
+            val sourcePkg = if (isYtMusic) {
+                "com.google.android.apps.youtube.music.takeout"
             } else {
-                MediaCategoryClassifier.classify(
+                "com.google.android.youtube.takeout"
+            }
+            val sourceApp = if (isYtMusic) "YouTube Music" else "YouTube"
+            val category = when {
+                isShort -> ScrobbleMediaCategory.VIDEO
+                isYtMusic -> ScrobbleMediaCategory.MUSIC
+                else -> MediaCategoryClassifier.classify(
                     title = strippedTitle,
                     artist = subtitleChannel.ifBlank { parsedArtist },
-                    sourcePackage = sourcePkg,
+                    sourcePackage = "com.google.android.youtube",
                     sourceAppName = sourceApp,
                 )
             }
@@ -1078,7 +1236,7 @@ object ScrobbleImportExport {
                 listenedMs = 210_000L,
                 startedAtMs = uts,
                 scrobbledAtMs = uts,
-                sourcePackage = "fm.last.android",
+                sourcePackage = "fm.last.android.import",
                 sourceAppName = "Last.fm Import",
                 isLoved = loved,
                 lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
@@ -1126,7 +1284,7 @@ object ScrobbleImportExport {
                         listenedMs = 210_000L,
                         startedAtMs = tsMs,
                         scrobbledAtMs = tsMs,
-                        sourcePackage = "fm.last.android",
+                        sourcePackage = "fm.last.android.import",
                         sourceAppName = "Last.fm CSV",
                         lastFmSyncStatus = ScrobbleSyncStatus.SYNCED,
                         listenBrainzSyncStatus = ScrobbleSyncStatus.SKIPPED,
@@ -1301,26 +1459,31 @@ object ScrobbleImportExport {
      * Streams a Google Takeout `watch-history.html` entry without loading an entire
      * 100MB+ multi-year DOM tree into RAM (splits on `outer-cell` boundaries cleanly).
      */
-    private fun parseYouTubeTakeoutHtmlStream(input: InputStream): ImportResult {
+    private fun parseYouTubeTakeoutHtmlStream(
+        input: InputStream,
+        onProgress: ((String) -> Unit)? = null,
+    ): ImportResult {
         val reader = java.io.BufferedReader(java.io.InputStreamReader(input, Charsets.UTF_8), 64 * 1024)
         val results = mutableListOf<ScrobbleEventEntity>()
         var totalSkipped = 0
         val chunkBuilder = StringBuilder(64 * 1024)
         val buf = CharArray(32 * 1024)
-        var totalChars = 0L
+        var lastReported = 0
 
         fun flushChunk(text: String) {
             if (text.isBlank()) return
             val parsed = parseYouTubeTakeoutHtml(text)
             results += parsed.events
             totalSkipped += parsed.skippedCount
+            if (results.size - lastReported >= 2_000) {
+                lastReported = results.size
+                onProgress?.invoke("Reading YouTube Takeout HTML (${results.size} items)…")
+            }
         }
 
         while (true) {
             val n = reader.read(buf)
             if (n <= 0) break
-            totalChars += n
-            if (totalChars > MAX_ZIP_ENTRY_BYTES.toLong() * 2L) break
             chunkBuilder.append(buf, 0, n)
             if (chunkBuilder.length >= 256 * 1024) {
                 val splitIdx = chunkBuilder.lastIndexOf("<div class=\"outer-cell")
@@ -1370,8 +1533,11 @@ object ScrobbleImportExport {
                 continue
             }
             val channel = links.getOrNull(1)?.text()?.trim().orEmpty()
-            val isYtMusic = href.contains("music.youtube.com", ignoreCase = true) ||
-                cell.parent()?.text()?.contains("YouTube Music", ignoreCase = true) == true
+            val isShort = href.contains("/shorts/", ignoreCase = true)
+            val isYtMusic = !isShort && (
+                href.contains("music.youtube.com", ignoreCase = true) ||
+                    cell.parent()?.text()?.contains("YouTube Music", ignoreCase = true) == true
+                )
             // Extract date line (last text node inside content-cell)
             val textLines = cell.ownText().split("\n").map { it.trim() }.filter { it.isNotBlank() }
             val dateCandidate = cell.textNodes().lastOrNull()?.text()?.trim()
@@ -1387,15 +1553,19 @@ object ScrobbleImportExport {
                 skipped++
                 continue
             }
-            val sourcePkg = if (isYtMusic) "com.google.android.apps.youtube.music" else "com.google.android.youtube"
-            val sourceApp = if (isYtMusic) "YouTube Music" else "YouTube"
-            val category = if (isYtMusic) {
-                ScrobbleMediaCategory.MUSIC
+            val sourcePkg = if (isYtMusic) {
+                "com.google.android.apps.youtube.music.takeout"
             } else {
-                MediaCategoryClassifier.classify(
+                "com.google.android.youtube.takeout"
+            }
+            val sourceApp = if (isYtMusic) "YouTube Music" else "YouTube"
+            val category = when {
+                isShort -> ScrobbleMediaCategory.VIDEO
+                isYtMusic -> ScrobbleMediaCategory.MUSIC
+                else -> MediaCategoryClassifier.classify(
                     title = rawTitle,
                     artist = channel.ifBlank { parsedArtist },
-                    sourcePackage = sourcePkg,
+                    sourcePackage = "com.google.android.youtube",
                     sourceAppName = sourceApp,
                 )
             }

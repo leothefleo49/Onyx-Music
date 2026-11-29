@@ -119,6 +119,8 @@
 
     <application
         android:name=".LastWaveApplication"
+        android:appComponentFactory="com.lastwave.app.shell.OnyxShellComponentFactory"
+        tools:replace="android:appComponentFactory"
         android:allowBackup="true"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
