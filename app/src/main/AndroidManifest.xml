@@ -119,8 +119,6 @@
 
     <application
         android:name=".LastWaveApplication"
-        android:appComponentFactory="com.lastwave.app.shell.OnyxShellComponentFactory"
-        tools:replace="android:appComponentFactory"
         android:allowBackup="true"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -516,6 +514,12 @@
             android:name=".data.recognition.ScreenAudioRecognitionService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- Background periodic auto-updater (runs via JobScheduler even when app is closed) -->
+        <service
+            android:name=".data.update.OnyxAutoUpdateJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

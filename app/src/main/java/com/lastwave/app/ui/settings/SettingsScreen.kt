@@ -2841,19 +2841,15 @@ fun SettingsScreen(
                         mutableStateOf(updateInfo.customReleaseApiUrl)
                     }
 
-                    // Only prompt for PackageInstaller ownership when a native Shell upgrade actually requires it.
-                    val zeroTapNeedsAction = updateInfo.isShellUpgradeRequired &&
-                        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    // Show one-time silent background update setup ONLY while permission or
+                    // self-owned installer status is still missing; disappears once complete.
+                    val zeroTapNeedsAction = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
                         updateInfo.autoInstallUpdates &&
                         !(updateInfo.canInstallUnknownApps && updateInfo.isSelfOwnedInstaller)
 
                     val updateAboutRows = buildList<@Composable (GroupPosition) -> Unit> {
                         add { position ->
-                            val runtimeBadge = if (updateInfo.isRunningHotSwapPayload) {
-                                "Shell v${updateInfo.shellVersion} • Hot-Swapped v${updateInfo.currentVersion}"
-                            } else {
-                                "Shell v${updateInfo.shellVersion} • App v${updateInfo.currentVersion.ifBlank { appVersionName(context) }}"
-                            }
+                            val versionLabel = "Installed v${updateInfo.currentVersion.ifBlank { appVersionName(context) }}"
                             SettingsActionCard(
                                 icon = Icons.Filled.CloudDownload,
                                 iconContainer = if (updateInfo.isUpdateAvailable || updateInfo.isStagedReady) {
@@ -2867,25 +2863,23 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.onSecondaryContainer
                                 },
                                 title = when {
-                                    updateInfo.isPayloadReadyToRestart -> "Restart to Apply v${updateInfo.latestVersion}"
-                                    updateInfo.isStagedReady -> "Update Ready to Apply (${updateInfo.latestVersion})"
-                                    updateInfo.isUpdateAvailable -> "Update Ready (${updateInfo.latestVersion})"
+                                    updateInfo.isStagedReady -> "Install Update (v${updateInfo.latestVersion})"
+                                    updateInfo.isUpdateAvailable -> "Update Available (v${updateInfo.latestVersion})"
                                     else -> "Check for Updates"
                                 },
                                 subtitle = when {
-                                    updateInfo.isChecking -> "Checking GitHub releases..."
-                                    updateInfo.isPayloadReadyToRestart -> "Verified inside Shell • tap to restart directly into v${updateInfo.latestVersion} (no Samsung prompt)"
-                                    updateInfo.isStagedReady -> "Downloaded & verified • applies automatically when paused, or tap to apply now"
+                                    updateInfo.isChecking -> "Checking GitHub releases…"
+                                    updateInfo.isStagedReady -> "Downloaded & verified • tap to install v${updateInfo.latestVersion} now (keeps all data)"
                                     updateInfo.isUpdateAvailable -> {
                                         val fileName = updateInfo.downloadFileName
-                                        if (!fileName.isNullOrBlank()) "Tap to hot-swap $fileName" else "Tap to install new version"
+                                        if (!fileName.isNullOrBlank()) "Tap to download & install $fileName" else "Tap to install new version"
                                     }
                                     !updateInfo.message.isNullOrBlank() -> updateInfo.message.orEmpty()
-                                    else -> runtimeBadge
+                                    else -> versionLabel
                                 },
                                 onClick = {
                                     when {
-                                        updateInfo.isStagedReady || updateInfo.isPayloadReadyToRestart -> viewModel.applyStagedUpdate(context)
+                                        updateInfo.isStagedReady -> viewModel.applyStagedUpdate(context)
                                         updateInfo.isUpdateAvailable -> viewModel.openUpdate(context)
                                         else -> viewModel.checkForUpdates()
                                     }
@@ -2899,56 +2893,30 @@ fun SettingsScreen(
                                 icon = Icons.Filled.AutoAwesome,
                                 iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                title = "Automatic Shell Hot-Swap Updates",
+                                title = "Automatic Background Updates",
                                 subtitle = if (updateInfo.autoInstallUpdates) {
-                                    "On • Downloads & verifies GitHub releases inside the evergreen Shell with zero Samsung/OS prompts"
+                                    "On • Checks every 15 min even when closed, pre-downloads verified APKs & applies silently when permitted"
                                 } else {
-                                    "Off • Show the update dialog and wait for manual install"
+                                    "Off • Manual update checks only (turn back on anytime to check & update immediately)"
                                 },
                                 checked = updateInfo.autoInstallUpdates,
                                 onCheckedChange = viewModel::setAutoInstallUpdates,
                                 position = position,
                             )
                         }
-                        if (updateInfo.hasPreviousPayload) {
-                            add { position ->
-                                SettingsActionCard(
-                                    icon = Icons.Filled.History,
-                                    iconContainer = MaterialTheme.colorScheme.secondaryContainer,
-                                    iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    title = "Roll Back App Version",
-                                    subtitle = "Revert to previous payload v${updateInfo.previousPayloadVersion.ifBlank { "previous" }} inside Shell",
-                                    onClick = { viewModel.rollbackHotSwapUpdate(context) },
-                                    position = position,
-                                )
-                            }
-                        }
-                        if (updateInfo.isRunningHotSwapPayload) {
-                            add { position ->
-                                SettingsActionCard(
-                                    icon = androidx.compose.material.icons.Icons.Filled.RestartAlt,
-                                    iconContainer = MaterialTheme.colorScheme.secondaryContainer,
-                                    iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    title = "Reset to Bundled Shell App",
-                                    subtitle = "Clear hot-swapped payload and boot built-in Shell v${updateInfo.shellVersion}",
-                                    onClick = { viewModel.resetToBundledShell(context) },
-                                    position = position,
-                                )
-                            }
-                        }
                         // Only show inline setup redirect while permission/ownership is still needed;
                         // once enabled, stay clean here (24/7 details live in Settings -> Permissions).
                         if (zeroTapNeedsAction) {
                             add { position ->
                                 val setupTitle = if (!updateInfo.canInstallUnknownApps) {
-                                    "Activate Zero-Tap Updates (Step 1 of 2)"
+                                    "Enable Background Updates (Step 1 of 2)"
                                 } else {
-                                    "Claim Silent Update Ownership (Step 2 of 2)"
+                                    "Enable Silent Updates (Step 2 of 2)"
                                 }
                                 val setupSubtitle = if (!updateInfo.canInstallUnknownApps) {
                                     "Tap to allow Onyx Music to install unknown apps, then press Back"
                                 } else {
-                                    "Instant 1-tap offline confirmation transfers update ownership to Onyx forever"
+                                    "1-tap offline confirmation transfers update ownership to Onyx so future updates run silently"
                                 }
                                 SettingsActionCard(
                                     icon = Icons.Filled.Bolt,

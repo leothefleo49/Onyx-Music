@@ -50,7 +50,7 @@ import java.util.zip.ZipFile;
 public final class OnyxShellBridge {
 
     private static final String TAG = "OnyxShellBridge";
-    public static final int CURRENT_SHELL_API_VERSION = 1;
+    public static final int CURRENT_SHELL_API_VERSION = 2;
     public static final int MAX_BOOT_ATTEMPTS = 2;
 
     private static final String RUNTIME_DIR_NAME = "onyx_runtime";

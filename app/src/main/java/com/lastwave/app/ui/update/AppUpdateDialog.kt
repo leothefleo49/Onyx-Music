@@ -54,8 +54,8 @@ class AppUpdateDialogViewModel @Inject constructor(
 }
 
 /**
- * In-app update dialog hosted once at the app root. Handles one-tap download,
- * staged silent updates, and foreground OS confirmation prompts.
+ * In-app update dialog hosted once at the app root. Handles reliable manual
+ * Android/Samsung APK updates, pre-downloaded updates, and background auto-update toggle.
  */
 @Composable
 fun AppUpdateDialogHost(viewModel: AppUpdateDialogViewModel = hiltViewModel()) {
@@ -76,7 +76,6 @@ fun AppUpdateDialogHost(viewModel: AppUpdateDialogViewModel = hiltViewModel()) {
         onToggleAutoInstall = { enabled ->
             manager.setAutoInstallUpdates(enabled)
         },
-        onInstallViaSystemInstaller = { manager.installViaSystemInstaller(context) },
         onOpenGitHub = { manager.openReleasePage(context) },
         onClose = { skipThisVersion ->
             if (skipThisVersion && info.latestVersion.isNotBlank()) {
@@ -92,7 +91,6 @@ private fun AppUpdateDialog(
     info: UpdateInfo,
     onPrimaryAction: () -> Unit,
     onToggleAutoInstall: (Boolean) -> Unit,
-    onInstallViaSystemInstaller: () -> Unit,
     onOpenGitHub: () -> Unit,
     onClose: (skipThisVersion: Boolean) -> Unit,
 ) {
@@ -116,9 +114,9 @@ private fun AppUpdateDialog(
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = when {
-                                info.hasPendingConfirmation -> "Confirm one-time update"
-                                info.isStagedReady -> "Update ready to apply"
-                                else -> "Update arrived"
+                                info.hasPendingConfirmation -> "Confirm update"
+                                info.isStagedReady -> "Update downloaded"
+                                else -> "Update available"
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
@@ -138,34 +136,27 @@ private fun AppUpdateDialog(
                     }
                 }
 
-                if (info.isShellUpgradeRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    !(info.isSelfOwnedInstaller && info.canInstallUnknownApps)
-                ) {
-                    val statusText = if (!info.canInstallUnknownApps) {
-                        "This release upgrades the native Shell — allow 'Install unknown apps' once to install"
-                    } else {
-                        "Confirm this Shell update once — routine app updates apply inside the Shell with zero prompts"
-                    }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !info.canInstallUnknownApps) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = statusText,
+                            text = "Tap Update now to allow 'Install unknown apps' once — install resumes automatically when you press Back.",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
-                } else if (!info.isShellUpgradeRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !info.isSelfOwnedInstaller) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "Hot-swap Shell update • Applies directly inside Onyx Shell with zero Android/Samsung install prompts",
+                            text = "Installing this update from inside Onyx keeps all your data and enables silent background updates for future releases.",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -215,7 +206,7 @@ private fun AppUpdateDialog(
                         onCheckedChange = onToggleAutoInstall,
                     )
                     Text(
-                        "Auto-update inside Shell silently in background (zero install prompts)",
+                        "Auto-update automatically in the background (even when not using Onyx)",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -239,7 +230,7 @@ private fun AppUpdateDialog(
                     )
                 } else if (info.installMessage != null) {
                     val isError = info.installMessage.contains("failed", ignoreCase = true) ||
-                        info.installMessage.startsWith("Allow ", ignoreCase = true)
+                        info.installMessage.startsWith("Enable ", ignoreCase = true)
                     Text(
                         info.installMessage,
                         style = MaterialTheme.typography.bodySmall,
@@ -252,17 +243,14 @@ private fun AppUpdateDialog(
                     horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (info.isUpdateAvailable && !info.isShellUpgradeRequired && !info.isInstalling) {
-                        TextButton(onClick = onInstallViaSystemInstaller) { Text("APK Installer") }
-                    } else if (info.isUpdateAvailable) {
+                    if (info.isUpdateAvailable) {
                         TextButton(onClick = onOpenGitHub) { Text("GitHub") }
                     }
                     TextButton(onClick = { onClose(skipThisVersion) }) { Text("Later") }
                     val primaryLabel = when {
-                        info.isInstalling -> "Updating…"
+                        info.isInstalling -> "Downloading…"
                         info.hasPendingConfirmation -> "Confirm"
-                        info.isPayloadReadyToRestart -> "Restart & Apply"
-                        info.isStagedReady -> "Apply now"
+                        info.isStagedReady -> "Install update"
                         else -> "Update now"
                     }
                     Button(onClick = onPrimaryAction, enabled = !info.isInstalling) {

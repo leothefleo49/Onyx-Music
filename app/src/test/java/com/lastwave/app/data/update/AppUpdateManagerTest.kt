@@ -219,4 +219,11 @@ class AppUpdateManagerTest {
         assertThat(AppUpdateManager.selectPayloadAsset(withPayload)?.name).isEqualTo("onyx-app-payload-1.3.1.apk")
         assertThat(AppUpdateManager.selectPayloadAsset(sampleAssets)).isNull()
     }
+
+    @Test
+    fun updateInfo_autoInstallUpdatesDefaultsToEnabled() {
+        val defaultInfo = UpdateInfo()
+        assertThat(defaultInfo.autoInstallUpdates).isTrue()
+        assertThat(defaultInfo.isRunningHotSwapPayload).isFalse()
+    }
 }

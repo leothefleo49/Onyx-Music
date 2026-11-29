@@ -52,7 +52,6 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     private val artworkCacheRefreshAt = AtomicLong(0L)
 
     override fun attachBaseContext(base: Context) {
-        com.lastwave.app.shell.OnyxShellBridge.captureShellResources(base)
         // Pin the selected locale before any component (providers, services,
         // widgets) can load resources with the wrong configuration.
         super.attachBaseContext(com.lastwave.app.util.AppLocaleManager.wrap(base))
@@ -65,22 +64,6 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
         com.lastwave.app.diagnostics.Diagnostics.install(this)
         StartupTrail.begin(this)
         StartupTrail.mark("app.attach")
-    }
-
-    override fun getResources(): android.content.res.Resources {
-        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
-            val payloadRes = com.lastwave.app.shell.OnyxShellBridge.getOrCreatePayloadResources(baseContext)
-            if (payloadRes != null) return payloadRes
-        }
-        return super.getResources()
-    }
-
-    override fun getAssets(): android.content.res.AssetManager {
-        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
-            val payloadRes = com.lastwave.app.shell.OnyxShellBridge.getOrCreatePayloadResources(baseContext)
-            if (payloadRes != null) return payloadRes.assets
-        }
-        return super.getAssets()
     }
 
     override fun onCreate() {
@@ -193,14 +176,11 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                 com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Widget theme observer disabled", error)
             }
         }
-        // If a hot-swapped payload is running in a background-only process (e.g.
-        // Bluetooth/Android Auto playback without opening UI), confirm boot health
-        // once startup has stayed crash-free for 10 seconds.
-        if (com.lastwave.app.shell.OnyxShellBridge.isPayloadActive()) {
-            applicationScope.launch(Dispatchers.IO) {
-                delay(10_000L)
-                com.lastwave.app.shell.OnyxShellBridge.markBootHealthy()
-            }
+        // Clean up any legacy v1.3.0 hot-swap payload files and ensure background auto-update
+        // JobScheduler is scheduled (enabled by default unless manually turned off).
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching { com.lastwave.app.shell.OnyxShellBridge.resetToBundledShell(this@LastWaveApplication) }
+            runCatching { com.lastwave.app.data.update.OnyxAutoUpdateJobService.syncSchedule(this@LastWaveApplication) }
         }
         StartupTrail.mark("app.onCreate.end")
     }

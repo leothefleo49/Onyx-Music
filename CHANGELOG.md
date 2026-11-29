@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.3.3] - 2026-11-29
+
+### 🛠️ Fixed (Updater Overhaul — Reliable Manual Updates & True Background Auto-Updates)
+* **Removed Broken DEX Hot-Swap Bootstrap (`v1.3.0` Crash / Force-Stop / Not-Updated Fix):**
+  * Removed `OnyxShellComponentFactory` / `OnyxPayloadClassLoader` and `MainShellActivity.getTheme()` / `LastWaveApplication.getResources()` payload overrides that conflicted with Android 14–17 Safer Dynamic Code Loading, R8 resource ID tables, and persistent `NotificationListenerService` restarts (which caused `v1.3.0` to break until Force Stop and roll right back to `v1.3.0`).
+  * Bumped `SHELL_VERSION = 2` (`<!-- onyx-shell: 2 -->`) so existing `v1.3.0` installations automatically bypass the old broken hot-swap path and use standard Android APK updates, and automatically cleaned up any leftover `filesDir/onyx_runtime` files on startup.
+* **Restored Normal, Rock-Solid Manual Updates (Samsung/Android Installer Prompt):**
+  * Tapping **Update now** / **Install update** downloads the signed APK into persistent `filesDir/updates/` (never evicted by Android while granting permission), verifies its RSA-4096 signing certificate against the installed app, and opens the normal Android/Samsung install prompt via `PackageInstaller.Session` (`USER_ACTION_REQUIRED` + `setRequestUpdateOwnership(true)`) with an automatic **4.5-second watchdog fallback** to standard `FileProvider` `Intent.ACTION_VIEW` so manual installs NEVER fail.
+  * Returning from Android's `"Allow from this source"` toggle now automatically resumes installing the update without re-downloading.
+* **True Background Auto-Updater (`OnyxAutoUpdateJobService`) — Default ON & Runs Even When App Is Closed:**
+  * Added an Android SDK built-in `JobScheduler` service (`OnyxAutoUpdateJobService`) running periodically every **15 minutes** on any network connection — even when Onyx Music is closed — with ETag caching plus a GitHub `/releases/latest` HTML redirect fallback (immune to GitHub's 60/hr API rate limit).
+  * Pre-downloads & cryptographically verifies new APKs silently in the background, commits silently via `USER_ACTION_NOT_REQUIRED` when idle/backgrounded (`MainShellActivity.onStop()` or `JobService`) once installer ownership is granted, or posts a single clean 1-tap ready notification if OS/Samsung confirmation is required.
+  * Enabled **by default** (`autoInstallUpdates = true`) unless manually turned off; toggling **Automatic Background Updates** back ON immediately clears throttles/dismissals, re-schedules `JobScheduler`, and starts checking & updating in the background right away.
+
 ## [1.3.2] - 2026-11-29
 
 ### 🔒 Security & Code Hygiene
