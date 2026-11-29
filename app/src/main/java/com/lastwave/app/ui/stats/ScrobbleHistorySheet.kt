@@ -85,16 +85,18 @@ fun ScrobbleHistorySheet(
     onPlayTrack: (ScrobbleEventEntity) -> Unit,
     onChangeCategory: ((ScrobbleEventEntity, String) -> Unit)? = null,
     onEditGenre: ((ScrobbleEventEntity, String) -> Unit)? = null,
+    initialMediaTab: MediaCategoryTab = MediaCategoryTab.MUSIC,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
-    var selectedMediaTab by remember { mutableStateOf(MediaCategoryTab.MUSIC) }
+    var selectedMediaTab by remember(initialMediaTab) { mutableStateOf(initialMediaTab) }
     var selectedSource by remember { mutableStateOf<String?>(null) }
     var editingEvent by remember { mutableStateOf<ScrobbleEventEntity?>(null) }
     var confirmingDelete by remember { mutableStateOf<ScrobbleEventEntity?>(null) }
 
     val musicCount = remember(events) { events.count { ScrobbleMediaCategory.isMusic(it.mediaCategory) } }
-    val otherCount = events.size - musicCount
+    val videoCount = remember(events) { events.count { it.mediaCategory == ScrobbleMediaCategory.VIDEO } }
+    val otherCount = (events.size - musicCount - videoCount).coerceAtLeast(0)
 
     val availableSources = remember(events) {
         events.map { it.sourceAppName.ifBlank { "Onyx Music" } }.distinct().sorted()
@@ -105,7 +107,9 @@ fun ScrobbleHistorySheet(
         events.filter { ev ->
             val matchesMedia = when (selectedMediaTab) {
                 MediaCategoryTab.MUSIC -> ScrobbleMediaCategory.isMusic(ev.mediaCategory)
-                MediaCategoryTab.OTHER -> !ScrobbleMediaCategory.isMusic(ev.mediaCategory)
+                MediaCategoryTab.VIDEOS -> ev.mediaCategory == ScrobbleMediaCategory.VIDEO
+                MediaCategoryTab.OTHER -> !ScrobbleMediaCategory.isMusic(ev.mediaCategory) &&
+                    ev.mediaCategory != ScrobbleMediaCategory.VIDEO
                 MediaCategoryTab.ALL -> true
             }
             val appName = ev.sourceAppName.ifBlank { "Onyx Music" }
@@ -167,14 +171,20 @@ fun ScrobbleHistorySheet(
             )
 
             Spacer(Modifier.height(10.dp))
+            val visibleTabs = remember(otherCount, selectedMediaTab) {
+                MediaCategoryTab.entries.filter { tab ->
+                    tab != MediaCategoryTab.OTHER || otherCount > 0 || selectedMediaTab == MediaCategoryTab.OTHER
+                }
+            }
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                items(MediaCategoryTab.entries) { tab ->
+                items(visibleTabs) { tab ->
                     val label = when (tab) {
                         MediaCategoryTab.MUSIC -> "Music ($musicCount)"
-                        MediaCategoryTab.OTHER -> if (otherCount > 0) "Videos & Other ($otherCount)" else "Videos & Other"
+                        MediaCategoryTab.VIDEOS -> "Videos ($videoCount)"
+                        MediaCategoryTab.OTHER -> if (otherCount > 0) "Podcasts & Other ($otherCount)" else "Podcasts & Other"
                         MediaCategoryTab.ALL -> "All (${events.size})"
                     }
                     StatsFilterChip(

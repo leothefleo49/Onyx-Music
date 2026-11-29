@@ -89,19 +89,29 @@ fun FeedPlaylistDetailScreen(
     viewModel: FeedPlaylistDetailViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    var hasLoadedOnce by remember(playlistId) { mutableStateOf(false) }
+    var pausedSinceOpen by remember(playlistId) { mutableStateOf(false) }
 
     LaunchedEffect(playlistId) {
         viewModel.load(playlistId)
-        hasLoadedOnce = true
     }
 
-    // Instantly pick up songs just added in Spotify / YT Music when returning to this screen.
+    // Only refresh when the user actually leaves the app and returns to a live synced playlist
+    // (never cancel/force-reload the initial open, which previously doubled load times!).
     LifecycleResumeEffect(playlistId) {
-        if (hasLoadedOnce) {
-            viewModel.load(playlistId, force = true)
+        if (pausedSinceOpen) {
+            pausedSinceOpen = false
+            val isLiveUserPlaylist = playlistId.startsWith("sp_") ||
+                playlistId.startsWith("spotify:") ||
+                playlistId == "yt_liked" ||
+                playlistId == "yt_recent" ||
+                playlistId == "LM"
+            if (isLiveUserPlaylist) {
+                viewModel.load(playlistId, force = true)
+            }
         }
-        onPauseOrDispose { }
+        onPauseOrDispose {
+            pausedSinceOpen = true
+        }
     }
 
     Box(
@@ -121,7 +131,11 @@ fun FeedPlaylistDetailScreen(
             backdrop = headerBackdrop,
             title = playlist?.title?.takeIf(String::isNotBlank) ?: "Playlist",
             subtitle = playlist?.author?.takeIf { it.isNotBlank() }
-                ?: if (playlistId.startsWith("sp_") || playlistId.startsWith("spotify")) "Spotify" else "YouTube Music",
+                ?: when {
+                    playlistId.startsWith("sp_") || playlistId.startsWith("spotify") -> "Spotify"
+                    playlistId.startsWith("dz_") || playlistId.startsWith("deezer:") -> "Deezer"
+                    else -> "YouTube Music"
+                },
             onBack = onBack,
             actions = {
                 com.lastwave.app.ui.common.HeaderActionIcon(

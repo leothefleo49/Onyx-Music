@@ -59,6 +59,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     private val playlistRepository: PlaylistRepository,
     private val feedRepository: FeedRepository,
     private val spotifyPlaylistImporter: SpotifyPlaylistImporter,
+    private val multiSourceSearch: com.lastwave.app.data.search.MultiSourceCatalogSearch,
     private val downloadManager: com.lastwave.app.data.download.TrackDownloadManager,
     private val playlistRecencyStore: PlaylistRecencyStore,
 ) : ViewModel() {
@@ -109,26 +110,31 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         _uiState.value = previous?.copy(isLoadingMore = true, loadError = null) ?: FeedPlaylistDetailUiState.Loading
         loadJob = viewModelScope.launch {
             val isSpotify = playlistId.startsWith("sp_") || playlistId.startsWith("spotify:")
+            val isDeezer = playlistId.startsWith("dz_") || playlistId.startsWith("deezer:")
             val isSpotifyLiked = playlistId == "sp_liked" || playlistId == "spotify:liked"
             val liked = playlistId == "yt_liked"
             val recent = playlistId == "yt_recent"
-            val title = when {
+            val hint = metadataHints[playlistId]
+            var resolvedTitle = hint?.title?.takeIf(String::isNotBlank) ?: when {
                 isSpotifyLiked -> "Liked Songs"
                 liked -> "Liked on YouTube"
                 recent -> "Recently played"
                 else -> "Playlist"
             }
-            val author = when {
+            var resolvedAuthor = hint?.author?.takeIf(String::isNotBlank) ?: when {
                 isSpotify -> "Spotify"
+                isDeezer -> "Deezer"
                 liked -> "Your favorites"
                 else -> "YouTube Music"
             }
+            var resolvedArt: String? = hint?.artworkUrl
             fun showTracks(
                 tracks: List<YouTubeMusicTrack>,
-                displayTitle: String = title,
-                displayAuthor: String = author,
-                displayArtwork: String? = null,
+                displayTitle: String = resolvedTitle,
+                displayAuthor: String = resolvedAuthor,
+                displayArtwork: String? = resolvedArt,
                 allowShrink: Boolean = false,
+                stillLoading: Boolean = true,
             ) {
                 coroutineContext.ensureActive()
                 if (tracks.isEmpty()) return
@@ -140,13 +146,13 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                 _uiState.value = FeedPlaylistDetailUiState.Success(
                     YouTubePlaylistResult(
                         id = playlistId,
-                        title = displayTitle.ifBlank { title },
-                        author = displayAuthor.ifBlank { author },
-                        artworkUrl = displayArtwork ?: distinct.firstOrNull()?.artworkUrl,
+                        title = displayTitle.ifBlank { resolvedTitle },
+                        author = displayAuthor.ifBlank { resolvedAuthor },
+                        artworkUrl = displayArtwork ?: resolvedArt ?: distinct.firstOrNull()?.artworkUrl,
                         trackCount = distinct.size,
                         tracks = distinct,
                     ),
-                    isLoadingMore = true,
+                    isLoadingMore = stillLoading,
                 )
             }
             if (liked) {
@@ -163,16 +169,62 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             }
             if (recent) showTracks(feedRepository.getCachedFeed()?.ytRecentSongs.orEmpty())
             try {
-                val result = if (isSpotify) {
+                val result = if (isDeezer) {
+                    val dz = multiSourceSearch.fetchDeezerPlaylist(playlistId)
+                    if (dz != null && dz.tracks.isNotEmpty()) {
+                        resolvedTitle = dz.title.ifBlank { resolvedTitle }
+                        resolvedAuthor = dz.author?.takeIf(String::isNotBlank) ?: resolvedAuthor
+                        resolvedArt = dz.artworkUrl ?: resolvedArt
+                        // Show ALL Deezer tracks immediately (~200ms!); MusicPlayer resolves audio on tap!
+                        showTracks(
+                            tracks = dz.tracks,
+                            displayTitle = resolvedTitle,
+                            displayAuthor = resolvedAuthor,
+                            displayArtwork = resolvedArt,
+                            allowShrink = true,
+                            stillLoading = false,
+                        )
+                    }
+                    dz
+                } else if (isSpotify) {
                     val spResult = if (isSpotifyLiked) {
                         spotifyPlaylistImporter.fetchLikedSongs(forceRefresh = force)
                     } else {
                         val cleanId = playlistId.removePrefix("sp_").removePrefix("spotify:playlist:")
-                        spotifyPlaylistImporter.fetchPlaylist(cleanId, forceRefresh = force)
+                        spotifyPlaylistImporter.fetchPlaylist(
+                            urlOrId = cleanId,
+                            forceRefresh = force,
+                            onPageLoaded = { pageResult ->
+                                val pageTracks = pageResult.rows.map { row ->
+                                    spotifyMetaByKey[metaKey(row.title, row.artist)] = row
+                                    YouTubeMusicTrack(
+                                        videoId = "",
+                                        title = row.title,
+                                        artist = row.artist,
+                                        album = row.album,
+                                        artworkUrl = row.artworkUrl ?: pageResult.artworkUrl ?: resolvedArt,
+                                        durationSeconds = row.durationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 },
+                                    )
+                                }
+                                if (pageTracks.isNotEmpty()) {
+                                    resolvedTitle = pageResult.title.ifBlank { resolvedTitle }
+                                    resolvedAuthor = pageResult.author?.takeIf(String::isNotBlank) ?: resolvedAuthor
+                                    resolvedArt = pageResult.artworkUrl ?: resolvedArt
+                                    showTracks(
+                                        tracks = pageTracks,
+                                        displayTitle = resolvedTitle,
+                                        displayAuthor = resolvedAuthor,
+                                        displayArtwork = resolvedArt,
+                                        allowShrink = false,
+                                        stillLoading = true,
+                                    )
+                                }
+                            },
+                        )
                     }
-                    val spTitle = spResult.title.ifBlank { title }
-                    val spAuthor = spResult.author?.takeIf(String::isNotBlank) ?: author
-                    val spArt = spResult.artworkUrl
+                    val spTitle = spResult.title.ifBlank { resolvedTitle }
+                    val spAuthor = spResult.author?.takeIf(String::isNotBlank) ?: resolvedAuthor
+                    val spArt = spResult.artworkUrl ?: resolvedArt
 
                     // Preserve EVERY row immediately with authoritative Spotify metadata so no
                     // song is ever silently dropped and playback works for all 70+ tracks immediately.
@@ -197,19 +249,18 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                             displayAuthor = spAuthor,
                             displayArtwork = spArt,
                             allowShrink = force,
+                            stillLoading = false,
                         )
                     }
 
-                    // Enrich videoIds progressively in waves WITHOUT overwriting Spotify title/artist
-                    // and WITHOUT dropping unmatched rows (MusicPlayer resolves lazily if empty).
-                    val limiter = Semaphore(8)
-                    val indices = totalRows.indices.toList()
-                    val firstWave = indices.take(6)
-                    val remainingWaves = indices.drop(6).chunked(16)
-                    for (batch in listOf(firstWave).filter { it.isNotEmpty() } + remainingWaves) {
-                        coroutineContext.ensureActive()
+                    // Only pre-resolve the opening 6 tracks in background (so pressing Play is instant),
+                    // instead of holding the playlist in a 15-second loading state for 100+ tracks;
+                    // MusicPlayer resolves any track lazily on tap with beat verification!
+                    val limiter = Semaphore(6)
+                    val firstWave = totalRows.indices.take(6).toList()
+                    if (firstWave.isNotEmpty()) {
                         val updates = coroutineScope {
-                            batch.map { idx ->
+                            firstWave.map { idx ->
                                 val row = totalRows[idx]
                                 async {
                                     limiter.withPermit {
@@ -226,7 +277,6 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                                 }
                             }.awaitAll()
                         }
-                        var changed = false
                         for ((idx, match) in updates) {
                             if (match != null && match.videoId.isNotBlank()) {
                                 val row = totalRows[idx]
@@ -239,17 +289,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                                     durationSeconds = row.durationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 }
                                         ?: match.durationSeconds,
                                 )
-                                changed = true
                             }
-                        }
-                        if (changed) {
-                            showTracks(
-                                tracks = workingTracks.toList(),
-                                displayTitle = spTitle,
-                                displayAuthor = spAuthor,
-                                displayArtwork = spArt,
-                                allowShrink = true,
-                            )
                         }
                     }
 
@@ -270,8 +310,8 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                         val distinct = tracks.distinctPlaylistSongs()
                         YouTubePlaylistResult(
                             id = playlistId,
-                            title = title,
-                            author = author,
+                            title = resolvedTitle,
+                            author = resolvedAuthor,
                             artworkUrl = distinct.firstOrNull()?.artworkUrl,
                             trackCount = distinct.size,
                             tracks = distinct,
@@ -281,7 +321,20 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     val fetched = innerTube.fetchPlaylist(
                         if (liked) "LM" else playlistId,
                         progressive = true,
-                        onPageLoaded = { pageTracks -> showTracks(pageTracks) },
+                        onHeaderResolved = { hdrTitle, hdrAuthor, hdrArt ->
+                            if (!hdrTitle.isNullOrBlank()) resolvedTitle = hdrTitle
+                            if (!hdrAuthor.isNullOrBlank()) resolvedAuthor = hdrAuthor
+                            if (!hdrArt.isNullOrBlank()) resolvedArt = hdrArt
+                        },
+                        onPageLoaded = { pageTracks ->
+                            showTracks(
+                                tracks = pageTracks,
+                                displayTitle = resolvedTitle,
+                                displayAuthor = resolvedAuthor,
+                                displayArtwork = resolvedArt,
+                                stillLoading = true,
+                            )
+                        },
                     )
                     if (fetched == null && liked) {
                         val localLiked = playlistRepository.getLikedSongs()?.tracks.orEmpty()
@@ -289,8 +342,8 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                             val ytTracks = localLiked.map { it.toYouTubeMusicTrack() }.distinctPlaylistSongs()
                             YouTubePlaylistResult(
                                 id = playlistId,
-                                title = title,
-                                author = author,
+                                title = resolvedTitle,
+                                author = resolvedAuthor,
                                 artworkUrl = ytTracks.firstOrNull()?.artworkUrl,
                                 trackCount = ytTracks.size,
                                 tracks = ytTracks,
@@ -304,11 +357,11 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     throw java.io.IOException("Couldn't finish loading this playlist. Tap Retry.")
                 }
                 if (result != null) {
-                    val distinctTracks = if (isSpotify) result.tracks else result.tracks.distinctPlaylistSongs()
+                    val distinctTracks = if (isSpotify || isDeezer) result.tracks else result.tracks.distinctPlaylistSongs()
                     val finalPlaylist = result.copy(
                         id = playlistId,
-                        title = if (liked || recent) title else result.title.ifBlank { title },
-                        author = result.author?.takeIf(String::isNotBlank) ?: author,
+                        title = if (liked || recent) resolvedTitle else result.title.ifBlank { resolvedTitle },
+                        author = result.author?.takeIf(String::isNotBlank) ?: resolvedAuthor,
                         tracks = distinctTracks,
                         trackCount = distinctTracks.size,
                     )
@@ -454,8 +507,26 @@ class FeedPlaylistDetailViewModel @Inject constructor(
 
     companion object {
         private const val WARM_CANDIDATES = 6
-        private const val RESOLVED_CACHE_TTL_MS = 60L * 1000L
+        private const val RESOLVED_CACHE_TTL_MS = 5L * 60L * 1000L
         private val resolvedPlaylistCache = ConcurrentHashMap<String, Pair<Long, YouTubePlaylistResult>>()
+
+        private data class PlaylistMetadataHint(
+            val title: String,
+            val author: String?,
+            val artworkUrl: String?,
+        )
+        private val metadataHints = ConcurrentHashMap<String, PlaylistMetadataHint>()
+
+        fun primeMetadataHint(
+            playlistId: String,
+            title: String,
+            author: String? = null,
+            artworkUrl: String? = null,
+        ) {
+            if (playlistId.isBlank() || title.isBlank()) return
+            if (metadataHints.size > 200) metadataHints.clear()
+            metadataHints[playlistId] = PlaylistMetadataHint(title, author, artworkUrl)
+        }
 
         fun invalidateCache(playlistId: String? = null) {
             if (playlistId.isNullOrBlank()) {

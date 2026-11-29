@@ -92,8 +92,30 @@ class UniversalHistorySyncManager @Inject constructor(
 
     @Volatile private var activeJob: Job? = null
     private val autoSyncStarted = AtomicBoolean(false)
+    private val videoReclassifyTriggered = AtomicBoolean(false)
     private val lastAutoSyncAtMs = AtomicLong(0L)
     private val spotifyHistoryBackoffUntilMs = AtomicLong(0L)
+
+    /**
+     * One-time upgrade pass (gated by SharedPreferences) that moves previously-imported
+     * non-music YouTube videos out of Music stats into the dedicated Videos tab without
+     * ever overwriting future manual user overrides.
+     */
+    fun ensureYouTubeVideoReclassificationOnce() {
+        if (!videoReclassifyTriggered.compareAndSet(false, true)) return
+        externalScope.launch(Dispatchers.IO) {
+            runCatching {
+                val prefs = context.getSharedPreferences("onyx_scrobble_migrations", Context.MODE_PRIVATE)
+                if (!prefs.getBoolean("yt_video_reclassify_v132_done", false)) {
+                    val moved = scrobbleSyncEngine.reclassifyYouTubeVideoCategories()
+                    prefs.edit().putBoolean("yt_video_reclassify_v132_done", true).apply()
+                    if (moved > 0) {
+                        Log.i(TAG, "Auto-moved $moved non-music YouTube videos out of Music into Videos tab")
+                    }
+                }
+            }
+        }
+    }
 
     private fun showCompletionToast(message: String) {
         if (message.isBlank()) return
@@ -110,6 +132,7 @@ class UniversalHistorySyncManager @Inject constructor(
      * continuously up to date without manual taps.
      */
     fun startAutoSync() {
+        ensureYouTubeVideoReclassificationOnce()
         if (!autoSyncStarted.compareAndSet(false, true)) return
         externalScope.launch(Dispatchers.IO) {
             delay(8_000L)
@@ -865,28 +888,178 @@ class UniversalHistorySyncManager @Inject constructor(
                 sourceName = "File Import",
                 statusText = "Opening ${resolvedName ?: "export file"}…",
             )
-            val progressUpdater: (String) -> Unit = { msg ->
-                _progress.update { it.copy(statusText = msg) }
-            }
             val result = runCatching {
-                // 1. Try random-access seekable ZIP first (fast Central Directory read on local files).
-                val seekableResult = tryImportSeekableZip(uri, resolvedName, progressUpdater)
-                if (seekableResult != null) {
-                    seekableResult
-                } else {
-                    // 2. Direct zero-copy stream (Google Drive SAF pipes, .json, .html, .csv, .tgz, non-seekable .zip).
-                    val stream = context.contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Could not open selected file")
-                    stream.use { input ->
-                        scrobbleSyncEngine.importFromStream(
-                            inputStream = input,
-                            fileNameHint = resolvedName,
-                            onProgress = progressUpdater,
-                        )
-                    }
+                importSingleUriInternal(uri, resolvedName) { msg ->
+                    _progress.update { it.copy(statusText = msg) }
                 }
             }
             publishImportOutcome(result)
+        }
+    }
+
+    /**
+     * Imports multiple selected export archives/files in one batch (e.g., multiple Spotify
+     * Extended History ZIPs + Google Takeout YouTube/YT Music ZIPs + Last.fm CSV/JSON files),
+     * isolating per-file errors and running a single convergent duplicate cleanup pass at the end.
+     */
+    fun importFromUris(uris: List<Uri>) {
+        val clean = uris.distinct()
+        if (clean.isEmpty()) return
+        if (clean.size == 1) {
+            val single = clean.first()
+            importFromUri(single, single.lastPathSegment)
+            return
+        }
+        startSyncJob("Batch File Import") {
+            val totalFiles = clean.size
+            var totalImported = 0
+            var totalMusic = 0
+            var totalVideos = 0
+            var totalOther = 0
+            var totalSkipped = 0
+            var succeededFiles = 0
+            val detectedFormats = LinkedHashSet<String>()
+            val failedNames = mutableListOf<String>()
+
+            _progress.value = HistorySyncProgress(
+                isRunning = true,
+                sourceName = "Batch Import ($totalFiles files)",
+                currentPage = 0,
+                totalPages = totalFiles,
+                statusText = "Preparing $totalFiles export files…",
+            )
+
+            clean.forEachIndexed { index, uri ->
+                currentCoroutineContext().ensureActive()
+                val fileNum = index + 1
+                val displayName = resolveDisplayName(uri) ?: uri.lastPathSegment ?: "File $fileNum"
+                _progress.update {
+                    it.copy(
+                        isRunning = true,
+                        currentPage = fileNum,
+                        totalPages = totalFiles,
+                        statusText = "File $fileNum/$totalFiles: $displayName — reading…",
+                    )
+                }
+                val perFileResult = runCatching {
+                    importSingleUriInternal(uri, displayName) { msg ->
+                        _progress.update {
+                            it.copy(
+                                isRunning = true,
+                                currentPage = fileNum,
+                                totalPages = totalFiles,
+                                fetchedCount = totalImported + totalSkipped,
+                                importedCount = totalImported,
+                                skippedCount = totalSkipped,
+                                statusText = "File $fileNum/$totalFiles ($displayName): $msg",
+                            )
+                        }
+                    }
+                }
+                perFileResult.fold(
+                    onSuccess = { res ->
+                        succeededFiles++
+                        detectedFormats += res.formatDetected
+                        totalImported += res.events.size
+                        totalSkipped += res.skippedCount
+                        res.events.forEach { ev ->
+                            when {
+                                ScrobbleMediaCategory.isMusic(ev.mediaCategory) -> totalMusic++
+                                ev.mediaCategory == ScrobbleMediaCategory.VIDEO -> totalVideos++
+                                else -> totalOther++
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        if (err is CancellationException) throw err
+                        Log.w(TAG, "Batch import skipped failed file '$displayName': ${err.message}", err)
+                        failedNames += displayName
+                    },
+                )
+            }
+
+            if (succeededFiles == 0) {
+                val failMsg = "Batch import failed for all $totalFiles files"
+                _progress.update {
+                    it.copy(
+                        isRunning = false,
+                        lastError = failMsg,
+                        statusText = failMsg,
+                    )
+                }
+                showCompletionToast(failMsg)
+                return@startSyncJob
+            }
+
+            _progress.update {
+                it.copy(
+                    isRunning = true,
+                    importedCount = totalImported,
+                    skippedCount = totalSkipped,
+                    statusText = "Auto-cleaning duplicates across all $succeededFiles imported files…",
+                )
+            }
+            val autoCleaned = runCatching {
+                scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
+            }.getOrDefault(0)
+
+            val parts = buildList {
+                if (totalMusic > 0) add("$totalMusic music")
+                if (totalVideos > 0) add("$totalVideos videos")
+                if (totalOther > 0) add("$totalOther podcasts/other")
+            }
+            val breakdown = if (parts.isNotEmpty()) " (${parts.joinToString(", ")})" else ""
+            val cleanPart = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else " · 0 duplicates"
+            val failedPart = if (failedNames.isNotEmpty()) " · ${failedNames.size} file(s) skipped" else ""
+            val summary = "Imported $totalImported plays$breakdown from $succeededFiles/$totalFiles files$cleanPart$failedPart"
+
+            com.lastwave.app.diagnostics.FlightRecorder.recordImportOrSync(
+                source = "BatchHistoryImport",
+                action = "complete",
+                detail = "$summary [formats=${detectedFormats.joinToString(", ")}]",
+                result = "ok",
+            )
+            _progress.update {
+                it.copy(
+                    isRunning = false,
+                    fetchedCount = totalImported + totalSkipped,
+                    importedCount = totalImported,
+                    skippedCount = totalSkipped,
+                    currentPage = totalFiles,
+                    totalPages = totalFiles,
+                    statusText = summary,
+                    lastCompletedSummary = summary,
+                    lastError = if (failedNames.isNotEmpty()) "Could not parse: ${failedNames.take(3).joinToString(", ")}" else null,
+                )
+            }
+            showCompletionToast(summary)
+            if (totalMusic > 0) {
+                externalScope.launch(Dispatchers.IO) {
+                    runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
+                }
+            }
+        }
+    }
+
+    private suspend fun importSingleUriInternal(
+        uri: Uri,
+        resolvedName: String?,
+        progressUpdater: (String) -> Unit,
+    ): ScrobbleImportExport.ImportResult {
+        // 1. Try random-access seekable ZIP first (fast Central Directory read on local files).
+        val seekableResult = tryImportSeekableZip(uri, resolvedName, progressUpdater)
+        if (seekableResult != null) {
+            return seekableResult
+        }
+        // 2. Direct zero-copy stream (Google Drive SAF pipes, .json, .html, .csv, .tgz, non-seekable .zip).
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Could not open selected file")
+        return stream.use { input ->
+            scrobbleSyncEngine.importFromStream(
+                inputStream = input,
+                fileNameHint = resolvedName,
+                onProgress = progressUpdater,
+            )
         }
     }
 

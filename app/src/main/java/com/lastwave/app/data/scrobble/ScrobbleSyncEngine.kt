@@ -887,6 +887,81 @@ class ScrobbleSyncEngine @Inject constructor(
     }
 
     /**
+     * Re-evaluates existing regular-YouTube rows currently marked as MUSIC using the tightened
+     * [MediaCategoryClassifier], cleanly moving normal non-music YouTube videos (vlogs, reviews,
+     * tutorials, gaming, podcasts, shorts) out of Music stats and into the Videos / Podcasts tabs.
+     * Pure music apps (Onyx, Spotify, YouTube Music, Last.fm, etc.) are never demoted.
+     */
+    suspend fun reclassifyYouTubeVideoCategories(): Int = withContext(Dispatchers.IO) {
+        val all = eventDao.getAll()
+        val regularYouTubePackages = setOf(
+            "com.google.android.youtube",
+            "com.google.android.youtube.takeout",
+            "app.revanced.android.youtube",
+            "app.rvx.android.youtube",
+        )
+        // Collect verified music artists strictly from pure music sources (never regular YouTube).
+        val verifiedMusicArtists = HashSet<String>(512)
+        for (ev in all) {
+            val pkg = ev.sourcePackage.trim().lowercase()
+            val isRegularYt = pkg in regularYouTubePackages ||
+                ev.sourceAppName.equals("YouTube", ignoreCase = true)
+            if (!isRegularYt && ScrobbleMediaCategory.isMusic(ev.mediaCategory)) {
+                val normArtist = ev.artist.trim().lowercase()
+                if (normArtist.length >= 2 && normArtist != "youtube" && normArtist != "unknown artist") {
+                    verifiedMusicArtists += normArtist
+                }
+            }
+        }
+
+        val looseOldVideoFalsePositiveRegex = Regex(
+            """\b(audio|cover|topic|live\s+session|setup|guide|tips|why|how|what|when|best|worst|every|trying|testing|building|fixing|buying|reacting|unboxing|review|shorts?)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        var reclassified = 0
+        for (ev in all) {
+            if (!ScrobbleMediaCategory.isMusic(ev.mediaCategory)) continue
+            val pkg = ev.sourcePackage.trim().lowercase()
+            val isRegularYt = pkg in regularYouTubePackages ||
+                ev.sourceAppName.equals("YouTube", ignoreCase = true)
+            if (!isRegularYt) continue
+
+            // Takeout rows use a synthetic 210_000ms default duration; pass 0L so the classifier
+            // does not promote an unknown-length video purely because of a dash in its title.
+            val effectiveDuration = if (pkg.endsWith(".takeout")) 0L else ev.durationMs
+            val classified = MediaCategoryClassifier.classify(
+                title = ev.title,
+                artist = ev.artist,
+                album = ev.album,
+                genre = ev.genre,
+                sourcePackage = "com.google.android.youtube",
+                sourceAppName = "YouTube",
+                durationMs = effectiveDuration,
+            )
+            if (!ScrobbleMediaCategory.isMusic(classified)) {
+                val normArtist = ev.artist.trim().lowercase()
+                val isVerifiedMusicArtist = normArtist in verifiedMusicArtists
+                val definiteNonMusic = MediaCategoryClassifier.isDefinitelyNonMusicTitle(ev.title)
+                val looksLikeGenericYouTubeVideo = normArtist == "youtube" ||
+                    ev.title.length >= 65 ||
+                    looseOldVideoFalsePositiveRegex.containsMatchIn(ev.title)
+                val shouldMove = definiteNonMusic ||
+                    classified == ScrobbleMediaCategory.PODCAST ||
+                    (!isVerifiedMusicArtist && looksLikeGenericYouTubeVideo)
+                if (shouldMove) {
+                    eventDao.updateMediaCategory(ev.id, classified)
+                    reclassified++
+                }
+            }
+        }
+        if (reclassified > 0) {
+            _scrobbleEvents.tryEmit(Unit)
+        }
+        reclassified
+    }
+
+    /**
      * Permanently erases all local scrobble events and marks history as explicitly reset
      * (so Stats displays a clean 0-play slate instead of synthesizing fallback rows from downloads).
      * Does NOT touch accounts, playlists, liked songs, downloads, settings, or auto-edit rules.
@@ -978,6 +1053,15 @@ class ScrobbleSyncEngine @Inject constructor(
         private val byKey = HashMap<String, MutableList<IndexedRow>>(existing.size / 2 + 32)
         private val knownMusicArtists = HashSet<String>(512)
 
+        private fun isRegularYouTubeEvent(ev: ScrobbleEventEntity): Boolean {
+            val pkg = ev.sourcePackage.trim().lowercase()
+            return pkg == "com.google.android.youtube" ||
+                pkg == "com.google.android.youtube.takeout" ||
+                pkg == "app.revanced.android.youtube" ||
+                pkg == "app.rvx.android.youtube" ||
+                ev.sourceAppName.equals("YouTube", ignoreCase = true)
+        }
+
         init {
             for (ex in existing) {
                 val cKey = canonicalScrobbleKey(ex.artist, ex.title)
@@ -985,7 +1069,7 @@ class ScrobbleSyncEngine @Inject constructor(
                     val origin = ScrobbleDeduplicator.originBucketOf(ex, context.packageName)
                     byKey.getOrPut(cKey) { mutableListOf() }.add(IndexedRow(ex, hashSetOf(origin)))
                 }
-                if (ScrobbleMediaCategory.isMusic(ex.mediaCategory)) {
+                if (ScrobbleMediaCategory.isMusic(ex.mediaCategory) && !isRegularYouTubeEvent(ex)) {
                     val normArtist = ex.artist.trim().lowercase()
                     if (normArtist.length >= 2 && normArtist != "youtube" && normArtist != "unknown artist") {
                         knownMusicArtists += normArtist
@@ -1004,10 +1088,11 @@ class ScrobbleSyncEngine @Inject constructor(
                 return@withContext ScrobbleImportExport.ImportResult(emptyList(), formatLabel, initialSkipped)
             }
 
-            // Learn known music artists from this incoming batch first (e.g. YouTube Music entries
-            // inside an unfiltered Takeout archive help recognize the same artists on regular YouTube!).
+            // Learn known music artists strictly from pure music sources in this batch (e.g.
+            // YouTube Music / Spotify / Last.fm), never from regular YouTube channels so
+            // non-music YouTubers cannot pollute knownMusicArtists.
             for (rawEvent in events) {
-                if (ScrobbleMediaCategory.isMusic(rawEvent.mediaCategory)) {
+                if (ScrobbleMediaCategory.isMusic(rawEvent.mediaCategory) && !isRegularYouTubeEvent(rawEvent)) {
                     val normArtist = rawEvent.artist.trim().lowercase()
                     if (normArtist.length >= 2 && normArtist != "youtube" && normArtist != "unknown artist") {
                         knownMusicArtists += normArtist

@@ -131,7 +131,11 @@ class SpotifyPlaylistImporter @Inject constructor(
      * Downloads playlist metadata and tracks. Uses authenticated Spotify Web API when available,
      * otherwise falls back to public embed page scraping.
      */
-    suspend fun fetchPlaylist(urlOrId: String, forceRefresh: Boolean = false): ExternalPlaylistResult = withContext(Dispatchers.IO) {
+    suspend fun fetchPlaylist(
+        urlOrId: String,
+        forceRefresh: Boolean = false,
+        onPageLoaded: ((ExternalPlaylistResult) -> Unit)? = null,
+    ): ExternalPlaylistResult = withContext(Dispatchers.IO) {
         var input = urlOrId.trim()
         if (input.contains("spotify.link")) {
             val resolveReq = Request.Builder().url(input).head().build()
@@ -154,7 +158,7 @@ class SpotifyPlaylistImporter @Inject constructor(
         val clientToken = spotifyAuthRepository.getClientToken()
         if (!token.isNullOrBlank()) {
             val apiResult = try {
-                fetchViaPathfinder(id, token, clientToken) ?: fetchPlaylistViaWebApi(id, token)
+                fetchViaPathfinder(id, token, clientToken, onPageLoaded) ?: fetchPlaylistViaWebApi(id, token)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -186,7 +190,12 @@ class SpotifyPlaylistImporter @Inject constructor(
         parseEmbedPage(html).also { playlistCache[id] = System.currentTimeMillis() to it }
     }
 
-    private fun fetchViaPathfinder(id: String, token: String, clientToken: String?): ExternalPlaylistResult? {
+    private fun fetchViaPathfinder(
+        id: String,
+        token: String,
+        clientToken: String?,
+        onPageLoaded: ((ExternalPlaylistResult) -> Unit)? = null,
+    ): ExternalPlaylistResult? {
         val rows = mutableListOf<ExternalTrackRow>()
         var title = "Spotify Playlist"
         var author: String? = null
@@ -255,6 +264,9 @@ class SpotifyPlaylistImporter @Inject constructor(
             }
 
             offset += items.size
+            if (onPageLoaded != null && rows.isNotEmpty()) {
+                onPageLoaded.invoke(buildResult(title, author, artworkUrl, rows.toList()))
+            }
         }
 
         if (rows.isEmpty()) return null

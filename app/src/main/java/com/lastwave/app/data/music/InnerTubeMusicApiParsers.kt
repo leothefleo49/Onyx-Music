@@ -900,12 +900,15 @@ internal fun InnerTubeMusicApi.parsePlaylistRenderers(root: JsonElement): List<Y
         collectObjects(root, "gridPlaylistRenderer", renderers)
         collectObjects(root, "musicGridItemRenderer", renderers)
         collectObjects(root, "playlistRenderer", renderers)
-        return renderers.mapNotNull { renderer ->
+        val parsed = renderers.mapNotNull { renderer ->
             val nav = renderer.obj("navigationEndpoint")?.obj("browseEndpoint")
                 ?: renderer.obj("title")?.array("runs")?.firstOrNull()?.asObject()?.obj("navigationEndpoint")?.obj("browseEndpoint")
                 ?: renderer.obj("thumbnailOverlay")?.obj("musicItemThumbnailOverlayRenderer")?.obj("content")?.obj("musicPlayButtonRenderer")?.obj("playNavigationEndpoint")?.obj("watchEndpoint")
                 ?: renderer.obj("onTap")?.obj("browseEndpoint")
-            val browseId = nav?.string("browseId") ?: nav?.string("playlistId") ?: return@mapNotNull null
+            val browseId = nav?.string("browseId")
+                ?: nav?.string("playlistId")
+                ?: renderer.string("playlistId")
+                ?: return@mapNotNull null
             val playlistId = if (browseId.startsWith("VL")) browseId.removePrefix("VL") else browseId
             // The playlist-filtered search response can still include artist,
             // album, and podcast rows. Only PL (user playlists) and RD (YouTube
@@ -922,12 +925,26 @@ internal fun InnerTubeMusicApi.parsePlaylistRenderers(root: JsonElement): List<Y
             val subtitleRuns = renderer.array("flexColumns")?.getOrNull(1)?.asObject()
                 ?.obj("musicResponsiveListItemFlexColumnRenderer")?.obj("text")?.array("runs")
                 ?: renderer.obj("subtitle")?.array("runs")
+                ?: renderer.obj("shortBylineText")?.array("runs")
+                ?: renderer.obj("longBylineText")?.array("runs")
             val author = subtitleRuns?.firstOrNull {
                 it.obj("navigationEndpoint")?.obj("browseEndpoint")?.string("browseId")?.startsWith("UC") == true
-            }?.string("text") ?: subtitleRuns?.firstOrNull()?.string("text")
-                ?.takeUnless { it.equals("Playlist", ignoreCase = true) }
+            }?.string("text")
+                ?: subtitleRuns?.mapNotNull { it.asObject()?.string("text")?.trim() }
+                    ?.firstOrNull { text ->
+                        text.isNotBlank() &&
+                            text != "•" &&
+                            text != "·" &&
+                            !text.equals("Playlist", ignoreCase = true) &&
+                            !text.equals("Community playlist", ignoreCase = true) &&
+                            !text.contains("views", ignoreCase = true) &&
+                            !text.contains("songs", ignoreCase = true) &&
+                            !text.contains("tracks", ignoreCase = true)
+                    }
 
-            val trackCountText = subtitleRuns?.mapNotNull { it.asObject()?.string("text") }?.lastOrNull { "song" in it.lowercase() || "track" in it.lowercase() }
+            val trackCountText = subtitleRuns?.mapNotNull { it.asObject()?.string("text") }
+                ?.lastOrNull { "song" in it.lowercase() || "track" in it.lowercase() || "video" in it.lowercase() }
+                ?: renderer.string("videoCount")?.takeIf { it.isNotBlank() }?.let { "$it tracks" }
 
             val artwork = extractThumbnailsUrl(renderer)
 
@@ -938,7 +955,32 @@ internal fun InnerTubeMusicApi.parsePlaylistRenderers(root: JsonElement): List<Y
                 trackCountText = trackCountText,
                 artworkUrl = artwork,
             )
-        }.distinctBy { it.id }
+        }.toMutableList()
+
+        // Modern YouTube Web playlist search uses lockupViewModel cards.
+        val lockups = mutableListOf<JsonObject>()
+        collectObjects(root, "lockupViewModel", lockups)
+        for (lockup in lockups) {
+            val contentId = lockup.string("contentId")?.removePrefix("VL")?.trim().orEmpty()
+            if (!contentId.startsWith("PL") && !contentId.startsWith("RD")) continue
+            val meta = lockup.obj("metadata")?.obj("lockupMetadataViewModel") ?: continue
+            val title = meta.obj("title")?.string("content")?.trim().orEmpty()
+            if (title.isBlank()) continue
+            val author = meta.obj("metadata")?.obj("contentMetadataViewModel")
+                ?.array("metadataRows")?.firstOrNull()?.asObject()
+                ?.array("metadataParts")?.firstOrNull()?.asObject()
+                ?.obj("text")?.string("content")?.trim()
+            val art = extractThumbnailsUrl(lockup)
+            parsed += YouTubePlaylistSummary(
+                id = contentId,
+                title = title,
+                author = author?.takeUnless { it.equals("Playlist", ignoreCase = true) },
+                trackCountText = null,
+                artworkUrl = art,
+            )
+        }
+
+        return parsed.distinctBy { it.id }
     }
 
 internal fun InnerTubeMusicApi.extractThumbnailsUrl(renderer: JsonElement): String? {

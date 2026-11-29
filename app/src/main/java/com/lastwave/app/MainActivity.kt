@@ -506,42 +506,62 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
             return true
         }
 
-        // Shared archive/JSON/HTML/CSV via ACTION_SEND EXTRA_STREAM
-        val streamUri: android.net.Uri? = if (action == Intent.ACTION_SEND) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
-            } else {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        // Shared archive/JSON/HTML/CSV via ACTION_SEND_MULTIPLE or ACTION_SEND EXTRA_STREAM
+        val candidateUris: List<android.net.Uri> = when {
+            action == Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list.orEmpty()
             }
-        } else if (action == Intent.ACTION_VIEW && (dataUri?.scheme == "content" || dataUri?.scheme == "file")) {
-            dataUri
-        } else {
-            null
+            action == Intent.ACTION_SEND -> {
+                val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(single)
+            }
+            action == Intent.ACTION_VIEW && (dataUri?.scheme == "content" || dataUri?.scheme == "file") -> {
+                listOfNotNull(dataUri)
+            }
+            else -> emptyList()
         }
-        if (streamUri == null) return false
+        if (candidateUris.isEmpty()) return false
 
-        val pathLower = streamUri.toString().lowercase()
         val isAudioMime = mime.startsWith("audio/") || mime.contains("ogg") || mime.contains("flac")
-        val isExportMime = !isAudioMime && (
-            mime.contains("zip") ||
-                mime.contains("gzip") ||
-                mime.contains("json") ||
-                mime.contains("csv") ||
-                mime.contains("html") ||
-                mime == "application/octet-stream" ||
-                pathLower.endsWith(".zip") ||
-                pathLower.endsWith(".tgz") ||
-                pathLower.endsWith(".tar.gz") ||
-                pathLower.endsWith(".gz") ||
-                pathLower.endsWith(".json") ||
-                pathLower.endsWith(".jsonl") ||
-                pathLower.endsWith(".csv") ||
-                pathLower.endsWith(".html")
-            )
-        if (!isExportMime) return false
+        val exportUris = candidateUris.filter { streamUri ->
+            val pathLower = streamUri.toString().lowercase()
+            !isAudioMime && (
+                mime.contains("zip") ||
+                    mime.contains("gzip") ||
+                    mime.contains("json") ||
+                    mime.contains("csv") ||
+                    mime.contains("html") ||
+                    mime == "application/octet-stream" ||
+                    mime == "*/*" ||
+                    pathLower.endsWith(".zip") ||
+                    pathLower.endsWith(".tgz") ||
+                    pathLower.endsWith(".tar.gz") ||
+                    pathLower.endsWith(".gz") ||
+                    pathLower.endsWith(".json") ||
+                    pathLower.endsWith(".jsonl") ||
+                    pathLower.endsWith(".csv") ||
+                    pathLower.endsWith(".html")
+                )
+        }
+        if (exportUris.isEmpty()) return false
 
-        universalHistorySyncManager.get().importFromUri(streamUri, streamUri.lastPathSegment)
-        android.widget.Toast.makeText(this, "Importing listening history export…", android.widget.Toast.LENGTH_LONG).show()
+        if (exportUris.size == 1) {
+            val single = exportUris.first()
+            universalHistorySyncManager.get().importFromUri(single, single.lastPathSegment)
+            android.widget.Toast.makeText(this, "Importing listening history export…", android.widget.Toast.LENGTH_LONG).show()
+        } else {
+            universalHistorySyncManager.get().importFromUris(exportUris)
+            android.widget.Toast.makeText(this, "Importing ${exportUris.size} listening history files…", android.widget.Toast.LENGTH_LONG).show()
+        }
         return true
     }
 

@@ -50,7 +50,13 @@ object TidalCanvas {
 
     private const val TAG = "TidalCanvas"
     private const val SEARCH = "https://api.tidal.com/v1/search"
-    private const val EMBED_TOKEN = "vNVdglQOjFJJGG2U"
+    @Volatile private var runtimeToken: String = ""
+
+    fun setRuntimeToken(token: String?) {
+        runtimeToken = token?.trim().orEmpty()
+    }
+
+    internal fun activeTokenOrNull(): String? = runtimeToken.takeIf { it.isNotBlank() }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -59,10 +65,11 @@ object TidalCanvas {
     }
 
     private fun tidalGet(client: OkHttpClient, url: String): String? {
+        val token = activeTokenOrNull() ?: return null
         if (TidalApiCircuitBreaker.isOpen()) return null
         val req = Request.Builder()
             .url(url)
-            .header("X-Tidal-Token", EMBED_TOKEN)
+            .header("X-Tidal-Token", token)
             .header("User-Agent", CANVAS_UA)
             .build()
         return try {

@@ -88,7 +88,9 @@ fun StatsFilterChip(
 fun HeroKpiGrid(
     kpis: HeroKpiSummary,
     modifier: Modifier = Modifier,
+    mediaTab: MediaCategoryTab = MediaCategoryTab.MUSIC,
 ) {
+    val isVideoTab = mediaTab == MediaCategoryTab.VIDEOS
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -98,14 +100,14 @@ fun HeroKpiGrid(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SummaryStatCard(
-                label = "Listening Time",
+                label = if (isVideoTab) "Watch Time" else "Listening Time",
                 value = kpis.totalListeningLabel,
                 modifier = Modifier.weight(1f),
                 containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                 contentColor = MaterialTheme.colorScheme.onSurface,
             )
             SummaryStatCard(
-                label = "Scrobbles",
+                label = if (isVideoTab) "Videos Watched" else "Scrobbles",
                 value = "%,d".format(kpis.totalScrobbles),
                 modifier = Modifier.weight(1f),
                 containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
@@ -116,9 +118,23 @@ fun HeroKpiGrid(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            CompactKpiTile(label = "Tracks", value = "%,d".format(kpis.uniqueTracks), modifier = Modifier.weight(1f))
-            CompactKpiTile(label = "Artists", value = "%,d".format(kpis.uniqueArtists), modifier = Modifier.weight(1f))
-            CompactKpiTile(label = "Albums", value = "%,d".format(kpis.uniqueAlbums), modifier = Modifier.weight(1f))
+            CompactKpiTile(
+                label = if (isVideoTab) "Videos" else "Tracks",
+                value = "%,d".format(kpis.uniqueTracks),
+                modifier = Modifier.weight(1f),
+            )
+            CompactKpiTile(
+                label = if (isVideoTab) "Channels" else "Artists",
+                value = "%,d".format(kpis.uniqueArtists),
+                modifier = Modifier.weight(1f),
+            )
+            if (!isVideoTab) {
+                CompactKpiTile(
+                    label = "Albums",
+                    value = "%,d".format(kpis.uniqueAlbums),
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),

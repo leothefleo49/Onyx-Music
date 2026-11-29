@@ -499,6 +499,10 @@ class ScrobblerSettingsViewModel @Inject constructor(
         historySyncManager.importFromUri(uri, uri.lastPathSegment)
     }
 
+    fun importFromUris(uris: List<Uri>) {
+        if (uris.isNotEmpty()) historySyncManager.importFromUris(uris)
+    }
+
     fun importFromGoogleDriveLink(urlOrId: String) {
         historySyncManager.importFromGoogleDriveLink(urlOrId)
     }
@@ -560,8 +564,8 @@ fun ScrobblerSettingsScreen(
     ) { uri -> uri?.let(viewModel::exportCsvToUri) }
 
     val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri -> uri?.let(viewModel::importFromUri) }
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> if (uris.isNotEmpty()) viewModel.importFromUris(uris) }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -1331,7 +1335,7 @@ fun ScrobblerSettingsScreen(
                         ) {
                             Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Import Lifetime Export (Spotify ZIP / Takeout HTML+JSON / CSV)")
+                            Text("Import Exports (1 or Multiple ZIP / JSON / HTML / CSV)")
                         }
 
                         // Zero-download Google Drive streaming importer

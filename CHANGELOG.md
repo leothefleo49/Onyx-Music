@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.3.2] - 2026-11-29
+
+### 🔒 Security & Code Hygiene
+* **Removed Hardcoded Upstream Tidal Public Embed Token (Fixes GitGuardian Secret Alert):**
+  * Removed the legacy revoked Tidal embed token originally introduced in upstream commit `31230ec3` (`2026-09-26 16:07:36 UTC`) from `TidalCanvas.kt` and `ArtworkRepository.kt`.
+  * Gated Tidal canvas and artwork lookups behind an optional runtime token (`TidalCanvas.activeTokenOrNull()`) with zero hardcoded credentials anywhere in the codebase (eliminating both secret-scanner alerts and dead unauthenticated HTTP 401 requests).
+
+### ✨ What's New
+* **Multi-Source Catalog Search (40–80+ Playlists & Richer Songs, Albums, and Artists):**
+  * Fixed `InnerTubeMusicApi.searchPlaylists()` — previously restricted to YouTube Music's ~5 Featured Playlists (`Eg-KAQwIABAAGAAgACgB`) — to fan out **in parallel** across **YouTube Music Community Playlists** (with automatic continuation page), **YouTube Music Featured Playlists**, and **YouTube Web Playlists** (`playlistRenderer` + modern `lockupViewModel` parsing).
+  * Added `MultiSourceCatalogSearch` querying **Deezer** (public catalog + instant single-request `dz_<id>` playlist loading), **Spotify** (when connected, with HTTP 429 backoff), and **Apple Music / iTunes** (albums + HD artwork) in parallel alongside YouTube Music and Local library across Playlists, Tracks, Albums, and Artists, interleaved and deduplicated fairly.
+* **Multi-File Simultaneous History Import:**
+  * Upgraded file pickers in **Listening Stats → Sync Hub** and **Scrobbler Settings** to `ActivityResultContracts.OpenMultipleDocuments()` and added Android `ACTION_SEND_MULTIPLE` share-intent support in `MainActivity` so you can select and import multiple Spotify ZIPs, Google Takeout YouTube/YT Music archives, Last.fm/ListenBrainz/CSV/JSON exports all in one batch.
+  * `UniversalHistorySyncManager.importFromUris()` reports live `"File X/N"` progress, isolates per-file errors, runs a single convergent `ALL_SAFE_OVERLAPS` duplicate cleanup at the end, and summarizes Music / Video / Podcast totals via banner & Toast.
+* **Dedicated `Videos` Stats Tab & Strict YouTube Music vs Normal YouTube Video Separation:**
+  * Hardened `MediaCategoryClassifier` so regular YouTube non-music videos (reviews, unboxings, tutorials, gaming, vlogs, commentary, clips, Shorts, tech videos with loose words like `"audio"` or `"cover"`) NEVER pollute Music stats — only genuine YouTube Music plays, Official Music Videos, `- Topic` / `VEVO` uploads, and verified music-artist songs count toward Music.
+  * Added a dedicated **Videos** tab (`Music | Videos | Podcasts & Other | All`) in both **Listening Stats / Insights** and **Scrobble History**, complete with video-tailored metrics (**Watch Time**, **Videos Watched**, **Top Videos**, **Top Channels**, **Watching by source app**, **Watch timeline**, **Watch habits**, and **Watch concentration**).
+  * Added an automatic one-time upgrade migration (`reclassifyYouTubeVideoCategories()`) that cleanly moves previously imported normal YouTube videos out of Music stats into the new **Videos** tab without overwriting future manual user overrides.
+
+### ⚡ Performance
+* **Near-Instant Playlist Loading (Eliminated ~15-Second Delay):**
+  * Fixed a double-load race in `FeedPlaylistDetailScreen` where `LifecycleResumeEffect` immediately cancelled the opening `LaunchedEffect` and force-reloaded every playlist on frame 1.
+  * Added `FeedPlaylistDetailViewModel.primeMetadataHint()` from Search results for instant 0 ms header paint, raced anonymous `browseRoot` + `fetchPlaylistViaNext` in parallel with tight call timeouts for `RDCLAK`/public YouTube playlists, streamed Spotify Page 1 immediately via `onPageLoaded` in `SpotifyPlaylistImporter` (capping eager YTM pre-matching to the first 6 tracks instead of blocking on 100+ tracks), and raised resolved playlist cache TTL to 5 minutes.
+  * Maintained `SHELL_VERSION = 1` + `<!-- onyx-shell: 1 -->` with zero `AndroidManifest.xml` changes so `v1.3.0`/`v1.3.1` devices hot-swap to `v1.3.2` silently inside the Shell with **zero Samsung UI prompts**.
+
 ## [1.3.1] - 2026-11-29
 
 ### 🛠️ Fixed (From On-Device Error Log & User Feedback)

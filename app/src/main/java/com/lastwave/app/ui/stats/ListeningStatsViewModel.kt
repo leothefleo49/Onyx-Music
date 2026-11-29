@@ -131,6 +131,7 @@ class ListeningStatsViewModel @Inject constructor(
                 _uiState.update { it.copy(syncProgress = progress) }
             }
         }
+        historySyncManager.ensureYouTubeVideoReclassificationOnce()
         loadAuxiliaryData()
     }
 
@@ -146,7 +147,20 @@ class ListeningStatsViewModel @Inject constructor(
     }
 
     fun setMediaTab(tab: MediaCategoryTab) {
-        _uiState.update { it.copy(selectedMediaTab = tab, selectedSource = null) }
+        _uiState.update { current ->
+            val adjustedCategory = if (tab == MediaCategoryTab.VIDEOS &&
+                (current.selectedCategory == CategoryFilter.ALBUM || current.selectedCategory == CategoryFilter.GENRE)
+            ) {
+                CategoryFilter.SONG
+            } else {
+                current.selectedCategory
+            }
+            current.copy(
+                selectedMediaTab = tab,
+                selectedCategory = adjustedCategory,
+                selectedSource = null,
+            )
+        }
         recalculate()
     }
 
@@ -170,13 +184,14 @@ class ListeningStatsViewModel @Inject constructor(
     fun syncSpotifyRecentNow() = historySyncManager.syncSpotifyRecentHistory()
     suspend fun previewDuplicates(scope: com.lastwave.app.data.scrobble.DedupScope) =
         historySyncManager.previewDuplicates(scope)
-    fun deduplicateHistoryNow(scope: com.lastwave.app.data.scrobble.DedupScope = com.lastwave.app.data.scrobble.DedupScope.CROSS_SOURCE_ONLY) =
+    fun deduplicateHistoryNow(scope: com.lastwave.app.data.scrobble.DedupScope = com.lastwave.app.data.scrobble.DedupScope.ALL_SAFE_OVERLAPS) =
         historySyncManager.deduplicateHistory(scope)
     fun resetAllListeningHistory(resyncLastFmAfter: Boolean) =
         historySyncManager.resetAllListeningHistory(resyncLastFmAfter)
     fun isLastFmConnected(): Boolean = hasLastFmConnectedFlag
     fun totalStoredEventsCount(): Int = allEvents.size
     fun importHistoryFromUri(uri: Uri, fileNameHint: String? = null) = historySyncManager.importFromUri(uri, fileNameHint)
+    fun importHistoryFromUris(uris: List<Uri>) = historySyncManager.importFromUris(uris)
     fun importHistoryFromGoogleDriveLink(urlOrId: String) = historySyncManager.importFromGoogleDriveLink(urlOrId)
     fun cancelHistorySync() = historySyncManager.cancelActiveSync()
     fun dismissSyncBanner() = historySyncManager.clearBanner()
@@ -184,7 +199,11 @@ class ListeningStatsViewModel @Inject constructor(
     fun changeScrobbleCategory(event: ScrobbleEventEntity, newCategory: String) {
         viewModelScope.launch(Dispatchers.IO) {
             scrobbleSyncEngine.updateScrobbleCategory(event.id, newCategory)
-            val label = if (ScrobbleMediaCategory.isMusic(newCategory)) "Music" else "Videos & Other"
+            val label = when {
+                ScrobbleMediaCategory.isMusic(newCategory) -> "Music"
+                newCategory == ScrobbleMediaCategory.VIDEO -> "Videos"
+                else -> "Podcasts & Other"
+            }
             _uiState.update { it.copy(statusBanner = "Moved \"${event.title}\" to $label") }
         }
     }
@@ -550,7 +569,10 @@ class ListeningStatsViewModel @Inject constructor(
         val unfilteredPool = effectiveEvents()
         val fullPool = when (state.selectedMediaTab) {
             MediaCategoryTab.MUSIC -> unfilteredPool.filter { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
-            MediaCategoryTab.OTHER -> unfilteredPool.filter { !ScrobbleMediaCategory.isMusic(it.mediaCategory) }
+            MediaCategoryTab.VIDEOS -> unfilteredPool.filter { it.mediaCategory == ScrobbleMediaCategory.VIDEO }
+            MediaCategoryTab.OTHER -> unfilteredPool.filter {
+                !ScrobbleMediaCategory.isMusic(it.mediaCategory) && it.mediaCategory != ScrobbleMediaCategory.VIDEO
+            }
             MediaCategoryTab.ALL -> unfilteredPool
         }
         return state.selectedSource?.let { selected ->
@@ -565,10 +587,14 @@ class ListeningStatsViewModel @Inject constructor(
         recalcJob = viewModelScope.launch(Dispatchers.Default) {
             val unfilteredPool = effectiveEvents()
             val musicCount = unfilteredPool.count { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
-            val otherCount = unfilteredPool.size - musicCount
+            val videoCount = unfilteredPool.count { it.mediaCategory == ScrobbleMediaCategory.VIDEO }
+            val otherCount = (unfilteredPool.size - musicCount - videoCount).coerceAtLeast(0)
             val fullPool = when (stateSnapshot.selectedMediaTab) {
                 MediaCategoryTab.MUSIC -> unfilteredPool.filter { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
-                MediaCategoryTab.OTHER -> unfilteredPool.filter { !ScrobbleMediaCategory.isMusic(it.mediaCategory) }
+                MediaCategoryTab.VIDEOS -> unfilteredPool.filter { it.mediaCategory == ScrobbleMediaCategory.VIDEO }
+                MediaCategoryTab.OTHER -> unfilteredPool.filter {
+                    !ScrobbleMediaCategory.isMusic(it.mediaCategory) && it.mediaCategory != ScrobbleMediaCategory.VIDEO
+                }
                 MediaCategoryTab.ALL -> unfilteredPool
             }
             val sourceNames = fullPool
@@ -641,13 +667,16 @@ class ListeningStatsViewModel @Inject constructor(
                 consistencyScore > 0 -> "Light Rhythm"
                 else -> "Just Starting"
             }
+            val isVideoTab = stateSnapshot.selectedMediaTab == MediaCategoryTab.VIDEOS
             val consistency = ConsistencyScoreData(
                 score = consistencyScore,
                 rating = rating,
                 subtitle = if (streakSummary.currentStreakDays > 0) {
-                    "${streakSummary.currentStreakDays}-day listening streak active (best ${streakSummary.longestStreakDays}d)"
+                    val activityWord = if (isVideoTab) "watch" else "listening"
+                    "${streakSummary.currentStreakDays}-day $activityWord streak active (best ${streakSummary.longestStreakDays}d)"
                 } else {
-                    "Play a track today to start a new streak"
+                    if (isVideoTab) "Watch a video today to start a new streak"
+                    else "Play a track today to start a new streak"
                 },
                 avgSessionMinutes = avgSessionMins,
                 activeDaysThisWeek = streakSummary.activeDaysLast7.coerceIn(0, 7),
@@ -664,22 +693,22 @@ class ListeningStatsViewModel @Inject constructor(
 
             val stages = ListeningStagesData(
                 deepFocus = ListeningStage(
-                    name = "Heavy Rotation",
+                    name = if (isVideoTab) "Rewatched Favorites" else "Heavy Rotation",
                     percent = deepPct,
                     durationLabel = formatHoursMins(deepMs),
-                    description = "Tracks played 3 or more times in this window",
+                    description = if (isVideoTab) "Videos watched 3 or more times in this window" else "Tracks played 3 or more times in this window",
                 ),
                 flowState = ListeningStage(
-                    name = "Steady Rotation",
+                    name = if (isVideoTab) "Revisited Videos" else "Steady Rotation",
                     percent = flowPct,
                     durationLabel = formatHoursMins(steadyMs),
-                    description = "Tracks revisited across sessions",
+                    description = if (isVideoTab) "Videos revisited across sessions" else "Tracks revisited across sessions",
                 ),
                 discovery = ListeningStage(
-                    name = "Discovery",
+                    name = if (isVideoTab) "New Watches" else "Discovery",
                     percent = discPct,
                     durationLabel = formatHoursMins(discoveryMs),
-                    description = "First-time plays and one-off listens",
+                    description = if (isVideoTab) "First-time watches and one-off videos" else "First-time plays and one-off listens",
                 ),
             )
 
@@ -707,6 +736,7 @@ class ListeningStatsViewModel @Inject constructor(
                 it.copy(
                     isLoading = false,
                     musicScrobbleCount = musicCount,
+                    videoScrobbleCount = videoCount,
                     otherScrobbleCount = otherCount,
                     heroKpis = heroKpis,
                     totalListeningLabel = totalListeningLabel,

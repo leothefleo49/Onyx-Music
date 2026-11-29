@@ -18,7 +18,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import com.lastwave.app.data.music.YOUTUBE_WEB_USER_AGENT
+import com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import okhttp3.OkHttpClient
@@ -57,6 +60,7 @@ class SearchRepository @Inject constructor(
     private val http: OkHttpClient,
     private val playlistRepository: PlaylistRepository,
     private val localOfflineRepository: LocalOfflineRepository,
+    private val multiSourceSearch: MultiSourceCatalogSearch,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val searchCache = object : LinkedHashMap<String, List<SearchResultItem>>(80, 0.75f, true) {
@@ -101,62 +105,158 @@ class SearchRepository @Inject constructor(
         }
 
         val results = when (tab) {
-            SearchTab.TRACKS -> {
-                val online = innerTube.searchSongs(trimmed).map { track ->
-                    SearchResultItem(
-                        name = track.title,
-                        artist = track.artist,
-                        artworkUrl = track.artworkUrl,
-                        subtitle = track.album,
-                        videoId = track.videoId,
-                        entityId = track.videoId,
-                        durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
-                    )
+            SearchTab.TRACKS -> coroutineScope {
+                val ytDeferred = async {
+                    runCatching {
+                        innerTube.searchSongs(trimmed, limit = 40).map { track ->
+                            SearchResultItem(
+                                name = track.title,
+                                artist = track.artist,
+                                artworkUrl = track.artworkUrl,
+                                subtitle = track.album,
+                                videoId = track.videoId,
+                                entityId = track.videoId,
+                                durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                            )
+                        }
+                    }.getOrDefault(emptyList())
                 }
-                // One result list, both sources: on-device files sit after the
-                // streamable matches unless the same song is already online.
-                val seen = online.mapTo(mutableSetOf()) {
-                    "${it.name.lowercase()}|${it.artist.orEmpty().lowercase()}"
+                val spotifyDeferred = async {
+                    runCatching { multiSourceSearch.searchSpotifyTracks(trimmed, limit = 20) }.getOrDefault(emptyList())
                 }
-                val onDevice = runCatching { searchLocal(trimmed) }.getOrDefault(emptyList())
-                    // Local tracks carry their file uri; offline playlists don't.
-                    .filter { it.url.isNotBlank() }
-                    .filter { seen.add("${it.name.lowercase()}|${it.artist.orEmpty().lowercase()}") }
-                    .take(24)
-                online + onDevice
+                val deezerDeferred = async {
+                    runCatching { multiSourceSearch.searchDeezerTracks(trimmed, limit = 20) }.getOrDefault(emptyList())
+                }
+                val localDeferred = async {
+                    runCatching { searchLocal(trimmed) }.getOrDefault(emptyList())
+                        .filter { it.url.isNotBlank() }
+                        .take(24)
+                }
+
+                val ytTracks = ytDeferred.await()
+                val spTracks = spotifyDeferred.await()
+                val dzTracks = deezerDeferred.await()
+                val onDevice = localDeferred.await()
+
+                // Prefer YT Music's direct-playable videoId entries first, then enrich with unique
+                // Spotify, Deezer, and on-device songs not already in the top list.
+                val seen = HashSet<String>()
+                val merged = ArrayList<SearchResultItem>(64)
+                fun addUnique(list: List<SearchResultItem>) {
+                    for (item in list) {
+                        val key = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
+                        if (key != "|" && seen.add(key)) merged += item
+                    }
+                }
+                addUnique(ytTracks)
+                addUnique(spTracks)
+                addUnique(dzTracks)
+                addUnique(onDevice)
+                merged.take(70)
             }
             SearchTab.LOCAL -> searchLocal(trimmed)
-            SearchTab.ARTISTS -> innerTube.searchArtists(trimmed).map { artist ->
-                SearchResultItem(
-                    name = artist.name,
-                    artworkUrl = artist.artworkUrl,
-                    subtitle = artist.subtitle,
-                    entityId = artist.browseId,
+            SearchTab.ARTISTS -> coroutineScope {
+                val ytDeferred = async {
+                    runCatching {
+                        innerTube.searchArtists(trimmed, limit = 30).map { artist ->
+                            SearchResultItem(
+                                name = artist.name,
+                                artworkUrl = artist.artworkUrl,
+                                subtitle = artist.subtitle?.takeIf { it.isNotBlank() } ?: "Artist • YouTube Music",
+                                entityId = artist.browseId,
+                            )
+                        }
+                    }.getOrDefault(emptyList())
+                }
+                val spotifyDeferred = async {
+                    runCatching { multiSourceSearch.searchSpotifyArtists(trimmed, limit = 15) }.getOrDefault(emptyList())
+                }
+                val deezerDeferred = async {
+                    runCatching { multiSourceSearch.searchDeezerArtists(trimmed, limit = 15) }.getOrDefault(emptyList())
+                }
+                MultiSourceCatalogSearch.interleaveDistinct(
+                    lists = listOf(ytDeferred.await(), spotifyDeferred.await(), deezerDeferred.await()),
+                    limit = 45,
+                    keyOf = { it.name },
                 )
             }
-            SearchTab.ALBUMS -> {
-                val albums = innerTube.searchAlbums(trimmed)
-                val finalAlbums = if (albums.isEmpty() && !trimmed.lowercase().contains("album")) {
-                    innerTube.searchAlbums("$trimmed album")
-                } else albums
-                finalAlbums.map { album ->
-                    SearchResultItem(
-                        name = album.name,
-                        artist = album.artist,
-                        artworkUrl = album.artworkUrl,
-                        subtitle = album.subtitle,
-                        entityId = album.browseId,
+            SearchTab.ALBUMS -> coroutineScope {
+                val ytDeferred = async {
+                    runCatching {
+                        val albums = innerTube.searchAlbums(trimmed, limit = 30)
+                        val finalAlbums = if (albums.isEmpty() && !trimmed.lowercase().contains("album")) {
+                            innerTube.searchAlbums("$trimmed album", limit = 30)
+                        } else albums
+                        finalAlbums.map { album ->
+                            SearchResultItem(
+                                name = album.name,
+                                artist = album.artist,
+                                artworkUrl = album.artworkUrl,
+                                subtitle = album.subtitle?.takeIf { it.isNotBlank() } ?: "Album • YouTube Music",
+                                entityId = album.browseId,
+                            )
+                        }
+                    }.getOrDefault(emptyList())
+                }
+                val spotifyDeferred = async {
+                    runCatching { multiSourceSearch.searchSpotifyAlbums(trimmed, limit = 15) }.getOrDefault(emptyList())
+                }
+                val deezerDeferred = async {
+                    runCatching { multiSourceSearch.searchDeezerAlbums(trimmed, limit = 20) }.getOrDefault(emptyList())
+                }
+                val itunesDeferred = async {
+                    runCatching { multiSourceSearch.searchItunesAlbums(trimmed, limit = 15) }.getOrDefault(emptyList())
+                }
+                MultiSourceCatalogSearch.interleaveDistinct(
+                    lists = listOf(ytDeferred.await(), spotifyDeferred.await(), deezerDeferred.await(), itunesDeferred.await()),
+                    limit = 55,
+                    keyOf = { "${it.name}|${it.artist.orEmpty()}" },
+                )
+            }
+            SearchTab.PLAYLISTS -> coroutineScope {
+                val ytDeferred = async {
+                    runCatching {
+                        innerTube.searchPlaylists(trimmed, limit = 50).map { playlist ->
+                            val sub = listOfNotNull(
+                                "YouTube Music",
+                                playlist.author?.takeIf(String::isNotBlank),
+                                playlist.trackCountText?.takeIf(String::isNotBlank),
+                            ).joinToString(" • ")
+                            SearchResultItem(
+                                name = playlist.title,
+                                artist = playlist.author,
+                                artworkUrl = playlist.artworkUrl,
+                                subtitle = sub,
+                                entityId = playlist.id,
+                            )
+                        }
+                    }.getOrDefault(emptyList())
+                }
+                val spotifyDeferred = async {
+                    runCatching { multiSourceSearch.searchSpotifyPlaylists(trimmed, limit = 25) }.getOrDefault(emptyList())
+                }
+                val deezerDeferred = async {
+                    runCatching { multiSourceSearch.searchDeezerPlaylists(trimmed, limit = 25) }.getOrDefault(emptyList())
+                }
+
+                val merged = MultiSourceCatalogSearch.interleaveDistinct(
+                    lists = listOf(ytDeferred.await(), spotifyDeferred.await(), deezerDeferred.await()),
+                    limit = 80,
+                    keyOf = { item ->
+                        item.entityId?.takeIf { it.isNotBlank() } ?: "${item.name}|${item.artist.orEmpty()}"
+                    },
+                )
+                // Prime instant header metadata so clicking ANY search playlist renders title & cover at 0ms!
+                merged.forEach { item ->
+                    val id = item.entityId?.takeIf { it.isNotBlank() } ?: return@forEach
+                    FeedPlaylistDetailViewModel.primeMetadataHint(
+                        playlistId = id,
+                        title = item.name,
+                        author = item.subtitle ?: item.artist,
+                        artworkUrl = item.artworkUrl,
                     )
                 }
-            }
-            SearchTab.PLAYLISTS -> innerTube.searchPlaylists(trimmed).map { playlist ->
-                SearchResultItem(
-                    name = playlist.title,
-                    artist = playlist.author,
-                    artworkUrl = playlist.artworkUrl,
-                    subtitle = playlist.author?.takeIf(String::isNotBlank) ?: "YouTube Music playlist",
-                    entityId = playlist.id,
-                )
+                merged
             }
             SearchTab.PODCASTS -> innerTube.searchPodcasts(trimmed).map { episode ->
                 SearchResultItem(

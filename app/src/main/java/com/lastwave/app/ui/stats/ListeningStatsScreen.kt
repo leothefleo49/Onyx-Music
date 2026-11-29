@@ -100,10 +100,10 @@ fun ListeningStatsScreen(
     var driveLinkInput by remember { mutableStateOf("") }
 
     val importFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            viewModel.importHistoryFromUri(uri, uri.lastPathSegment)
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importHistoryFromUris(uris)
         }
     }
 
@@ -367,20 +367,28 @@ fun ListeningStatsScreen(
                 }
             }
 
-            // ── MEDIA CATEGORY TABS (MUSIC vs VIDEOS & OTHER) + TIME WINDOW CHIPS ──
+            // ── MEDIA CATEGORY TABS (MUSIC vs VIDEOS vs PODCASTS & OTHER) + TIME WINDOW CHIPS ──
             item {
+                val visibleMediaTabs = remember(uiState.otherScrobbleCount, uiState.selectedMediaTab) {
+                    MediaCategoryTab.entries.filter { tab ->
+                        tab != MediaCategoryTab.OTHER ||
+                            uiState.otherScrobbleCount > 0 ||
+                            uiState.selectedMediaTab == MediaCategoryTab.OTHER
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        items(MediaCategoryTab.entries) { tab ->
+                        items(visibleMediaTabs) { tab ->
                             val chipLabel = when (tab) {
                                 MediaCategoryTab.MUSIC -> "Music (${uiState.musicScrobbleCount})"
+                                MediaCategoryTab.VIDEOS -> "Videos (${uiState.videoScrobbleCount})"
                                 MediaCategoryTab.OTHER -> if (uiState.otherScrobbleCount > 0) {
-                                    "Videos & Other (${uiState.otherScrobbleCount})"
+                                    "Podcasts & Other (${uiState.otherScrobbleCount})"
                                 } else {
-                                    "Videos & Other"
+                                    "Podcasts & Other"
                                 }
                                 MediaCategoryTab.ALL -> "All"
                             }
@@ -526,16 +534,21 @@ fun ListeningStatsScreen(
                 }
             }
 
+            val isVideoTab = uiState.selectedMediaTab == MediaCategoryTab.VIDEOS
+
             // ── HERO KPI GRID ──
             item {
-                HeroKpiGrid(kpis = uiState.heroKpis)
+                HeroKpiGrid(
+                    kpis = uiState.heroKpis,
+                    mediaTab = uiState.selectedMediaTab,
+                )
             }
 
             // ── SOURCE APP BREAKDOWN ──
             if (uiState.sourceBreakdown.isNotEmpty()) {
                 item {
                     SourceAppBreakdownCard(
-                        title = "Listening by source app",
+                        title = if (isVideoTab) "Watching by source app" else "Listening by source app",
                         sources = uiState.sourceBreakdown,
                         selectedSource = uiState.selectedSource,
                         onSelectSource = viewModel::setSource,
@@ -543,11 +556,25 @@ fun ListeningStatsScreen(
                 }
             }
 
-            // ── TOP RANKINGS (TRACKS / ARTISTS / ALBUMS / GENRES) ──
+            // ── TOP RANKINGS (TRACKS/VIDEOS, ARTISTS/CHANNELS, ALBUMS, GENRES) ──
             item {
+                val visibleCategories = if (isVideoTab) {
+                    listOf(CategoryFilter.SONG, CategoryFilter.ARTIST)
+                } else {
+                    CategoryFilter.entries
+                }
+                fun categoryDisplayLabel(cat: CategoryFilter): String = if (isVideoTab) {
+                    when (cat) {
+                        CategoryFilter.SONG -> "Videos"
+                        CategoryFilter.ARTIST -> "Channels"
+                        else -> cat.label
+                    }
+                } else {
+                    cat.label
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Top charts",
+                        text = if (isVideoTab) "Top video stats" else "Top charts",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Black,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -556,9 +583,9 @@ fun ListeningStatsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        items(CategoryFilter.entries) { cat ->
+                        items(visibleCategories) { cat ->
                             StatsFilterChip(
-                                label = cat.label,
+                                label = categoryDisplayLabel(cat),
                                 selected = uiState.selectedCategory == cat,
                                 onClick = { viewModel.setCategory(cat) },
                             )
@@ -572,7 +599,7 @@ fun ListeningStatsScreen(
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
-                                text = "Top ${uiState.selectedCategory.label.lowercase()}",
+                                text = "Top ${categoryDisplayLabel(uiState.selectedCategory).lowercase()}",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -589,13 +616,15 @@ fun ListeningStatsScreen(
                                                 "Detecting genres from your music library…"
                                             uiState.selectedCategory == CategoryFilter.GENRE ->
                                                 "No genre tags found for this window yet. Tap below to detect genres from your artists."
+                                            isVideoTab ->
+                                                "No YouTube or video ${categoryDisplayLabel(uiState.selectedCategory).lowercase()} recorded in this window yet. Import Google Takeout or enable YouTube tracking to see video stats here."
                                             else ->
-                                                "No ${uiState.selectedCategory.label.lowercase()} captured in this window yet."
+                                                "No ${categoryDisplayLabel(uiState.selectedCategory).lowercase()} captured in this window yet."
                                         },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    if (uiState.selectedCategory == CategoryFilter.GENRE && !uiState.isBackfillingGenres) {
+                                    if (!isVideoTab && uiState.selectedCategory == CategoryFilter.GENRE && !uiState.isBackfillingGenres) {
                                         androidx.compose.material3.FilledTonalButton(
                                             onClick = { viewModel.backfillGenresNow(silent = false) },
                                         ) {
@@ -651,11 +680,11 @@ fun ListeningStatsScreen(
                 }
             }
 
-            // ── LISTENING TIMELINE ──
+            // ── LISTENING / WATCH TIMELINE ──
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Listening timeline",
+                        text = if (isVideoTab) "Watch timeline" else "Listening timeline",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Black,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -768,12 +797,12 @@ fun ListeningStatsScreen(
                 item { MonthComparisonCard(comparison = comparison) }
             }
 
-            // ── LISTENING HABITS ──
+            // ── LISTENING / WATCH HABITS ──
             uiState.habits?.let { habits ->
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "Listening habits",
+                            text = if (isVideoTab) "Watch habits" else "Listening habits",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Black,
                         )
@@ -782,12 +811,16 @@ fun ListeningStatsScreen(
                         HabitItemRow("Longest session", habits.longestSessionLabel, Icons.Filled.Bolt)
                         HabitItemRow("Sessions per day", habits.sessionsPerDay, Icons.Filled.AutoAwesome)
                         HabitItemRow("Most active weekday", habits.mostActiveDay, Icons.Filled.CalendarMonth)
-                        HabitItemRow("Peak listening day", habits.peakTimelineSlot, Icons.Filled.TrendingUp)
+                        HabitItemRow(
+                            if (isVideoTab) "Peak watch day" else "Peak listening day",
+                            habits.peakTimelineSlot,
+                            Icons.Filled.TrendingUp,
+                        )
                     }
                 }
             }
 
-            // ── TRACK CONCENTRATION ──
+            // ── TRACK / VIDEO CONCENTRATION ──
             uiState.concentration?.let { conc ->
                 item {
                     Surface(
@@ -802,12 +835,16 @@ fun ListeningStatsScreen(
                             DonutConcentrationChart(percentage = conc.top3SharePercent)
                             Spacer(Modifier.height(14.dp))
                             Text(
-                                text = "Listening concentration",
+                                text = if (isVideoTab) "Watch concentration" else "Listening concentration",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "Top 3 tracks represent ${conc.top3SharePercent}% of listening time (${conc.avgPlaysPerTrack} avg plays/track).",
+                                text = if (isVideoTab) {
+                                    "Top 3 videos represent ${conc.top3SharePercent}% of watch time (${conc.avgPlaysPerTrack} avg views/video)."
+                                } else {
+                                    "Top 3 tracks represent ${conc.top3SharePercent}% of listening time (${conc.avgPlaysPerTrack} avg plays/track)."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -833,6 +870,7 @@ fun ListeningStatsScreen(
     if (showHistorySheet) {
         ScrobbleHistorySheet(
             events = uiState.recentScrobbles,
+            initialMediaTab = uiState.selectedMediaTab,
             onDismiss = { showHistorySheet = false },
             onToggleLove = viewModel::toggleLoveForEvent,
             onDelete = viewModel::deleteScrobble,
@@ -877,7 +915,7 @@ fun ListeningStatsScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Auto-sync your connected Spotify, YouTube Music, Last.fm, or ListenBrainz accounts — or import full lifetime history exports (.zip, .json, .html, .jsonl, .csv) from Spotify Extended History & Google Takeout.",
+                    text = "Auto-sync your connected Spotify, YouTube Music, Last.fm, or ListenBrainz accounts — or select one or multiple lifetime history exports at once (.zip, .json, .html, .jsonl, .csv) from Spotify, Google Takeout, Last.fm, and more.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -943,7 +981,7 @@ fun ListeningStatsScreen(
                 ) {
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Import Lifetime Export (Spotify ZIP / Takeout HTML+JSON / CSV)")
+                    Text("Import Exports (1 or Multiple ZIP / JSON / HTML / CSV)")
                 }
                 androidx.compose.material3.OutlinedButton(
                     onClick = {

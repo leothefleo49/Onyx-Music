@@ -280,6 +280,7 @@ class ArtworkRepository @Inject constructor(
     }
 
     private suspend fun fetchTidal(name: String, artist: String): String? = withContext(Dispatchers.IO) {
+        if (com.lastwave.app.data.canvas.TidalCanvas.activeTokenOrNull() == null) return@withContext null
         if (com.lastwave.app.data.canvas.TidalApiCircuitBreaker.isOpen()) return@withContext null
         val direct = queryTidal(name, artist)
         if (!direct.isNullOrBlank()) return@withContext direct
@@ -292,6 +293,7 @@ class ArtworkRepository @Inject constructor(
     }
 
     private suspend fun queryTidal(name: String, artist: String): String? {
+        val token = com.lastwave.app.data.canvas.TidalCanvas.activeTokenOrNull() ?: return null
         if (com.lastwave.app.data.canvas.TidalApiCircuitBreaker.isOpen()) return null
         val query = if (artist.isNotBlank()) "$name $artist" else name
         val countryCode = java.util.Locale.getDefault().country.takeIf { it.length == 2 }?.uppercase(java.util.Locale.ROOT) ?: "US"
@@ -299,7 +301,7 @@ class ArtworkRepository @Inject constructor(
         return try {
             val req = okhttp3.Request.Builder()
                 .url(url)
-                .header("X-Tidal-Token", "vNVdglQOjFJJGG2U")
+                .header("X-Tidal-Token", token)
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .build()
             val body = http.newCall(req).execute().use { resp ->

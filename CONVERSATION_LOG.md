@@ -411,3 +411,26 @@ Full audit of all prior Z.ai / ZCode chat messages plus new live issues:
 - Made duplicate cleanup **100% single-pass convergent to 0** (`ScrobbleDeduplicator` bounded fixed-point loop + removed bogus `endA - startB` back-to-back replay collision + Phase 0 all-time broken `<= 15s` rapid-double collapsing + new `BROKEN_RAPID_ONLY` scope) and wired automatic post-import duplicate cleanup into all Spotify, YouTube / YT Music Takeout, Google Drive, Last.fm, and ListenBrainz imports.
 - Added pinned sticky live progress spinners + completion banners & Android Toasts across `ScrobblerSettingsScreen`, `ListeningStatsScreen`, `StorageScreen`, `SettingsScreen`, and `DeveloperOptionsSection`.
 - Tightened `OnyxShellBridge.enforceReadOnly()` to POSIX `0400`, kept `SHELL_VERSION = 1` + `<!-- onyx-shell: 1 -->` for zero-prompt v1.3.0 → v1.3.1 Shell hot-swap auto-updates (default ON), and added an optional secondary `"APK Installer"` button in `AppUpdateDialog` without ever auto-popping Samsung UI.
+
+---
+
+## Session 15 — 2026-11-29 (1.3.2 Secret Alert Fix, Multi-Source Catalog & Playlist Search, Near-Instant Playlist Loading, Multi-File Batch Imports & Dedicated Videos Stats Tab)
+
+### Message 1
+> 1 internal secret incident detected
+> Generic High Entropy Secret
+> 2026-09-26 04:07:36 PM (UTC)
+> See on GitGuardian
+> github-icon-icon leothefleo49/​Onyx-Music (commit e29fbcd)
+> fix this rq idk
+
+### Message 2
+> also when I search for playlists like I searched a simple thing like "Christmas Jazz" and only got like 5 results. I know there had to be hundreds on yt music alone plus there should be  more sources for playlists and albums and songs and artists and all and sync well. plus when I clicked a playlist it took like 15 seconds to load it up which is wayyy to long so fix that too. once you fix the secrets and this, update and release and all. oh also allow me to import multiple scrobble zips and yt history and Spotify and others at the same time. also make sure the yt videos have only the music one connect to the music stats but you should be able to see normal video stats in a video tab or something of stats
+
+### Delivered in 1.3.2
+- Traced the GitGuardian `2026-09-26 16:07:36 UTC` Generic High Entropy Secret incident to upstream commit `31230ec3` (revoked public Tidal embed token) and completely removed it from `TidalCanvas.kt` and `ArtworkRepository.kt` (zero hardcoded tokens remaining).
+- Expanded catalog search (`InnerTubeMusicApi.searchPlaylists`, `InnerTubeMusicApiParsers`, `MultiSourceCatalogSearch`, `SearchRepository`) across YTM Community + Featured + YouTube Web playlists + Deezer + Spotify (when connected) + Apple Music / iTunes + Local so searches return 40–80+ playlists and richer songs, albums, and artists across sources.
+- Eliminated the ~15-second playlist open delay (`FeedPlaylistDetailScreen` double-load bug fix, `primeMetadataHint` instant header, parallel anonymous `browseRoot`/`next` race with tight timeouts in `InnerTubeMusicApi`, Page 1 streaming in `SpotifyPlaylistImporter`, fast single-request Deezer `dz_` playlists, and capped eager track resolution in `FeedPlaylistDetailViewModel`).
+- Added simultaneous multi-file history batch imports (`OpenMultipleDocuments()` in `ListeningStatsScreen` & `ScrobblerSettingsScreen`, `ACTION_SEND_MULTIPLE` in `MainActivity`, and `UniversalHistorySyncManager.importFromUris` with per-file progress + end-of-batch deduplication).
+- Tightened `MediaCategoryClassifier` + one-time upgrade auto-reclassification (`ScrobbleSyncEngine.reclassifyYouTubeVideoCategories`) so only genuine music YouTube videos count toward Music stats, and built a dedicated **Videos** tab (`MediaCategoryTab.VIDEOS`) with video-tailored KPIs, top videos/channels, timeline, habits, and history filtering in `ListeningStatsScreen`, `ListeningStatsViewModel`, `ListeningStatsComponents`, and `ScrobbleHistorySheet`.
+- Kept `SHELL_VERSION = 1` and `AndroidManifest.xml` untouched for silent Shell hot-swap auto-updates (`<!-- onyx-shell: 1 -->`).

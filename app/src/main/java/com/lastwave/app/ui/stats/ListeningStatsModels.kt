@@ -7,7 +7,8 @@ import com.lastwave.app.data.scrobble.ScrobbleEventEntity
 
 enum class MediaCategoryTab(val label: String) {
     MUSIC("Music"),
-    OTHER("Videos & Other"),
+    VIDEOS("Videos"),
+    OTHER("Podcasts & Other"),
     ALL("All"),
 }
 
@@ -241,6 +242,7 @@ data class ListeningStatsUiState(
     val selectedCategory: CategoryFilter = CategoryFilter.SONG,
     val selectedMediaTab: MediaCategoryTab = MediaCategoryTab.MUSIC,
     val musicScrobbleCount: Int = 0,
+    val videoScrobbleCount: Int = 0,
     val otherScrobbleCount: Int = 0,
     val isBackfillingGenres: Boolean = false,
     val syncProgress: HistorySyncProgress = HistorySyncProgress(),

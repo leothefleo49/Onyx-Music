@@ -2,6 +2,7 @@ package com.lastwave.app.diagnostics
 
 import com.google.common.truth.Truth.assertThat
 import com.lastwave.app.data.canvas.TidalApiCircuitBreaker
+import com.lastwave.app.data.canvas.TidalCanvas
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -33,6 +34,11 @@ class DiagnosticsAndCircuitBreakerTest {
         assertThat(TidalApiCircuitBreaker.isOpen(t0 + 1_000L)).isTrue()
         assertThat(TidalApiCircuitBreaker.isOpen(t0 + 5L * 60L * 60L * 1000L)).isTrue()
         assertThat(TidalApiCircuitBreaker.isOpen(t0 + 6L * 60L * 60L * 1000L + 1L)).isFalse()
+    }
+
+    @Test
+    fun tidalCanvas_hasNoHardcodedTokenByDefault() {
+        assertThat(TidalCanvas.activeTokenOrNull()).isNull()
     }
 
     @Test

@@ -66,18 +66,28 @@ object MediaCategoryClassifier {
         RegexOption.IGNORE_CASE,
     )
 
+    /**
+     * Explicit official music release signals (e.g. "Official Music Video", "Official Audio",
+     * "- Topic", "VEVO"). Strong enough to keep genuine music videos in Music even if the song
+     * title itself happens to contain a word like "Reaction" or "Review".
+     */
+    private val EXPLICIT_OFFICIAL_MUSIC_REGEX = Regex(
+        """(\bofficial\s+music\s+video\b|\bofficial\s+audio\b|\bofficial\s+lyric(s)?\s+video\b|\bofficial\s+lyric(s)?\b|\bofficial\s+visualizer\b|\bofficial\s+video\b|\bmusic\s+video\b|\blyrics?\s+video\b|\btiny\s+desk\s+concert\b|\bcolors\s+show\b|\bvevo\b|-\s*topic$)""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val STRONG_MUSIC_CUE_REGEX = Regex(
-        """(\bofficial\s+(music\s+)?video\b|\bofficial\s+audio\b|\bofficial\s+lyric\b|\blyrics?\s*video\b|\blyrics\b|\baudio\b|\bmusic\s+video\b|\bvisualizer\b|\bremix\b|\bacoustic\b|\bcover\b|\bfeat\.?\b|\bft\.?\b|\bprod\.?\b|\bost\b|\bsoundtrack\b|\btiny\s+desk\b|\bcolors\s+show\b|\bvevo\b|\btopic\b|\blofi\b|\blo-fi\b|\bfull\s+album\b|\bmixtape\b|\btrack\s+\d+\b|\blive\s+session\b|\bdj\s+set\b)""",
+        """(\bofficial\s+(music\s+|lyric(s)?\s+|visualizer\s+)?video\b|\bofficial\s+audio\b|\bofficial\s+lyric(s)?\b|\blyrics?\s+video\b|\bmusic\s+video\b|\bvisualizer\b|\b(official\s+|club\s+|vip\s+)?remix\b|\bacoustic\s+(version|cover|live|session|performance)\b|\b(piano|guitar|vocal|drum|bass|violin|song|full)\s+cover\b|\bfeat\.?\s+\w+|\bft\.?\s+\w+|\bprod\.?\s+(by\s+)?\w+|\bost\b|\bsoundtrack\b|\btiny\s+desk\b|\bcolors\s+show\b|\bvevo\b|-\s*topic\b|\blofi\b|\blo-fi\b|\bfull\s+album\b|\bmixtape\b|\btrack\s+\d+\b|\bdj\s+set\b|\bsped\s+up\b|\bslowed\s*(\+|&|and)\s*reverb\b|\bnightcore\b|\binstrumental\s+version\b|\bkaraoke\s+version\b)""",
         RegexOption.IGNORE_CASE,
     )
 
     private val MUSIC_CHANNEL_REGEX = Regex(
-        """(-\s*topic$|vevo$|\brecords\b|\bmusic\b|\brecordings\b|\bsounds\b|\baudio\b)""",
+        """(-\s*topic$|vevo$|\brecords\b|\brecordings\b)""",
         RegexOption.IGNORE_CASE,
     )
 
     private val VIDEO_NON_MUSIC_REGEX = Regex(
-        """(\bvlog\b|\bgameplay\b|\bwalkthrough\b|\bplaythrough\b|\blet'?s\s+play\b|\btutorial\b|\bhow\s+to\b|\breview\b|\bunboxing\b|\breaction\b|\breacts?\s+to\b|\btrailer\b|\bteaser\b|\bshorts\b|\blivestream\b|\bvod\b|\bhighlights?\b|\bcompilation\b|\btier\s+list\b|\bexplained\b|\bdocumentary\b|\bvideo\s+essay\b|\bnews\b|\bpatch\s+notes\b|\bspeedrun\b|\bchallenge\b|\bprank\b|\brecipe\b|\bcooking\b|\bworkout\b|\basmr\b|\bpart\s+\d+\b|\bpt\.?\s*\d+\b|\bday\s+in\s+the\s+life\b|\branked\b|\btop\s+\d+\b|\bvs\.?\b|\bminecraft\b|\bfortnite\b|\bvalorant\b|\broblox\b|\bsetup\s+tour\b|\btech\b|\bbenchmark\b|\binterview\b|\bbehind\s+the\s+scenes\b|\bmaking\s+of\b|\bq&a\b|\bpodcast\b)""",
+        """(\bvlog\b|\bgameplay\b|\bwalkthrough\b|\bplaythrough\b|\blet'?s\s+play\b|\btutorial\b|\bhow\s+to\b|\breview\b|\bunboxing\b|\bhands\s+on\b|\bfirst\s+impressions?\b|\breaction\b|\breacts?\s+to\b|\breacting\s+to\b|\btrailer\b|\bteaser\b|#?\bshorts?\b|\blivestream\b|\bvod\b|\bhighlights?\b|\bcompilation\b|\btier\s*list\b|\bexplained\b|\bdocumentary\b|\bvideo\s+essay\b|\bessay\b|\bnews\b|\bupdate\b|\bpatch\s+notes\b|\bspeedrun\b|\bchallenge\b|\bprank\b|\brecipe\b|\bcooking\b|\bworkout\b|\basmr\b|\bpart\s+\d+\b|\bpt\.?\s*\d+\b|\bday\s+in\s+the\s+life\b|\branked\b|\branking\b|\btop\s+\d+\b|\bvs\.?\b|\bminecraft\b|\bfortnite\b|\bvalorant\b|\broblox\b|\bgta\b|\belden\s+ring\b|\bsetup\s+tour\b|\btech\b|\bbenchmark\b|\binterview\b|\bbehind\s+the\s+scenes\b|\bmaking\s+of\b|\bq&a\b|\bpodcast\b|\bcommentary\b|\bdrama\b|\bexposed\b|\brecap\b|\bskit\b|\bcomedy\b|\bstand-?up\b|\bclips?\b|\btwitch\b|\bstream\b|\bguide\b|\btips\b|\btricks\b|\bbuilds?\b|\bmods?\b|\bepisode\b|\bep\.?\s*#?\d+|\bfull\s+movie\b|\bfight\s+scene\b|\bbreakdown\b|\banalysis\b|\bcomparison\b|\bworth\s+it\b|\btesting\b|\bdon'?t\s+buy\b)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -144,8 +154,9 @@ object MediaCategoryClassifier {
         }
 
         val combined = "$cleanTitle $cleanArtist $album"
-        val hasMusicCue = STRONG_MUSIC_CUE_REGEX.containsMatchIn(cleanTitle) ||
+        val hasExplicitOfficialMusic = EXPLICIT_OFFICIAL_MUSIC_REGEX.containsMatchIn(cleanTitle) ||
             MUSIC_CHANNEL_REGEX.containsMatchIn(cleanArtist)
+        val hasMusicCue = hasExplicitOfficialMusic || STRONG_MUSIC_CUE_REGEX.containsMatchIn(cleanTitle)
         val hasPodcastCue = PODCAST_TITLE_REGEX.containsMatchIn(combined)
         val hasVideoCue = VIDEO_NON_MUSIC_REGEX.containsMatchIn(cleanTitle)
 
@@ -170,7 +181,8 @@ object MediaCategoryClassifier {
             return ScrobbleMediaCategory.MUSIC
         }
 
-        // YouTube & video/browser apps: distinguish music videos/songs from general videos.
+        // YouTube & video/browser apps: strictly keep normal videos out of Music stats;
+        // only confirmed music videos / songs count as MUSIC.
         val isVideoApp = pkg in VIDEO_PACKAGES ||
             app == "youtube" ||
             app.contains("twitch") ||
@@ -181,13 +193,13 @@ object MediaCategoryClassifier {
             app.contains("vlc")
 
         if (isVideoApp) {
-            if (hasPodcastCue && !hasMusicCue) return ScrobbleMediaCategory.PODCAST
-            if (hasVideoCue && !hasMusicCue) return ScrobbleMediaCategory.VIDEO
-            if (hasMusicCue) return ScrobbleMediaCategory.MUSIC
+            if (hasPodcastCue && !hasExplicitOfficialMusic) return ScrobbleMediaCategory.PODCAST
+            if (hasVideoCue && !hasExplicitOfficialMusic) return ScrobbleMediaCategory.VIDEO
+            if (hasExplicitOfficialMusic || hasMusicCue) return ScrobbleMediaCategory.MUSIC
             // Standard YouTube music uploads often format titles as "Artist - Track" and have known song duration (1-10 min).
             // Never auto-classify unknown-duration (0ms) Takeout videos as MUSIC purely because of a dash in the title.
             val hasDashSplit = cleanTitle.contains(" - ") || cleanTitle.contains(" — ") || cleanTitle.contains(" – ")
-            if (hasDashSplit && durationMs in 60_000L..600_000L && !hasVideoCue) {
+            if (hasDashSplit && durationMs in 60_000L..600_000L && !hasVideoCue && !hasPodcastCue) {
                 return ScrobbleMediaCategory.MUSIC
             }
             if (durationMs >= 20L * 60_000L) {
@@ -197,7 +209,7 @@ object MediaCategoryClassifier {
         }
 
         if (hasPodcastCue && !hasMusicCue) return ScrobbleMediaCategory.PODCAST
-        if (hasVideoCue && !hasMusicCue) return ScrobbleMediaCategory.VIDEO
+        if (hasVideoCue && !hasExplicitOfficialMusic) return ScrobbleMediaCategory.VIDEO
         return ScrobbleMediaCategory.MUSIC
     }
 }
