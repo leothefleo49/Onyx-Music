@@ -170,7 +170,9 @@ internal fun DeveloperOptionsContent() {
                                 res.fold(
                                     onSuccess = { bundle ->
                                         lastExportedFile = bundle.file
-                                        statusNote = "Bundle ready: ${bundle.sizeBytes / 1024} KB (${bundle.eventCount} events, ${bundle.bugCount} issues)"
+                                        val msg = "Bundle ready: ${bundle.sizeBytes / 1024} KB (${bundle.eventCount} events, ${bundle.bugCount} issues)"
+                                        statusNote = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         val share = Intent(Intent.ACTION_SEND).apply {
                                             type = "application/zip"
                                             putExtra(Intent.EXTRA_STREAM, bundle.shareUri)
@@ -182,7 +184,9 @@ internal fun DeveloperOptionsContent() {
                                         }
                                     },
                                     onFailure = { err ->
-                                        statusNote = "Export failed: ${err.message}"
+                                        val msg = "Export failed: ${err.message}"
+                                        statusNote = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                     },
                                 )
                             }

@@ -854,7 +854,7 @@ class ScrobbleSyncEngine @Inject constructor(
      * Guarantees legitimate consecutive/back-to-back replays are NEVER deleted.
      */
     suspend fun previewDeduplication(
-        scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY,
+        scope: DedupScope = DedupScope.ALL_SAFE_OVERLAPS,
         customCutoffMs: Long? = null,
     ): DedupPlan = withContext(Dispatchers.IO) {
         val all = eventDao.getAll()
@@ -872,7 +872,7 @@ class ScrobbleSyncEngine @Inject constructor(
      * @return number of duplicate rows removed.
      */
     suspend fun deduplicateDatabase(
-        scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY,
+        scope: DedupScope = DedupScope.ALL_SAFE_OVERLAPS,
         customCutoffMs: Long? = null,
     ): Int = withContext(Dispatchers.IO) {
         val plan = previewDeduplication(scope = scope, customCutoffMs = customCutoffMs)

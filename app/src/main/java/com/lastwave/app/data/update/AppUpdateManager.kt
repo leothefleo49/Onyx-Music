@@ -465,6 +465,13 @@ class AppUpdateManager @Inject constructor(
                 val alreadyStaged = alreadyStagedPayload || alreadyStagedApk
                 if (alreadyStaged) stagedVersion = cleanTag
 
+                val statusMsg = if (!isSilent) {
+                    if (hasNewer) {
+                        if (shellUpgradeRequired) "Shell update $cleanTag available!" else "App update $cleanTag available (instant hot-swap)!"
+                    } else {
+                        "You're on the latest version ($currentVersion)"
+                    }
+                } else null
                 _updateInfo.update {
                     it.copy(
                         isChecking = false,
@@ -489,14 +496,15 @@ class AppUpdateManager @Inject constructor(
                         previousPayloadVersion = runtimeStatus.previousPayloadVersion,
                         isPayloadReadyToRestart = alreadyStagedPayload,
                         isStagedReady = alreadyStaged,
-                        message = if (!isSilent) {
-                            if (hasNewer) {
-                                if (shellUpgradeRequired) "Shell update $cleanTag available!" else "App update $cleanTag available (instant hot-swap)!"
-                            } else {
-                                "You're on the latest version ($currentVersion)"
-                            }
-                        } else null,
+                        message = statusMsg,
                     )
+                }
+                if (!isSilent && !statusMsg.isNullOrBlank()) {
+                    mainHandler.post {
+                        runCatching {
+                            Toast.makeText(context.applicationContext, statusMsg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
 
                 if (canAutoInstall && !alreadyAttemptedForTag && !alreadyStagedPayload) {
@@ -688,18 +696,37 @@ class AppUpdateManager @Inject constructor(
     }
 
     /**
-     * Downloads and verifies the release:
-     * - Routine releases (`!isShellUpgradeRequired`): uses MiniMuse-style **evergreen Shell +
-     *   hot-swappable payload** — verifies the RSA-4096 certificate against the installed Shell,
-     *   locks the payload strictly read-only (`0444`), and applies with **ZERO Samsung PackageInstaller UI**!
-     * - Rare native Shell upgrades (`<!-- onyx-shell: N -->` > BuildConfig.SHELL_VERSION):
-     *   commits the Shell APK via Android's PackageInstaller.
+     * Explicit optional manual install via Android/Samsung PackageInstaller.
+     * NEVER invoked automatically during normal background auto-updates.
      */
-    fun downloadAndInstall(hostContext: Context, silentBackground: Boolean = false) {
+    fun installViaSystemInstaller(hostContext: Context) {
+        downloadAndInstall(
+            hostContext = hostContext,
+            silentBackground = false,
+            forceSystemInstaller = true,
+        )
+    }
+
+    /**
+     * Downloads and verifies the release:
+     * - Routine releases (`!isShellUpgradeRequired` and `!forceSystemInstaller`): uses MiniMuse-style
+     *   **evergreen Shell + hot-swappable payload** — verifies the RSA-4096 certificate against the
+     *   installed Shell, locks the payload strictly read-only (`0400`), and applies with
+     *   **ZERO Samsung PackageInstaller UI**!
+     * - Rare native Shell upgrades (`<!-- onyx-shell: N -->` > BuildConfig.SHELL_VERSION) or explicit
+     *   manual Android Installer choice: commits the APK via Android's PackageInstaller.
+     */
+    fun downloadAndInstall(
+        hostContext: Context,
+        silentBackground: Boolean = false,
+        forceSystemInstaller: Boolean = false,
+    ) {
         val info = _updateInfo.value
         val url = info.downloadUrl?.takeIf { it.isNotBlank() }
             ?: return openReleasePage(hostContext)
-        val useHotSwapPayload = !info.isShellUpgradeRequired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val useHotSwapPayload = !forceSystemInstaller &&
+            !info.isShellUpgradeRequired &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
         if (!useHotSwapPayload && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !hasInstallPermission()) {
             _updateInfo.update {

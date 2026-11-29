@@ -280,8 +280,10 @@ class ArtworkRepository @Inject constructor(
     }
 
     private suspend fun fetchTidal(name: String, artist: String): String? = withContext(Dispatchers.IO) {
+        if (com.lastwave.app.data.canvas.TidalApiCircuitBreaker.isOpen()) return@withContext null
         val direct = queryTidal(name, artist)
         if (!direct.isNullOrBlank()) return@withContext direct
+        if (com.lastwave.app.data.canvas.TidalApiCircuitBreaker.isOpen()) return@withContext null
         val cleanedTitle = ArtworkNormalizer.cleanTitle(name)
         val cleanedArtist = ArtworkNormalizer.cleanArtist(artist)
         if (cleanedTitle != name || cleanedArtist != artist) {
@@ -290,6 +292,7 @@ class ArtworkRepository @Inject constructor(
     }
 
     private suspend fun queryTidal(name: String, artist: String): String? {
+        if (com.lastwave.app.data.canvas.TidalApiCircuitBreaker.isOpen()) return null
         val query = if (artist.isNotBlank()) "$name $artist" else name
         val countryCode = java.util.Locale.getDefault().country.takeIf { it.length == 2 }?.uppercase(java.util.Locale.ROOT) ?: "US"
         val url = "https://api.tidal.com/v1/search?query=${java.net.URLEncoder.encode(query, "UTF-8")}&limit=5&types=TRACKS&countryCode=$countryCode"
@@ -299,7 +302,10 @@ class ArtworkRepository @Inject constructor(
                 .header("X-Tidal-Token", "vNVdglQOjFJJGG2U")
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .build()
-            val body = http.newCall(req).awaitSuccessfulBodyOrNull()
+            val body = http.newCall(req).execute().use { resp ->
+                com.lastwave.app.data.canvas.TidalApiCircuitBreaker.recordHttpStatus(resp.code)
+                if (resp.isSuccessful) resp.body?.string() else null
+            }
             if (body == null) {
                 null
             } else {

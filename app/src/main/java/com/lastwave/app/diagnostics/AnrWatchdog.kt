@@ -1,8 +1,10 @@
 package com.lastwave.app.diagnostics
 
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.lastwave.app.util.AppVisibility
 
 /**
  * Watches for the main thread stalling long enough to be an ANR.
@@ -13,13 +15,9 @@ import android.os.SystemClock
  * user never sends anything. Capturing the main thread's stack *at the moment of
  * the stall* is what makes the report actionable.
  *
- * The watchdog deliberately does not kill the process — deciding that is
- * Android's job, not ours. It also re-arms only after the main thread responds,
- * so one stall yields one report rather than one per second.
- *
- * False positives are possible during genuinely heavy main-thread work. Each
- * report therefore records how long the stall lasted, so a reader can judge
- * whether it was a deadlock or simply slow work.
+ * Skips background/Doze periods (when Android's App Freezer pauses background
+ * processes) and filters out idle `MessageQueue.nativePollOnce` stacks so
+ * screen-off wakeups never generate false-positive ANR crash reports.
  */
 class AnrWatchdog(
     private val thresholdMillis: Long = DEFAULT_THRESHOLD_MILLIS,
@@ -32,6 +30,15 @@ class AnrWatchdog(
         const val DEFAULT_THRESHOLD_MILLIS = 5_000L
         private const val DEFAULT_POLL_MILLIS = 1_000L
         private const val CHECK_GRANULARITY_MILLIS = 50L
+
+        /**
+         * Returns true when the main thread is parked idle in `MessageQueue.nativePollOnce`
+         * waiting for the next event rather than blocked in application code.
+         */
+        internal fun isIdleMainStack(stack: Array<StackTraceElement>): Boolean {
+            val top = stack.firstOrNull() ?: return true
+            return top.className == "android.os.MessageQueue" && top.methodName == "nativePollOnce"
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -61,6 +68,15 @@ class AnrWatchdog(
 
     private fun watch() {
         while (running) {
+            if (!AppVisibility.isVisible || Debug.isDebuggerConnected()) {
+                try {
+                    Thread.sleep(pollMillis)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                continue
+            }
+
             responded = false
             val postedAt = SystemClock.uptimeMillis()
             mainHandler.post { responded = true }
@@ -74,12 +90,13 @@ class AnrWatchdog(
                 }
             }
 
-            if (running && !responded) {
-                runCatching {
-                    onStall(
-                        SystemClock.uptimeMillis() - postedAt,
-                        Looper.getMainLooper().thread.stackTrace,
-                    )
+            if (running && !responded && AppVisibility.isVisible && !Debug.isDebuggerConnected()) {
+                val stalledMs = SystemClock.uptimeMillis() - postedAt
+                val stack = Looper.getMainLooper().thread.stackTrace
+                if (!responded && !isIdleMainStack(stack)) {
+                    runCatching {
+                        onStall(stalledMs, stack)
+                    }
                 }
             }
 

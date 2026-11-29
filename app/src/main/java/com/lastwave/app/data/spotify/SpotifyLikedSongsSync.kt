@@ -32,8 +32,8 @@ private const val TAG = "SpotifyLiveSync"
 private const val PREFS_NAME = "onyx_spotify_liked_sync_v1"
 private const val KEY_ENTRIES = "liked_entries_json"
 private const val KEY_LAST_SYNC = "last_sync_ms"
-private const val FOREGROUND_POLL_MS = 20_000L
-private const val RESUME_SYNC_COOLDOWN_MS = 2_500L
+private const val FOREGROUND_POLL_MS = 180_000L
+private const val RESUME_SYNC_COOLDOWN_MS = 15_000L
 
 @Serializable
 private data class CachedSpotifyLike(
@@ -111,89 +111,121 @@ class SpotifyLikedSongsSync @Inject constructor(
             }
         }
 
-        // 2. Instant resume sync whenever user switches back to Onyx from Spotify
+        // 2. Instant resume sync whenever user switches back to Onyx from Spotify (lightweight head check)
         applicationScope.launch(Dispatchers.IO) {
             AppVisibility.visibilityFlow.collect { visible ->
                 if (!visible || !isConnectedCached) return@collect
                 val elapsed = System.currentTimeMillis() - _lastSyncedAtMs.value
                 if (elapsed >= RESUME_SYNC_COOLDOWN_MS) {
-                    runCatching { syncNow(force = true) }
+                    runCatching { syncNow(force = false) }
                 }
             }
         }
 
-        // 3. Fast foreground heartbeat (every 20s while Onyx is on screen)
+        // 3. Polite foreground heartbeat (every 3 min while Onyx is on screen)
         applicationScope.launch(Dispatchers.IO) {
             while (true) {
                 delay(FOREGROUND_POLL_MS)
                 if (!AppVisibility.isVisible || !isConnectedCached) continue
                 val elapsed = System.currentTimeMillis() - _lastSyncedAtMs.value
-                if (elapsed >= FOREGROUND_POLL_MS - 2_000L) {
-                    runCatching { syncNow(force = true) }
+                if (elapsed >= FOREGROUND_POLL_MS - 5_000L) {
+                    runCatching { syncNow(force = false) }
                 }
             }
         }
     }
 
-    /** Forces a fresh sync of Spotify Liked Songs and user playlists. */
+    /**
+     * Syncs Spotify Liked Songs and user playlists.
+     *
+     * When [force] is false (background/resume sync), performs a single-call `limit=1` head check
+     * on Liked Songs and only paginates all pages if the total count or newest liked track changed,
+     * eliminating Spotify HTTP 429 rate-limit storms while staying live when songs are added.
+     */
     suspend fun syncNow(force: Boolean = true) {
         if (!spotifyPreferences.isConnected.first()) return
+        if (spotifyPlaylistImporter.isRateLimited()) return
         syncMutex.withLock {
+            if (spotifyPlaylistImporter.isRateLimited()) return@withLock
             _isSyncing.value = true
             try {
                 if (force) spotifyPlaylistImporter.invalidateCache()
 
                 // 1. Sync Spotify Liked Songs -> heart markers & unified Liked Songs tracks
-                runCatching { spotifyPlaylistImporter.fetchLikedSongsWithIds(forceRefresh = force) }
-                    .onSuccess { entries ->
-                        if (entries.isNotEmpty()) {
-                            val prevSize = _likedCount.value
-                            val persisted = entries.map {
-                                CachedSpotifyLike(
-                                    spotifyId = it.spotifyId,
-                                    title = it.title,
-                                    artist = it.artist,
-                                    album = it.album,
-                                    artworkUrl = it.artworkUrl,
-                                    durationMs = it.durationMs,
-                                    isrc = it.isrc,
-                                    previewUrl = it.previewUrl,
-                                )
+                val (cachedCount, cachedTopId) = synchronized(entriesLock) {
+                    cachedEntries.size to cachedEntries.firstOrNull()?.spotifyId
+                }
+                val needsFullLikesFetch = if (force || cachedCount == 0) {
+                    true
+                } else {
+                    val head = runCatching { spotifyPlaylistImporter.fetchLikedSongsHeadSnapshot() }.getOrNull()
+                    if (head == null) {
+                        false // Skip full pagination when rate-limited or offline
+                    } else {
+                        head.totalCount != cachedCount ||
+                            (head.topTrackId != null && head.topTrackId != cachedTopId)
+                    }
+                }
+
+                if (needsFullLikesFetch && !spotifyPlaylistImporter.isRateLimited()) {
+                    runCatching { spotifyPlaylistImporter.fetchLikedSongsWithIds(forceRefresh = true) }
+                        .onSuccess { entries ->
+                            if (entries.isNotEmpty()) {
+                                val prevSize = _likedCount.value
+                                val persisted = entries.map {
+                                    CachedSpotifyLike(
+                                        spotifyId = it.spotifyId,
+                                        title = it.title,
+                                        artist = it.artist,
+                                        album = it.album,
+                                        artworkUrl = it.artworkUrl,
+                                        durationMs = it.durationMs,
+                                        isrc = it.isrc,
+                                        previewUrl = it.previewUrl,
+                                    )
+                                }
+                                synchronized(entriesLock) {
+                                    cachedEntries = persisted.toMutableList()
+                                }
+                                rebuildMarkersAndPersist()
+                                if (entries.size != prevSize) {
+                                    FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
+                                }
+                                Log.i(TAG, "Live-synced ${entries.size} Spotify Liked Songs")
                             }
-                            synchronized(entriesLock) {
-                                cachedEntries = persisted.toMutableList()
-                            }
-                            rebuildMarkersAndPersist()
-                            if (entries.size != prevSize) {
-                                FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
-                            }
-                            Log.i(TAG, "Live-synced ${entries.size} Spotify Liked Songs")
                         }
-                    }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        Log.w(TAG, "Spotify Liked Songs live sync skipped: ${err.message}")
-                    }
+                        .onFailure { err ->
+                            if (err is CancellationException) throw err
+                            Log.w(TAG, "Spotify Liked Songs live sync skipped: ${err.message}")
+                        }
+                }
 
                 // 2. Sync Spotify User Playlists -> live Library list & invalidate changed detail caches
-                runCatching { spotifyPlaylistImporter.fetchUserPlaylists(forceRefresh = force) }
-                    .onSuccess { playlists ->
-                        if (playlists.isNotEmpty() || _livePlaylists.value.isEmpty()) {
-                            val previousById = _livePlaylists.value.associateBy { it.id }
-                            for (pl in playlists) {
-                                val prev = previousById[pl.id]
-                                if (prev == null || prev.trackCount != pl.trackCount || prev.name != pl.name) {
-                                    spotifyPlaylistImporter.invalidateCache(pl.id)
-                                    FeedPlaylistDetailViewModel.invalidateCache("sp_${pl.id}")
+                if (!spotifyPlaylistImporter.isRateLimited()) {
+                    runCatching {
+                        spotifyPlaylistImporter.fetchUserPlaylists(
+                            forceRefresh = true,
+                            resolveMissingCounts = force || _livePlaylists.value.isEmpty(),
+                        )
+                    }
+                        .onSuccess { playlists ->
+                            if (playlists.isNotEmpty() || _livePlaylists.value.isEmpty()) {
+                                val previousById = _livePlaylists.value.associateBy { it.id }
+                                for (pl in playlists) {
+                                    val prev = previousById[pl.id]
+                                    if (prev == null || prev.trackCount != pl.trackCount || prev.name != pl.name) {
+                                        spotifyPlaylistImporter.invalidateCache(pl.id)
+                                        FeedPlaylistDetailViewModel.invalidateCache("sp_${pl.id}")
+                                    }
                                 }
+                                _livePlaylists.value = playlists
                             }
-                            _livePlaylists.value = playlists
                         }
-                    }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        Log.w(TAG, "Spotify playlists live sync skipped: ${err.message}")
-                    }
+                        .onFailure { err ->
+                            if (err is CancellationException) throw err
+                            Log.w(TAG, "Spotify playlists live sync skipped: ${err.message}")
+                        }
+                }
 
                 val now = System.currentTimeMillis()
                 _lastSyncedAtMs.value = now

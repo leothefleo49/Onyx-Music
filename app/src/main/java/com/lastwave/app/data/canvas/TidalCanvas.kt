@@ -9,7 +9,35 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Shared process-wide circuit breaker for unauthenticated Tidal public search endpoints.
+ * Prevents repeated HTTP 401/403 storms when Tidal rotates or revokes the public embed token.
+ */
+internal object TidalApiCircuitBreaker {
+    private const val TAG = "TidalCircuitBreaker"
+    private const val TRIP_DURATION_MS = 6L * 60L * 60L * 1000L // 6 hours
+    private val disabledUntilMs = AtomicLong(0L)
+
+    fun isOpen(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < disabledUntilMs.get()
+
+    fun recordHttpStatus(code: Int, nowMs: Long = System.currentTimeMillis()) {
+        if (code == 401 || code == 403) {
+            val prev = disabledUntilMs.getAndSet(nowMs + TRIP_DURATION_MS)
+            if (nowMs >= prev) {
+                Log.w(TAG, "Tidal public search rejected (HTTP $code) — pausing Tidal lookups for 6h")
+            }
+        }
+    }
+
+    internal fun resetForTesting() {
+        disabledUntilMs.set(0L)
+    }
+}
 
 /**
  * Tidal's video cover — square 1280x1280 looping clips.
@@ -30,7 +58,26 @@ object TidalCanvas {
         Locale.getDefault().country.takeIf { it.length == 2 }?.uppercase(Locale.ROOT) ?: "US"
     }
 
+    private fun tidalGet(client: OkHttpClient, url: String): String? {
+        if (TidalApiCircuitBreaker.isOpen()) return null
+        val req = Request.Builder()
+            .url(url)
+            .header("X-Tidal-Token", EMBED_TOKEN)
+            .header("User-Agent", CANVAS_UA)
+            .build()
+        return try {
+            client.newCall(req).execute().use { response ->
+                TidalApiCircuitBreaker.recordHttpStatus(response.code)
+                if (response.isSuccessful) response.body?.string() else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "GET $url failed: ${e.message}")
+            null
+        }
+    }
+
     fun search(client: OkHttpClient, title: String, artist: String, album: String?): CanvasArtwork? {
+        if (TidalApiCircuitBreaker.isOpen()) return null
         val query = if (album.isNullOrBlank()) "$artist $title" else "$album $artist $title"
         val url = SEARCH.toHttpUrl().newBuilder()
             .addQueryParameter("query", query)
@@ -40,7 +87,7 @@ object TidalCanvas {
             .build()
             .toString()
 
-        val body = canvasGet(client, url, mapOf("X-Tidal-Token" to EMBED_TOKEN, "User-Agent" to CANVAS_UA))
+        val body = tidalGet(client, url)
             ?: return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
 
@@ -74,6 +121,7 @@ object TidalCanvas {
     }
 
     fun searchAlbum(client: OkHttpClient, album: String, artist: String): CanvasArtwork? {
+        if (TidalApiCircuitBreaker.isOpen()) return null
         val url = SEARCH.toHttpUrl().newBuilder()
             .addQueryParameter("query", "$album $artist")
             .addQueryParameter("limit", "10")
@@ -82,7 +130,7 @@ object TidalCanvas {
             .build()
             .toString()
 
-        val body = canvasGet(client, url, mapOf("X-Tidal-Token" to EMBED_TOKEN, "User-Agent" to CANVAS_UA))
+        val body = tidalGet(client, url)
             ?: return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
         val items = root["albums"]?.jsonObject?.get("items")?.jsonArray ?: return null

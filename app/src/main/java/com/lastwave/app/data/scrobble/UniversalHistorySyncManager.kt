@@ -2,7 +2,10 @@ package com.lastwave.app.data.scrobble
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.runtime.Immutable
 import com.lastwave.app.data.local.ScrobblerPreferences
 import com.lastwave.app.data.local.SessionPreferences
@@ -83,12 +86,23 @@ class UniversalHistorySyncManager @Inject constructor(
     private val externalScope: CoroutineScope,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val _progress = MutableStateFlow(HistorySyncProgress())
     val progress: StateFlow<HistorySyncProgress> = _progress.asStateFlow()
 
     @Volatile private var activeJob: Job? = null
     private val autoSyncStarted = AtomicBoolean(false)
     private val lastAutoSyncAtMs = AtomicLong(0L)
+    private val spotifyHistoryBackoffUntilMs = AtomicLong(0L)
+
+    private fun showCompletionToast(message: String) {
+        if (message.isBlank()) return
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     /**
      * Starts lightweight automatic background history sync (Spotify recently-played
@@ -122,21 +136,21 @@ class UniversalHistorySyncManager @Inject constructor(
         }
     }
 
-    suspend fun previewDuplicates(scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY): DedupPlan =
+    suspend fun previewDuplicates(scope: DedupScope = DedupScope.ALL_SAFE_OVERLAPS): DedupPlan =
         scrobbleSyncEngine.previewDeduplication(scope = scope)
 
-    fun deduplicateHistory(scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY) {
+    fun deduplicateHistory(scope: DedupScope = DedupScope.ALL_SAFE_OVERLAPS) {
         startSyncJob("Deduplicate") {
             _progress.value = HistorySyncProgress(
                 isRunning = true,
                 sourceName = "Cleanup",
-                statusText = "Scanning for duplicate plays (${scope.title})…",
+                statusText = "Scanning & cleaning duplicate plays (${scope.title})…",
             )
             val removed = scrobbleSyncEngine.deduplicateDatabase(scope = scope)
             val summary = if (removed > 0) {
-                "Cleaned up $removed duplicate plays (legitimate replays preserved)"
+                "Cleaned up $removed duplicate plays — 0 remaining (real replays kept)"
             } else {
-                "No duplicate plays found for ${scope.title} — your history is clean!"
+                "History is already clean — 0 duplicates found!"
             }
             _progress.update {
                 it.copy(
@@ -146,6 +160,7 @@ class UniversalHistorySyncManager @Inject constructor(
                     lastError = null,
                 )
             }
+            showCompletionToast(summary)
         }
     }
 
@@ -188,6 +203,7 @@ class UniversalHistorySyncManager @Inject constructor(
                         lastError = null,
                     )
                 }
+                showCompletionToast("Listening history reset to 0 plays")
             }
         }
     }
@@ -351,8 +367,17 @@ class UniversalHistorySyncManager @Inject constructor(
             delay(LASTFM_PAGE_DELAY_MS)
         }
 
+        var autoCleaned = 0
+        if (totalImported > 0) {
+            _progress.update { it.copy(statusText = "Auto-cleaning duplicates after Last.fm sync…") }
+            autoCleaned = runCatching {
+                scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
+            }.getOrDefault(0)
+        }
+
+        val cleanSuffix = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else ""
         val summary = if (totalImported > 0) {
-            "Synced $totalImported all-time plays from Last.fm ($totalSkipped already saved)"
+            "Synced $totalImported all-time plays from Last.fm ($totalSkipped already saved)$cleanSuffix"
         } else if (totalFetched > 0) {
             "Last.fm is up to date ($totalFetched all-time plays checked)"
         } else {
@@ -369,6 +394,7 @@ class UniversalHistorySyncManager @Inject constructor(
                 lastError = null,
             )
         }
+        showCompletionToast(summary)
         // Enrich newly imported artists with genres in background.
         if (totalImported > 0) {
             externalScope.launch(Dispatchers.IO) {
@@ -465,8 +491,16 @@ class UniversalHistorySyncManager @Inject constructor(
                 delay(250L)
             }
 
+            var autoCleaned = 0
+            if (totalImported > 0) {
+                _progress.update { it.copy(statusText = "Auto-cleaning duplicates after ListenBrainz sync…") }
+                autoCleaned = runCatching {
+                    scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
+                }.getOrDefault(0)
+            }
+            val cleanSuffix = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else ""
             val summary = if (totalImported > 0) {
-                "Synced $totalImported new plays from ListenBrainz"
+                "Synced $totalImported new plays from ListenBrainz$cleanSuffix"
             } else {
                 "ListenBrainz is up to date ($totalFetched listens checked)"
             }
@@ -478,6 +512,7 @@ class UniversalHistorySyncManager @Inject constructor(
                     lastError = null,
                 )
             }
+            showCompletionToast(summary)
             if (totalImported > 0) {
                 externalScope.launch(Dispatchers.IO) {
                     runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 35) }
@@ -509,6 +544,10 @@ class UniversalHistorySyncManager @Inject constructor(
     }
 
     private suspend fun syncSpotifyRecentInternal(silent: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (silent && nowMs < spotifyHistoryBackoffUntilMs.get()) {
+            return
+        }
         if (!silent) {
             _progress.value = HistorySyncProgress(
                 isRunning = true,
@@ -545,14 +584,26 @@ class UniversalHistorySyncManager @Inject constructor(
         }
         val bodyText = okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
+                if (resp.code == 429) {
+                    val retrySec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                        ?.coerceIn(60L, 600L) ?: 180L
+                    spotifyHistoryBackoffUntilMs.set(System.currentTimeMillis() + retrySec * 1000L)
+                    Log.w(TAG, "Spotify recently-played rate-limited (HTTP 429) — backing off ${retrySec}s")
+                }
                 if (!silent) {
+                    val errText = if (resp.code == 429) {
+                        "Spotify rate-limited briefly — please retry in a couple minutes (or import Spotify Extended History ZIP)"
+                    } else {
+                        "Spotify returned HTTP ${resp.code} — for full lifetime history, import Spotify Extended History ZIP"
+                    }
                     _progress.update {
                         it.copy(
                             isRunning = false,
-                            lastError = "Spotify returned HTTP ${resp.code} — for full lifetime history, import Spotify Extended History ZIP",
+                            lastError = errText,
                             statusText = "Spotify history unavailable (HTTP ${resp.code})",
                         )
                     }
+                    showCompletionToast("Spotify history unavailable (HTTP ${resp.code})")
                 }
                 return
             }
@@ -600,9 +651,19 @@ class UniversalHistorySyncManager @Inject constructor(
             spotifyPreferences.saveLastHistorySyncAfterMs(maxPlayedAtMs)
         }
         val saved = scrobbleSyncEngine.importScrobbleEvents(events, "Spotify Live Sync")
+        var autoCleaned = 0
+        if (saved.events.isNotEmpty()) {
+            if (!silent) {
+                _progress.update { it.copy(statusText = "Auto-cleaning duplicates after Spotify sync…") }
+            }
+            autoCleaned = runCatching {
+                scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
+            }.getOrDefault(0)
+        }
         if (!silent) {
+            val cleanSuffix = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else ""
             val summary = if (saved.events.isNotEmpty()) {
-                "Synced ${saved.events.size} new Spotify plays (${saved.skippedCount} already saved)"
+                "Synced ${saved.events.size} new Spotify plays (${saved.skippedCount} already saved)$cleanSuffix"
             } else {
                 "Spotify recent history is up to date (${events.size} checked). For lifetime history, import Spotify Extended History ZIP."
             }
@@ -617,6 +678,7 @@ class UniversalHistorySyncManager @Inject constructor(
                     lastError = null,
                 )
             }
+            showCompletionToast(summary)
         }
         if (saved.events.isNotEmpty()) {
             externalScope.launch(Dispatchers.IO) {
@@ -713,8 +775,18 @@ class UniversalHistorySyncManager @Inject constructor(
             )
         }
         val saved = scrobbleSyncEngine.importScrobbleEvents(events, "YouTube Music")
+        var autoCleaned = 0
+        if (saved.events.isNotEmpty()) {
+            if (!silent) {
+                _progress.update { it.copy(statusText = "Auto-cleaning duplicates after YouTube Music sync…") }
+            }
+            autoCleaned = runCatching {
+                scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
+            }.getOrDefault(0)
+        }
         if (!silent) {
-            val summary = "Synced ${saved.events.size} new YouTube Music plays (${saved.skippedCount} already saved)"
+            val cleanSuffix = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else ""
+            val summary = "Synced ${saved.events.size} new YouTube Music plays (${saved.skippedCount} already saved)$cleanSuffix"
             _progress.update {
                 it.copy(
                     isRunning = false,
@@ -726,6 +798,7 @@ class UniversalHistorySyncManager @Inject constructor(
                     lastError = null,
                 )
             }
+            showCompletionToast(summary)
         }
         if (saved.events.isNotEmpty()) {
             externalScope.launch(Dispatchers.IO) {
@@ -890,14 +963,25 @@ class UniversalHistorySyncManager @Inject constructor(
         }
     }.getOrNull()
 
-    private fun publishImportOutcome(result: Result<ScrobbleImportExport.ImportResult>) {
+    private suspend fun publishImportOutcome(result: Result<ScrobbleImportExport.ImportResult>) {
         result.fold(
             onSuccess = { res ->
+                _progress.update {
+                    it.copy(
+                        isRunning = true,
+                        statusText = "Auto-cleaning duplicates after ${res.formatDetected} import…",
+                    )
+                }
+                val autoCleaned = runCatching {
+                    scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
+                }.getOrDefault(0)
+
                 val musicCount = res.events.count { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
                 val otherCount = res.events.size - musicCount
                 val breakdown = if (otherCount > 0) " ($musicCount music, $otherCount videos/podcasts)" else ""
-                val summary = "Imported ${res.events.size} plays$breakdown from ${res.formatDetected}" +
-                    if (res.skippedCount > 0) " · ${res.skippedCount} skipped" else ""
+                val skippedPart = if (res.skippedCount > 0) " · ${res.skippedCount} skipped" else ""
+                val cleanPart = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else " · 0 duplicates"
+                val summary = "Imported ${res.events.size} plays$breakdown from ${res.formatDetected}$skippedPart$cleanPart"
                 com.lastwave.app.diagnostics.FlightRecorder.recordImportOrSync(
                     source = "HistoryImport",
                     action = "complete",
@@ -915,6 +999,7 @@ class UniversalHistorySyncManager @Inject constructor(
                         lastError = null,
                     )
                 }
+                showCompletionToast(summary)
                 if (musicCount > 0) {
                     externalScope.launch(Dispatchers.IO) {
                         runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
@@ -929,13 +1014,15 @@ class UniversalHistorySyncManager @Inject constructor(
                     detail = err.message ?: err.javaClass.simpleName,
                     result = "ERROR",
                 )
+                val failMsg = "Import failed: ${err.message ?: "Unsupported file"}"
                 _progress.update {
                     it.copy(
                         isRunning = false,
                         lastError = err.message ?: "Import failed",
-                        statusText = "Import failed: ${err.message ?: "Unsupported file"}",
+                        statusText = failMsg,
                     )
                 }
+                showCompletionToast(failMsg)
             },
         )
     }

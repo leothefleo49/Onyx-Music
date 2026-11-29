@@ -108,8 +108,11 @@ fun StorageScreen(
         viewModel.refreshCacheUsage()
         viewModel.events.collect { event ->
             when (event) {
-                is StorageViewModel.Event.Message ->
-                    snackbarHostState.showSnackbar(context.getString(event.stringRes))
+                is StorageViewModel.Event.Message -> {
+                    val text = context.getString(event.stringRes)
+                    android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+                    snackbarHostState.showSnackbar(text)
+                }
                 is StorageViewModel.Event.DeleteConsentRequired -> {
                     tracksAwaitingDeleteConsent = event.tracks
                     runCatching {
@@ -213,12 +216,43 @@ fun StorageScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(insets)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .padding(bottom = 92.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(insets),
         ) {
+            state.busyMessage?.let { busy ->
+                androidx.compose.material3.Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = busy,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .padding(bottom = 92.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             Card(
                 shape = storageCardShape,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
@@ -374,6 +408,7 @@ fun StorageScreen(
                         Text(stringResource(R.string.storage_manage_downloads), modifier = Modifier.padding(start = 8.dp))
                     }
                 }
+            }
             }
         }
     }

@@ -71,6 +71,7 @@ data class SettingsScreenState(
     val theme: ThemeUiState? = null,
     val misc: MiscSettings = MiscSettings(),
     val recommendationExclusionCount: Int = 0,
+    val busyMessage: String? = null,
     val toastMessage: String? = null,
     val showColorWheel: Boolean = false,
     val showClearAllConfirm: Boolean = false,
@@ -1064,23 +1065,28 @@ class SettingsViewModel @Inject constructor(
     fun dismissClearAllConfirm() = _uiState.update { it.copy(showClearAllConfirm = false) }
     fun confirmClearAllData(onComplete: () -> Unit) {
         launchSettingsAction("clear saved data") {
-            // MusicPlayer.stopAndClear posts through Dispatchers.Main.immediate.
-            // Invoke it on the main dispatcher before any suspension so queue,
-            // service, cast, and widget state are reset before sign-out can
-            // cancel this coroutine. The singleton player stays alive.
-            withContext(Dispatchers.Main.immediate) {
-                musicPlayer.stopAndClear(clearSession = true)
+            _uiState.update { it.copy(showClearAllConfirm = false, busyMessage = "Clearing saved data & downloads…") }
+            try {
+                // MusicPlayer.stopAndClear posts through Dispatchers.Main.immediate.
+                // Invoke it on the main dispatcher before any suspension so queue,
+                // service, cast, and widget state are reset before sign-out can
+                // cancel this coroutine. The singleton player stays alive.
+                withContext(Dispatchers.Main.immediate) {
+                    musicPlayer.stopAndClear(clearSession = true)
+                }
+                downloadManager.clearAllDownloads()
+                discoverRepository.clearRecommendationExclusions()
+                podcastProgressStore.clear()
+                playlistRepository.clearAll()
+                runCatching { ytAuthManager.signOut() }
+                // Session last: clearing it navigates to login and can cancel this
+                // scope, which used to interrupt the reset halfway through.
+                sessionPreferences.clearAll()
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "All saved data cleared") }
+                onComplete()
+            } finally {
+                _uiState.update { it.copy(busyMessage = null) }
             }
-            downloadManager.clearAllDownloads()
-            discoverRepository.clearRecommendationExclusions()
-            podcastProgressStore.clear()
-            playlistRepository.clearAll()
-            runCatching { ytAuthManager.signOut() }
-            // Session last: clearing it navigates to login and can cancel this
-            // scope, which used to interrupt the reset halfway through.
-            sessionPreferences.clearAll()
-            _uiState.update { it.copy(showClearAllConfirm = false) }
-            onComplete()
         }
     }
 
@@ -1088,32 +1094,36 @@ class SettingsViewModel @Inject constructor(
 
     fun exportBackup(uri: android.net.Uri, appVersionName: String) {
         viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Exporting full backup…") }
             try {
                 val json = backupRepository.buildBackup(appVersionName)
                 if (json.isBlank()) {
-                    _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_backup_empty)) }
+                    _uiState.update { it.copy(busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_backup_empty)) }
                     return@launch
                 }
                 val bytesWritten = fileExportHelper.writeTextToUri(uri, json)
                 runCatching { playlistRepository.exportPublicMirror() }
-                _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_backup_ok, bytesWritten / 1024)) }
+                _uiState.update { it.copy(busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_backup_ok, bytesWritten / 1024)) }
             } catch (e: Exception) {
-                _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_backup_fail, e.localizedMessage ?: e.message)) }
+                _uiState.update { it.copy(busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_backup_fail, e.localizedMessage ?: e.message)) }
             }
         }
     }
 
     fun handleRestorePicked(uri: android.net.Uri) {
         viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Reading backup file…") }
             try {
                 val content = fileExportHelper.readTextFromUri(uri)
                 if (content.isNullOrBlank()) {
-                    _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_empty_file)) }
+                    _uiState.update { it.copy(busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_empty_file)) }
                     return@launch
                 }
                 stagePendingRestore(content, uri)
             } catch (e: Exception) {
                 _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_restore_read, e.localizedMessage ?: e.message)) }
+            } finally {
+                _uiState.update { it.copy(busyMessage = null) }
             }
         }
     }
@@ -1186,49 +1196,56 @@ class SettingsViewModel @Inject constructor(
         val pending = _uiState.value
         val content = pending.pendingRestoreContent ?: return
         launchSettingsAction("restore the backup") {
-            if (pending.pendingRestoreKind == PendingRestoreKind.PLAYLIST_MIRROR) {
-                pending.pendingRestoreUri?.let(fileExportHelper::rememberPlaylistMirrorUri)
-                playlistRepository.importPublicMirror(content)
-                    .onSuccess { count ->
+            _uiState.update { it.copy(showRestoreConfirm = false, busyMessage = "Restoring backup…") }
+            try {
+                if (pending.pendingRestoreKind == PendingRestoreKind.PLAYLIST_MIRROR) {
+                    pending.pendingRestoreUri?.let(fileExportHelper::rememberPlaylistMirrorUri)
+                    playlistRepository.importPublicMirror(content)
+                        .onSuccess { count ->
+                            _uiState.update {
+                                it.copy(
+                                    showRestoreConfirm = false,
+                                    busyMessage = null,
+                                    pendingRestoreContent = null,
+                                    pendingRestoreKind = null,
+                                    pendingRestoreUri = null,
+                                    toastMessage = appContext.getString(com.lastwave.app.R.string.toast_synced, count),
+                                )
+                            }
+                            kotlinx.coroutines.delay(900)
+                            onComplete()
+                        }
+                        .onFailure { error ->
+                            _uiState.update {
+                                it.copy(showRestoreConfirm = false, busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_sync_fail, error.message))
+                            }
+                        }
+                    return@launchSettingsAction
+                }
+
+                when (val result = backupRepository.restore(content)) {
+                    is RestoreResult.Success -> {
+                        generateRepository.invalidateRecommendationExclusionCache()
+                        discoverRepository.reset()
+                        refreshRecommendationExclusionCount()
+                        val exclusionNote = if (result.exclusionCount > 0) " and recommendation exclusions" else ""
                         _uiState.update {
                             it.copy(
                                 showRestoreConfirm = false,
+                                busyMessage = null,
                                 pendingRestoreContent = null,
-                                pendingRestoreKind = null,
-                                pendingRestoreUri = null,
-                                toastMessage = appContext.getString(com.lastwave.app.R.string.toast_synced, count),
+                                toastMessage = appContext.getString(com.lastwave.app.R.string.toast_restored, result.playlistCount, exclusionNote),
                             )
                         }
                         kotlinx.coroutines.delay(900)
                         onComplete()
                     }
-                    .onFailure { error ->
-                        _uiState.update {
-                            it.copy(showRestoreConfirm = false, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_sync_fail, error.message))
-                        }
-                    }
-                return@launchSettingsAction
-            }
-
-            when (val result = backupRepository.restore(content)) {
-                is RestoreResult.Success -> {
-                    generateRepository.invalidateRecommendationExclusionCache()
-                    discoverRepository.reset()
-                    refreshRecommendationExclusionCount()
-                    val exclusionNote = if (result.exclusionCount > 0) " and recommendation exclusions" else ""
-                    _uiState.update {
-                        it.copy(
-                            showRestoreConfirm = false,
-                            pendingRestoreContent = null,
-                            toastMessage = appContext.getString(com.lastwave.app.R.string.toast_restored, result.playlistCount, exclusionNote),
-                        )
-                    }
-                    kotlinx.coroutines.delay(900)
-                    onComplete()
+                    RestoreResult.UnsupportedSchema -> _uiState.update { it.copy(showRestoreConfirm = false, busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_newer_backup)) }
+                    RestoreResult.InvalidFile -> _uiState.update { it.copy(showRestoreConfirm = false, busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_not_backup)) }
+                    is RestoreResult.Failed -> _uiState.update { it.copy(showRestoreConfirm = false, busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_restore_fail, result.message)) }
                 }
-                RestoreResult.UnsupportedSchema -> _uiState.update { it.copy(showRestoreConfirm = false, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_newer_backup)) }
-                RestoreResult.InvalidFile -> _uiState.update { it.copy(showRestoreConfirm = false, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_not_backup)) }
-                is RestoreResult.Failed -> _uiState.update { it.copy(showRestoreConfirm = false, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_restore_fail, result.message)) }
+            } finally {
+                _uiState.update { it.copy(busyMessage = null) }
             }
         }
     }
@@ -1247,10 +1264,15 @@ class SettingsViewModel @Inject constructor(
      *  through [launchSettingsAction]. */
     fun exportDiagnostics() {
         launchSettingsAction("export diagnostics") {
-            val report = withContext(Dispatchers.IO) { buildDiagnosticsReport() }
-            val filename = "onyx-music-diagnostics-${System.currentTimeMillis()}.txt"
-            fileExportHelper.shareFile(filename, report, "text/plain")
-            _uiState.update { it.copy(toastMessage = appContext.getString(com.lastwave.app.R.string.toast_diag_ready)) }
+            _uiState.update { it.copy(busyMessage = "Preparing diagnostics report…") }
+            try {
+                val report = withContext(Dispatchers.IO) { buildDiagnosticsReport() }
+                val filename = "onyx-music-diagnostics-${System.currentTimeMillis()}.txt"
+                fileExportHelper.shareFile(filename, report, "text/plain")
+                _uiState.update { it.copy(busyMessage = null, toastMessage = appContext.getString(com.lastwave.app.R.string.toast_diag_ready)) }
+            } finally {
+                _uiState.update { it.copy(busyMessage = null) }
+            }
         }
     }
 

@@ -820,6 +820,10 @@ class SpotifySilentMirrorManager @Inject constructor(
 
     @Volatile private var attachedToService: Boolean = false
 
+    init {
+        transport.bindTokenInvalidator { authRepository.invalidatePersonalToken() }
+    }
+
     fun attach(serviceContext: Context, serviceScope: CoroutineScope) {
         attachedToService = true
         transport.bindHostContext(serviceContext)

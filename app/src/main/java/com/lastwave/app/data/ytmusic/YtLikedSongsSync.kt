@@ -127,6 +127,8 @@ class YtLikedSongsSync @Inject constructor(
     private val requests = Channel<Unit>(Channel.CONFLATED)
     private val json = Json { ignoreUnknownKeys = true }
     @Volatile private var started = false
+    private val lastRemotePullAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val forceNextRemotePull = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Synchronized
     fun start() {
@@ -136,7 +138,7 @@ class YtLikedSongsSync @Inject constructor(
             for (ignored in requests) {
                 delay(250)
                 try {
-                    syncNow()
+                    syncNow(respectRemoteCooldown = true)
                 } catch (error: CancellationException) {
                     currentCoroutineContext().ensureActive()
                 } catch (error: Exception) {
@@ -145,20 +147,35 @@ class YtLikedSongsSync @Inject constructor(
             }
         }
         applicationScope.launch {
-            auth.connection.map { it.likeAccountKey() }.distinctUntilChanged().collect { requestSync() }
+            auth.connection.map { it.likeAccountKey() }.distinctUntilChanged().collect {
+                lastRemotePullAtMs.set(0L)
+                forceNextRemotePull.set(true)
+                requestSync()
+            }
         }
         applicationScope.launch { playlists.changes.collect { requestSync() } }
         applicationScope.launch {
             AppVisibility.visibilityFlow.collect { visible ->
-                if (visible) requestSync()
+                if (visible) {
+                    val elapsed = System.currentTimeMillis() - lastRemotePullAtMs.get()
+                    if (elapsed >= RESUME_PULL_COOLDOWN_MS) {
+                        forceNextRemotePull.set(true)
+                        requestSync()
+                    }
+                }
             }
         }
         applicationScope.launch {
             while (true) {
                 delay(30_000)
-                // Background work is needed only while a saved user action is outstanding.
+                // Background work is needed only while a saved user action is outstanding;
+                // foreground idle refresh is throttled to every 3 minutes to avoid VLLM browse storms.
                 try {
-                    if (AppVisibility.isVisible || readJournal().pending.isNotEmpty()) requestSync()
+                    val hasPending = readJournal().pending.isNotEmpty()
+                    val elapsed = System.currentTimeMillis() - lastRemotePullAtMs.get()
+                    if (hasPending || (AppVisibility.isVisible && elapsed >= FOREGROUND_PULL_MS)) {
+                        requestSync()
+                    }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
@@ -212,7 +229,7 @@ class YtLikedSongsSync @Inject constructor(
             }
         }
 
-    internal suspend fun syncNow() = withContext(Dispatchers.IO) {
+    internal suspend fun syncNow(respectRemoteCooldown: Boolean = false) = withContext(Dispatchers.IO) {
         syncMutex.withLock sync@ {
             val connection = auth.awaitLoadedConnection()
             val account = connection.likeAccountKey()
@@ -265,6 +282,15 @@ class YtLikedSongsSync @Inject constructor(
                 delay(100)
             }
             if (auth.connection.value != connection) return@sync
+            val nowMs = System.currentTimeMillis()
+            val lastPull = lastRemotePullAtMs.get()
+            val shouldPullRemote = !respectRemoteCooldown ||
+                submitted.isNotEmpty() ||
+                lastPull == 0L ||
+                forceNextRemotePull.getAndSet(false) ||
+                (nowMs - lastPull >= REMOTE_PULL_COOLDOWN_MS)
+            if (!shouldPullRemote) return@sync
+            lastRemotePullAtMs.set(nowMs)
             val result = innerTube.fetchPlaylist("LM") ?: return@sync
             if (auth.connection.value != connection) return@sync
             val remote = result.tracks.map { song ->
@@ -286,6 +312,7 @@ class YtLikedSongsSync @Inject constructor(
                 val local = playlists.getLikedSongs() ?: playlists.ensureLikedSongs()
                 val tracks = reconcileLikedTracks(local.tracks, remote, pending)
                 if (tracks != local.tracks && playlists.replaceTracksForSync(local.id, tracks, local.tracks) == null) {
+                    forceNextRemotePull.set(true)
                     requestSync()
                     return@apply
                 }
@@ -323,5 +350,8 @@ class YtLikedSongsSync @Inject constructor(
 
     private companion object {
         val JOURNAL_KEY = stringPreferencesKey("yt_liked_songs_journal_v1")
+        const val RESUME_PULL_COOLDOWN_MS = 20_000L
+        const val REMOTE_PULL_COOLDOWN_MS = 90_000L
+        const val FOREGROUND_PULL_MS = 180_000L
     }
 }

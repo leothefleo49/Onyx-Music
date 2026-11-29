@@ -150,8 +150,11 @@ object DebugBundleExporter {
         "Logcat capture unavailable: ${err.message}"
     }
 
+    internal fun sanitizeZipEntryName(name: String): String =
+        name.replace(Regex("""[:*?"<>|]"""), "-")
+
     private fun writeTextEntry(zos: ZipOutputStream, name: String, content: String) {
-        zos.putNextEntry(ZipEntry(name))
+        zos.putNextEntry(ZipEntry(sanitizeZipEntryName(name)))
         zos.write(content.toByteArray(Charsets.UTF_8))
         zos.closeEntry()
     }

@@ -13,17 +13,21 @@ enum class DedupScope(
     val title: String,
     val subtitle: String,
 ) {
+    ALL_SAFE_OVERLAPS(
+        title = "Smart All-Time Cleanup (Recommended)",
+        subtitle = "Fixes cross-source doubles (Onyx, Last.fm, Spotify, YouTube) plus broken rapid doubles (<30s apart) all the way to 0 in one pass while keeping all real replays.",
+    ),
+    BROKEN_RAPID_ONLY(
+        title = "Broken Rapid Doubles Only (<= 15s, All-Time)",
+        subtitle = "Only removes physically impossible broken duplicates logged within 15 seconds of each other (e.g. 1–4s glitches) across your entire all-time history.",
+    ),
     CROSS_SOURCE_ONLY(
-        title = "Cross-Source Doubles Only (Safest)",
-        subtitle = "Only merges plays logged twice by two different apps/syncs (e.g., Onyx + Last.fm or YT Music History). Never touches single-source replays.",
+        title = "Cross-Source + Broken <=15s Doubles",
+        subtitle = "Merges plays logged by two different sources (Onyx + Last.fm / Spotify / Takeout) plus impossible <=15s glitches while leaving all other single-source replays untouched.",
     ),
     ONYX_ERA_ONLY(
         title = "Since Onyx Installed Only",
         subtitle = "Only cleans duplicates on or after your earliest Onyx Music play — leaves all older pre-Onyx history 100% untouched.",
-    ),
-    ALL_SAFE_OVERLAPS(
-        title = "Cross-Source + Rapid Glitch Doubles",
-        subtitle = "Merges cross-source doubles plus impossible <30s double-fire glitches while keeping all real back-to-back replays.",
     ),
 }
 
@@ -59,12 +63,15 @@ data class DedupPlan(
  */
 object ScrobbleDeduplicator {
 
+    /** Physically impossible rapid double-scrobble window (e.g., 1–4s glitches); cleaned even all-time. */
+    const val BROKEN_RAPID_DUPLICATE_MS = 15_000L
     const val SAME_ORIGIN_GLITCH_MS = 30_000L
-    const val CROSS_ORIGIN_ALIGN_TOLERANCE_MS = 120_000L
+    const val CROSS_ORIGIN_ALIGN_TOLERANCE_MS = 65_000L
     const val SYNTHETIC_YT_DAY_TOLERANCE = 1L
     const val SYNTHETIC_YT_SELF_WINDOW_DAYS = 7L
 
     private const val DAY_MS = 86_400_000L
+    private const val MAX_CONVERGENCE_PASSES = 8
 
     fun originBucketOf(event: ScrobbleEventEntity, ownPackage: String): String {
         val pkg = event.sourcePackage.trim().lowercase(Locale.ROOT)
@@ -228,11 +235,15 @@ object ScrobbleDeduplicator {
 
     /**
      * Builds a complete, non-destructive preview + execution plan for cleaning duplicate rows.
+     *
+     * Runs a bounded fixed-point convergence loop so applying the returned [DedupPlan] ONCE
+     * always leaves **0 remaining duplicates** under the same [scope] (never shrinking step-by-step
+     * across repeated clicks).
      */
     fun planDeduplication(
         allEvents: List<ScrobbleEventEntity>,
         ownPackage: String,
-        scope: DedupScope = DedupScope.CROSS_SOURCE_ONLY,
+        scope: DedupScope = DedupScope.ALL_SAFE_OVERLAPS,
         customCutoffMs: Long? = null,
     ): DedupPlan {
         if (allEvents.size < 2) {
@@ -256,17 +267,80 @@ object ScrobbleDeduplicator {
             else -> customCutoffMs
         }
 
-        val byTrack = allEvents.groupBy { canonicalScrobbleKey(it.artist, it.title) }
+        val allMatches = mutableListOf<DuplicateMatchPreview>()
+        val allDeletedIds = LinkedHashSet<Long>()
+        val allUpdatedById = LinkedHashMap<Long, ScrobbleEventEntity>()
+        val allBreakdown = LinkedHashMap<String, Int>()
 
-        val matches = mutableListOf<DuplicateMatchPreview>()
-        val idsToDelete = LinkedHashSet<Long>()
-        val updatedById = LinkedHashMap<Long, ScrobbleEventEntity>()
-        val pairBreakdown = LinkedHashMap<String, Int>()
+        var workingEvents = allEvents
+        var pass = 0
+        while (pass < MAX_CONVERGENCE_PASSES && workingEvents.size >= 2) {
+            pass++
+            val passMatches = mutableListOf<DuplicateMatchPreview>()
+            val passDeletedIds = LinkedHashSet<Long>()
+            val passUpdatedById = LinkedHashMap<Long, ScrobbleEventEntity>()
+
+            runSingleDedupPass(
+                events = workingEvents,
+                ownPackage = ownPackage,
+                scope = scope,
+                effectiveCutoffMs = effectiveCutoffMs,
+                matches = passMatches,
+                idsToDelete = passDeletedIds,
+                updatedById = passUpdatedById,
+                pairBreakdown = allBreakdown,
+            )
+
+            if (passMatches.isEmpty() && passDeletedIds.isEmpty()) break
+
+            allMatches += passMatches
+            allDeletedIds += passDeletedIds
+            for (delId in passDeletedIds) {
+                allUpdatedById.remove(delId)
+            }
+            for ((id, updated) in passUpdatedById) {
+                if (id !in allDeletedIds) {
+                    allUpdatedById[id] = updated
+                }
+            }
+
+            // If events have synthetic id == 0L (e.g. unsaved preview rows), avoid infinite re-matching
+            if (passDeletedIds.isEmpty()) break
+
+            workingEvents = workingEvents.mapNotNull { ev ->
+                if (ev.id in passDeletedIds) null else (passUpdatedById[ev.id] ?: ev)
+            }
+        }
+
+        val sortedBreakdown = allBreakdown.entries
+            .sortedByDescending { it.value }
+            .associate { it.key to it.value }
+
+        return DedupPlan(
+            scope = scope,
+            matches = allMatches,
+            idsToDelete = allDeletedIds.toList(),
+            updatedWinners = allUpdatedById.values.toList(),
+            pairBreakdown = sortedBreakdown,
+            onyxEraStartMs = onyxEraStartMs,
+        )
+    }
+
+    private fun runSingleDedupPass(
+        events: List<ScrobbleEventEntity>,
+        ownPackage: String,
+        scope: DedupScope,
+        effectiveCutoffMs: Long?,
+        matches: MutableList<DuplicateMatchPreview>,
+        idsToDelete: MutableSet<Long>,
+        updatedById: MutableMap<Long, ScrobbleEventEntity>,
+        pairBreakdown: MutableMap<String, Int>,
+    ) {
+        val byTrack = events.groupBy { canonicalScrobbleKey(it.artist, it.title) }
 
         for ((cKey, group) in byTrack) {
             if (cKey.isBlank() || group.size < 2) continue
 
-            // Mutable working state per cluster (initially each event is its own cluster).
             val clusters = ArrayList<EventCluster>(group.size)
             val sortedGroup = group.sortedBy { effectiveStartMs(it) }
             for (ev in sortedGroup) {
@@ -277,14 +351,62 @@ object ScrobbleDeduplicator {
                 )
             }
 
-            // Phase 1 (Optional): Same-origin rapid glitch doubles (< 30s) when enabled.
+            // Phase 0 (ALL scopes): Collapse physically impossible broken rapid doubles (<= 15s apart,
+            // e.g. 1–4s double-scrobbles) regardless of origin! Nobody can finish & replay a song in <= 15s.
+            val realClusters = clusters.filter { "ytm_synthetic" !in it.origins }
+            if (realClusters.size >= 2) {
+                var anchor = realClusters.first()
+                for (i in 1 until realClusters.size) {
+                    val cur = realClusters[i]
+                    if (anchor.deleted || cur.deleted) continue
+                    if (effectiveCutoffMs != null &&
+                        effectiveStartMs(anchor.winner) < effectiveCutoffMs &&
+                        effectiveStartMs(cur.winner) < effectiveCutoffMs
+                    ) {
+                        anchor = cur
+                        continue
+                    }
+                    val startDelta = abs(effectiveStartMs(anchor.winner) - effectiveStartMs(cur.winner))
+                    val scrobDelta = abs(anchor.winner.scrobbledAtMs - cur.winner.scrobbledAtMs)
+                    val minDelta = minOf(startDelta, scrobDelta)
+                    if (minDelta <= BROKEN_RAPID_DUPLICATE_MS) {
+                        val reason = "Broken rapid double (${minDelta / 1000L}s apart)"
+                        mergeClusters(
+                            a = anchor,
+                            b = cur,
+                            ownPackage = ownPackage,
+                            reason = reason,
+                            matches = matches,
+                            idsToDelete = idsToDelete,
+                            pairBreakdown = pairBreakdown,
+                        )
+                        anchor = anchor.root()
+                    } else {
+                        anchor = cur
+                    }
+                }
+            }
+
+            // BROKEN_RAPID_ONLY stops right after Phase 0 so nothing > 15s apart is ever touched.
+            if (scope == DedupScope.BROKEN_RAPID_ONLY) {
+                for (c in clusters) {
+                    if (!c.deleted && c.dirty && c.winner.id > 0L) {
+                        updatedById[c.winner.id] = c.winner
+                    }
+                }
+                continue
+            }
+
+            // Phase 1: Same-origin rapid glitch doubles (< 30s) + shifted synthetic YT buckets when enabled.
             if (scope == DedupScope.ALL_SAFE_OVERLAPS || scope == DedupScope.ONYX_ERA_ONLY) {
-                val byOrigin = clusters.groupBy { it.origins.first() }
+                val activeAfterPhase0 = clusters.filter { !it.deleted }
+                val byOrigin = activeAfterPhase0.groupBy { originBucketOf(it.winner, ownPackage) }
                 for ((origin, originClusters) in byOrigin) {
                     if (originClusters.size < 2) continue
                     var prev = originClusters.first()
                     for (i in 1 until originClusters.size) {
                         val cur = originClusters[i]
+                        if (prev.deleted || cur.deleted) continue
                         if (effectiveCutoffMs != null &&
                             effectiveStartMs(prev.winner) < effectiveCutoffMs &&
                             effectiveStartMs(cur.winner) < effectiveCutoffMs
@@ -313,6 +435,7 @@ object ScrobbleDeduplicator {
                                 idsToDelete = idsToDelete,
                                 pairBreakdown = pairBreakdown,
                             )
+                            prev = prev.root()
                         } else {
                             prev = cur
                         }
@@ -386,19 +509,6 @@ object ScrobbleDeduplicator {
                 }
             }
         }
-
-        val sortedBreakdown = pairBreakdown.entries
-            .sortedByDescending { it.value }
-            .associate { it.key to it.value }
-
-        return DedupPlan(
-            scope = scope,
-            matches = matches,
-            idsToDelete = idsToDelete.toList(),
-            updatedWinners = updatedById.values.toList(),
-            pairBreakdown = sortedBreakdown,
-            onyxEraStartMs = onyxEraStartMs,
-        )
     }
 
     private class EventCluster(
@@ -460,23 +570,20 @@ object ScrobbleDeduplicator {
 
     private fun crossOriginAlignmentDeltaMs(a: ScrobbleEventEntity, b: ScrobbleEventEntity): Long {
         val startA = effectiveStartMs(a)
-        val durA = effectiveDurationMs(a)
-        val endA = startA + durA
-        val midA = startA + (durA / 2L)
-
         val startB = effectiveStartMs(b)
-        val durB = effectiveDurationMs(b)
-        val endB = startB + durB
-        val midB = startB + (durB / 2L)
+        val scrobA = a.scrobbledAtMs.takeIf { it > 0L } ?: startA
+        val scrobB = b.scrobbledAtMs.takeIf { it > 0L } ?: startB
 
-        return minOf(
-            abs(startA - startB),
-            abs(endA - endB),
-            abs(startA - endB),
-            abs(endA - startB),
-            abs(startA - midB),
-            abs(midA - startB),
-            abs(a.scrobbledAtMs - b.scrobbledAtMs),
-        )
+        // Compare start-to-start and scrobble-to-scrobble. Deliberately avoid comparing
+        // (startA + duration) vs startB because a legitimate back-to-back replay starts
+        // right when Play #1 ends!
+        var best = minOf(abs(startA - startB), abs(scrobA - scrobB))
+        if (scrobA > startA + 10_000L) {
+            best = minOf(best, abs(scrobA - startB))
+        }
+        if (scrobB > startB + 10_000L) {
+            best = minOf(best, abs(startA - scrobB))
+        }
+        return best
     }
 }

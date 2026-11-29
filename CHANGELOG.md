@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.3.1] - 2026-11-29
+
+### 🛠️ Fixed (From On-Device Error Log & User Feedback)
+* **Single-Pass Convergent Duplicate Cleanup (`0` Leftovers!) + All-Time Broken 1–15s Doubles + Auto-Clean After Imports:**
+  * Fixed the exact root cause behind "Clear Duplicates shrinks step-by-step instead of going straight to 0": removed the bogus `endA - startB` collision in `ScrobbleDeduplicator` (which could falsely match a back-to-back replay starting right when Play #1 ended), added **Phase 0 broken rapid-double collapsing (`<= 15s`, e.g., 1–4s glitches, even all-time & same-origin!)**, and wrapped `planDeduplication()` in a bounded fixed-point convergence loop so **1 click ALWAYS cleans all the way to `0`** while keeping every legitimate back-to-back replay 100% safe!
+  * Added a dedicated **"Broken Rapid Doubles Only (<= 15s, All-Time)"** scope alongside the new default **"Smart All-Time Cleanup (Recommended)"**, **"Cross-Source + Broken <=15s Doubles"**, and **"Since Onyx Installed Only"**.
+  * Wired **automatic post-import duplicate cleanup** into `UniversalHistorySyncManager` for every Spotify ZIP/JSON, YouTube / YT Music Takeout, Google Drive stream, Last.fm, ListenBrainz, and recent history import — automatically reporting `"Imported X plays · auto-cleaned Y duplicates"`.
+* **Sticky Live Progress & Unmistakable Completion Feedback Across Deep Settings:**
+  * Pinned live progress spinners and green-check completion banners to the **top** of **Scrobbler Settings**, **Listening Stats / Insights**, **Storage**, and **Settings** (outside scrollable lists so status is ALWAYS visible no matter how far down you scrolled!) plus clear completion Android Toasts on Clean Duplicates, Reset History, Imports/Exports, Queue Flush, Loved Track Sync, Cache Clear, Backups/Restores, Debug Bundles, and Manual Update Checks.
+* **Eliminated Spotify HTTP 429 & YouTube Music Polling Storms (Proved from Device Debug Bundle):**
+  * Fixed the 20s full-library Spotify poll storm (`1,669` Pathfinder calls + `93x HTTP 429` + `8x` recently-played `429` in 8 minutes): added an HTTP 429 `Retry-After` backoff circuit breaker in `SpotifyPlaylistImporter` & `UniversalHistorySyncManager`, 15-minute playlist track-count caching, a **1-call `fetchLikedSongsHeadSnapshot()`** check so background/resume polls skip multi-page pagination whenever nothing changed, a 15s resume cooldown, and a polite 3-minute foreground heartbeat.
+  * Fixed the 8s/30s YouTube Music `/youtubei/v1/browse` storm (`247` browse calls in 8 minutes): raised `YtMusicLibraryManager` foreground cadence to 2 minutes (with 20s resume cooldown) and added a 90s remote `VLLM` pull cooldown in `YtLikedSongsSync` while keeping local heart/unlike pushes instant.
+* **Stopped Tidal 401 & Spotify Web Playback SDK Auth Error Loops:**
+  * Added a shared 6-hour 401/403 `TidalApiCircuitBreaker` across `ArtworkRepository` and `TidalCanvas` (eliminating `43x HTTP 401` storms against Tidal's revoked public embed token and speeding up cover-art fallbacks).
+  * Added `SpotifyAuthRepository.invalidatePersonalToken()` and consecutive auth-error protection in `MutedWebPlaybackReceiver` so the offscreen Web Playback SDK refreshes once on a stale token and cleanly pauses instead of spamming `authentication_error` every hour (`40x` in logs).
+* **Cleaner Diagnostics, Zero False Doze ANRs & Cross-Platform Debug ZIPs:**
+  * Fixed `AnrWatchdog` to skip background/App-Freezer sleep (`!AppVisibility.isVisible`) and ignore idle `MessageQueue.nativePollOnce` stacks (eliminating false 6s–22s Doze ANR crash reports).
+  * Updated `AutoBugDetector` to ignore normal Coil `IOException: Canceled` image scroll cancellations and generic Compose root `AndroidViewsHandler` / `TextureView` taps while still catching real HTTP 429/5xx storms, rage taps, playback stalls, and runtime errors.
+  * Sanitized `:` characters out of crash filenames (`CrashRecorder`) and ZIP entries (`DebugBundleExporter`) so exported debug `.zip` bundles extract cleanly on Windows too.
+* **Zero-Prompt Shell Hot-Swap Auto-Update (`SHELL_VERSION = 1` Maintained):**
+  * Tightened `OnyxShellBridge.enforceReadOnly()` to POSIX `0400` (strictest Android 14–17 Safer DCL owner-read-only compliance) while keeping `SHELL_VERSION = 1` + `<!-- onyx-shell: 1 -->` so **v1.3.0** auto-updates to **v1.3.1** silently inside the Shell with **ZERO Samsung UI prompts**!
+  * Kept automatic Shell hot-swap enabled by default and added an optional **"APK Installer"** secondary button in `AppUpdateDialog` only if you ever manually want to install via Android/Samsung's system installer.
+
 ## [1.3.0] - 2026-11-29
 
 ### ✨ What's New

@@ -110,6 +110,7 @@ class YtMusicLibraryManager @Inject constructor(
     private val artworkRetryAfter = ConcurrentHashMap<String, Long>()
     private val artworkRequestLimiter = Semaphore(4)
     private val refreshMutex = Mutex()
+    private val lastRefreshAtMs = java.util.concurrent.atomic.AtomicLong(0L)
 
     init {
         applicationScope.launch(Dispatchers.IO) {
@@ -134,19 +135,27 @@ class YtMusicLibraryManager @Inject constructor(
             handleConnection(persistedConnection)
             auth.connection.dropWhile { it == persistedConnection }.collect(::handleConnection)
         }
-        // InnerTube has no push subscription. Short foreground-process polling
-        // gives connected playlists near-real-time behavior without importing.
-        // Only while a screen is shown: polling in a UI-less background
-        // process got the app killed for excessive CPU.
+        // InnerTube has no push subscription. Cooldown-guarded resume + 2-minute foreground
+        // polling keeps connected playlists fresh without hammering /youtubei/v1/browse.
         applicationScope.launch {
             AppVisibility.visibilityFlow.collect { visible ->
-                if (visible && auth.connection.value.isConnected) refresh()
+                if (visible && auth.connection.value.isConnected) {
+                    val elapsed = System.currentTimeMillis() - lastRefreshAtMs.get()
+                    if (elapsed >= RESUME_REFRESH_COOLDOWN_MS) {
+                        refresh()
+                    }
+                }
             }
         }
         applicationScope.launch {
             while (true) {
                 delay(REALTIME_REFRESH_MS)
-                if (AppVisibility.isVisible && auth.connection.value.isConnected) refresh()
+                if (AppVisibility.isVisible && auth.connection.value.isConnected) {
+                    val elapsed = System.currentTimeMillis() - lastRefreshAtMs.get()
+                    if (elapsed >= REALTIME_REFRESH_MS - 5_000L) {
+                        refresh()
+                    }
+                }
             }
         }
     }
@@ -180,6 +189,7 @@ class YtMusicLibraryManager @Inject constructor(
     suspend fun refresh() = refreshMutex.withLock {
         withContext(Dispatchers.IO) {
             if (!auth.connection.value.isConnected) return@withContext
+            lastRefreshAtMs.set(System.currentTimeMillis())
             try {
                 val fetched = innerTube.fetchLibraryPlaylists().distinctBy { it.id }
                 // ArchiveTune uses the same non-destructive rule: an empty
@@ -795,7 +805,8 @@ class YtMusicLibraryManager @Inject constructor(
 const val LIKED_MUSIC_ARTWORK =
     "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-songs-delhi-1200.png"
         const val PLAYLIST_CONTENT_VERSION = 2
-        const val REALTIME_REFRESH_MS = 8_000L
+        const val REALTIME_REFRESH_MS = 120_000L
+        const val RESUME_REFRESH_COOLDOWN_MS = 20_000L
         const val ARTWORK_RETRY_DELAY_MS = 5 * 60 * 1000L
         const val OWNED_PLAYLIST_CACHE_TTL_MS = 10 * 60 * 1000L
     }

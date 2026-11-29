@@ -49,6 +49,9 @@ interface SilentSpotifyTransport {
     /** Optional host context hook for transports backed by a service-managed WebView. */
     fun bindHostContext(context: Context?) = Unit
 
+    /** Optional hook invoked when Spotify rejects the current OAuth token so the next fetch refreshes it. */
+    fun bindTokenInvalidator(invalidator: (suspend () -> Unit)?) = Unit
+
     suspend fun connect(tokenProvider: suspend () -> String?)
     suspend fun disconnect()
 

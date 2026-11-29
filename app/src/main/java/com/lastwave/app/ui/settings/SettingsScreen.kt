@@ -618,8 +618,46 @@ fun SettingsScreen(
         ) { headerInset ->
         // While searching, the search bar and results start below the header.
         val searching = isSearchBarVisible || searchQuery.isNotBlank()
-        val listTopInset = if (searching) 0.dp else headerInset
+        val activeBusyBanner = state.busyMessage
+            ?: if (updateInfo.isInstalling) updateInfo.installMessage ?: "Updating Onyx Music…"
+            else if (updateInfo.isChecking) "Checking GitHub releases…"
+            else null
+        val listTopInset = if (searching || activeBusyBanner != null) 0.dp else headerInset
         Column(Modifier.fillMaxSize().padding(top = headerInset - listTopInset)) {
+        AnimatedVisibility(
+            visible = activeBusyBanner != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            activeBusyBanner?.let { busyText ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = busyText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
         AnimatedVisibility(
             visible = isSearchBarVisible,
             enter = expandVertically() + fadeIn(),

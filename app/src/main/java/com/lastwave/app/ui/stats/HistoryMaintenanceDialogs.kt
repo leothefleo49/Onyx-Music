@@ -57,7 +57,7 @@ fun SafeDuplicateCleanupDialog(
     onConfirmClean: (DedupScope) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var selectedScope by remember { mutableStateOf(DedupScope.CROSS_SOURCE_ONLY) }
+    var selectedScope by remember { mutableStateOf(DedupScope.ALL_SAFE_OVERLAPS) }
     var isScanning by remember { mutableStateOf(true) }
     var plan by remember { mutableStateOf<DedupPlan?>(null) }
 

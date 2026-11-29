@@ -5,6 +5,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -132,6 +135,7 @@ data class ScrobblerSettingsUiState(
     val externalApps: List<ExternalAppToggleItem> = emptyList(),
     val installedPickerApps: List<ExternalAppToggleItem> = emptyList(),
     val isBusy: Boolean = false,
+    val busyLabel: String? = null,
     val statusMessage: String? = null,
     val syncProgress: HistorySyncProgress = HistorySyncProgress(),
 )
@@ -151,6 +155,16 @@ class ScrobblerSettingsViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(ScrobblerSettingsUiState())
     val uiState: StateFlow<ScrobblerSettingsUiState> = _uiState.asStateFlow()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun showToast(message: String) {
+        if (message.isBlank()) return
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     init {
         refreshPermissionStatus()
@@ -403,35 +417,27 @@ class ScrobblerSettingsViewModel @Inject constructor(
 
     fun validateAndSaveListenBrainzToken(token: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isBusy = true) }
+            _uiState.update { it.copy(isBusy = true, busyLabel = "Verifying ListenBrainz token…") }
             val result = listenBrainzApi.validateToken(token)
-            if (result.valid) {
+            val msg = if (result.valid) {
                 scrobblerPreferences.setListenBrainzConfig(
                     enabled = true,
                     token = token.trim(),
                     username = result.username.orEmpty(),
                 )
                 val userLabel = result.username?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        statusMessage = "ListenBrainz connected$userLabel",
-                    )
-                }
+                "ListenBrainz connected$userLabel"
             } else {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        statusMessage = "ListenBrainz token invalid: ${result.message.ifBlank { "check token" }}",
-                    )
-                }
+                "ListenBrainz token invalid: ${result.message.ifBlank { "check token" }}"
             }
+            _uiState.update { it.copy(isBusy = false, busyLabel = null, statusMessage = msg) }
+            showToast(msg)
         }
     }
 
     fun flushQueueNow() {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isBusy = true) }
+            _uiState.update { it.copy(isBusy = true, busyLabel = "Flushing queued scrobbles…") }
             val report = syncEngine.flushPendingQueue()
             val syncedTotal = report.lastFmSynced + report.listenBrainzSynced
             val msg = when {
@@ -439,57 +445,53 @@ class ScrobblerSettingsViewModel @Inject constructor(
                 report.remainingPending == 0 -> "All scrobbles are synced"
                 else -> "${report.remainingPending} scrobbles still waiting for network or session"
             }
-            _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
+            _uiState.update { it.copy(isBusy = false, busyLabel = null, statusMessage = msg) }
+            showToast(msg)
         }
     }
 
     fun pullLovedTracksNow() {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isBusy = true) }
+            _uiState.update { it.copy(isBusy = true, busyLabel = "Syncing loved tracks from Last.fm…") }
             val result = syncEngine.pullLovedTracksFromLastFm()
             val msg = result.fold(
                 onSuccess = { count -> "Synced $count loved tracks from Last.fm" },
                 onFailure = { err -> err.message ?: "Could not fetch loved tracks" },
             )
-            _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
+            _uiState.update { it.copy(isBusy = false, busyLabel = null, statusMessage = msg) }
+            showToast(msg)
         }
     }
 
     fun exportJsonToUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isBusy = true) }
+            _uiState.update { it.copy(isBusy = true, busyLabel = "Exporting listening history to JSON…") }
             val outcome = runCatching {
                 val payload = syncEngine.exportJson()
                 fileExportHelper.writeTextToUri(uri, payload)
             }
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = outcome.fold(
-                        onSuccess = { bytes -> "Exported JSON (${bytes / 1024} KB)" },
-                        onFailure = { err -> "Export failed: ${err.message}" },
-                    ),
-                )
-            }
+            val msg = outcome.fold(
+                onSuccess = { bytes -> "Exported JSON (${bytes / 1024} KB)" },
+                onFailure = { err -> "Export failed: ${err.message}" },
+            )
+            _uiState.update { it.copy(isBusy = false, busyLabel = null, statusMessage = msg) }
+            showToast(msg)
         }
     }
 
     fun exportCsvToUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isBusy = true) }
+            _uiState.update { it.copy(isBusy = true, busyLabel = "Exporting listening history to CSV…") }
             val outcome = runCatching {
                 val payload = syncEngine.exportCsv()
                 fileExportHelper.writeTextToUri(uri, payload)
             }
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = outcome.fold(
-                        onSuccess = { bytes -> "Exported CSV (${bytes / 1024} KB)" },
-                        onFailure = { err -> "Export failed: ${err.message}" },
-                    ),
-                )
-            }
+            val msg = outcome.fold(
+                onSuccess = { bytes -> "Exported CSV (${bytes / 1024} KB)" },
+                onFailure = { err -> "Export failed: ${err.message}" },
+            )
+            _uiState.update { it.copy(isBusy = false, busyLabel = null, statusMessage = msg) }
+            showToast(msg)
         }
     }
 
@@ -602,49 +604,144 @@ fun ScrobblerSettingsScreen(
             }
         },
     ) { padding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .adaptiveContentWidth(maxWidth = 860.dp),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 8.dp,
-                bottom = FloatingNavDefaults.contentBottomPadding() + 32.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            uiState.statusMessage?.let { message ->
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        onClick = viewModel::clearStatusMessage,
-                        modifier = Modifier.fillMaxWidth(),
+            // Sticky live progress & completion banner — ALWAYS visible regardless of scroll position
+            val sync = uiState.syncProgress
+            if (sync.isRunning || !sync.statusText.isNullOrBlank()) {
+                val isError = sync.lastError != null && !sync.isRunning
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        if (sync.isRunning) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
                             Icon(
                                 imageVector = Icons.Filled.CheckCircle,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                tint = if (isError) {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                },
                                 modifier = Modifier.size(18.dp),
                             )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = message,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.weight(1f),
-                            )
+                        }
+                        Text(
+                            text = sync.statusText.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isError) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                if (sync.isRunning) viewModel.cancelHistorySync()
+                                else viewModel.clearHistorySyncBanner()
+                            },
+                        ) {
+                            Text(if (sync.isRunning) "Stop" else "OK")
                         }
                     }
                 }
             }
+
+            if (uiState.isBusy && !uiState.busyLabel.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = uiState.busyLabel.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            uiState.statusMessage?.let { message ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    onClick = viewModel::clearStatusMessage,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = viewModel::clearStatusMessage) {
+                            Text("OK")
+                        }
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 8.dp,
+                    bottom = FloatingNavDefaults.contentBottomPadding() + 32.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
 
             // 1. Notification Listener Permission Prompt (hidden once granted — 24/7 details live in Settings -> Permissions)
             if (!uiState.notificationAccessGranted) {
@@ -1407,6 +1504,7 @@ fun ScrobblerSettingsScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

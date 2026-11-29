@@ -951,8 +951,9 @@ public final class OnyxShellBridge {
     public static boolean enforceReadOnly(File file) {
         if (file == null || !file.isFile()) return false;
         try {
-            // Public POSIX chmod 0444 (API 21+) ensures Android 14+ DCL never sees any write bit.
-            Os.chmod(file.getAbsolutePath(), 0444);
+            // Public POSIX chmod 0400 (API 21+) enforces owner-read-only with zero write/group/world
+            // bits for strictest Android 14–17 Safer Dynamic Code Loading compliance.
+            Os.chmod(file.getAbsolutePath(), 0400);
         } catch (Throwable ignored) {
         }
         boolean ro = file.setWritable(false, false);

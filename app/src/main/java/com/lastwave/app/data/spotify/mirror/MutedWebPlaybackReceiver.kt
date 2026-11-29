@@ -67,15 +67,23 @@ class MutedWebPlaybackReceiver @Inject constructor(
 
     @Volatile private var hostContextRef: WeakReference<Context>? = null
     @Volatile private var tokenProvider: (suspend () -> String?)? = null
+    @Volatile private var tokenInvalidator: (suspend () -> Unit)? = null
+    @Volatile private var consecutiveAuthErrors: Int = 0
+    @Volatile private var lastAuthErrorAtMs: Long = 0L
     private var webView: WebView? = null
 
     override fun bindHostContext(context: Context?) {
         hostContextRef = context?.let { WeakReference(it) }
     }
 
+    override fun bindTokenInvalidator(invalidator: (suspend () -> Unit)?) {
+        tokenInvalidator = invalidator
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override suspend fun connect(tokenProvider: suspend () -> String?) {
         this.tokenProvider = tokenProvider
+        consecutiveAuthErrors = 0
         val currentState = _status.value.state
         if (currentState == TransportState.READY && webView != null && !_status.value.deviceId.isNullOrBlank()) {
             return
@@ -331,6 +339,7 @@ class MutedWebPlaybackReceiver @Inject constructor(
         fun onReady(deviceId: String) {
             val cleanId = deviceId.trim()
             if (cleanId.isEmpty()) return
+            consecutiveAuthErrors = 0
             AppLog.i(TAG, "Spotify silent Connect receiver ready (deviceId=${cleanId.take(8)}...)")
             _status.value = TransportStatus(
                 state = TransportState.READY,
@@ -356,7 +365,39 @@ class MutedWebPlaybackReceiver @Inject constructor(
         fun onError(kind: String, message: String) {
             val isPremium = kind.equals("account_error", ignoreCase = true) ||
                 message.contains("premium", ignoreCase = true)
-            AppLog.w(TAG, "Spotify Web Playback SDK $kind: $message")
+            val isAuthError = kind.equals("authentication_error", ignoreCase = true)
+            if (isAuthError) {
+                val now = System.currentTimeMillis()
+                if (now - lastAuthErrorAtMs > AUTH_ERROR_RESET_WINDOW_MS) {
+                    consecutiveAuthErrors = 1
+                } else {
+                    consecutiveAuthErrors++
+                }
+                lastAuthErrorAtMs = now
+                if (consecutiveAuthErrors == 1) {
+                    AppLog.w(TAG, "Spotify Web Playback SDK authentication_error: refreshing cached token")
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { tokenInvalidator?.invoke() }
+                    }
+                } else {
+                    // Stop the WebView from endlessly hammering authentication_error every hour when
+                    // the stored Spotify cookie lacks web-player streaming scope or has expired.
+                    if (consecutiveAuthErrors == 2) {
+                        AppLog.w(TAG, "Spotify Web Playback SDK auth failed repeatedly — pausing silent receiver until reconnect")
+                    }
+                    scope.launch {
+                        runCatching {
+                            webView?.evaluateJavascript(
+                                "if (window.__onyxDisconnect) { window.__onyxDisconnect(); }",
+                                null,
+                            )
+                        }
+                        destroyWebViewOnMain()
+                    }
+                }
+            } else {
+                AppLog.w(TAG, "Spotify Web Playback SDK $kind: $message")
+            }
             _status.value = TransportStatus(
                 state = if (kind.equals("initialization_error", ignoreCase = true)) {
                     TransportState.UNAVAILABLE
@@ -365,7 +406,11 @@ class MutedWebPlaybackReceiver @Inject constructor(
                 },
                 deviceId = null,
                 deviceName = deviceName,
-                detail = if (isPremium) "Spotify Premium required" else message.ifBlank { kind },
+                detail = when {
+                    isPremium -> "Spotify Premium required"
+                    isAuthError && consecutiveAuthErrors >= 2 -> "Spotify session expired — reconnect Spotify in Settings"
+                    else -> message.ifBlank { kind }
+                },
                 premiumRequired = isPremium,
             )
         }
@@ -398,6 +443,7 @@ class MutedWebPlaybackReceiver @Inject constructor(
 
     companion object {
         private const val TAG = "MutedWebPlayback"
+        private const val AUTH_ERROR_RESET_WINDOW_MS = 10L * 60L * 1000L
         private const val JS_BRIDGE_NAME = "OnyxSpotifyBridge"
         private const val SPOTIFY_ORIGIN_BASE_URL = "https://open.spotify.com/"
         private const val PLAYER_ENDPOINT = "https://api.spotify.com/v1/me/player"

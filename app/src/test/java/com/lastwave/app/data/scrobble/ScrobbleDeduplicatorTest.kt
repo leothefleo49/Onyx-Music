@@ -171,24 +171,95 @@ class ScrobbleDeduplicatorTest {
     }
 
     @Test
-    fun rapidSameOriginGlitch_onlyCleanedInAllSafeOverlaps_neverInCrossSourceOnly() {
+    fun rapidSameOriginGlitch_16To29sOnlyCleanedInAllSafeOverlaps_brokenUnder15sCleanedEverywhere() {
         val base = 1_760_000_000_000L
         val glitch1 = event(1L, tsMs = base, sourcePackage = ownPkg, sourceAppName = "Onyx Music")
-        val glitch2 = event(2L, tsMs = base + 8_000L, sourcePackage = ownPkg, sourceAppName = "Onyx Music") // 8s glitch!
-        val replay = event(3L, tsMs = base + 65_000L, sourcePackage = ownPkg, sourceAppName = "Onyx Music") // real replay
+        val glitch22s = event(2L, tsMs = base + 22_000L, sourcePackage = ownPkg, sourceAppName = "Onyx Music") // 22s glitch
+        val replay = event(3L, tsMs = base + 85_000L, sourcePackage = ownPkg, sourceAppName = "Onyx Music") // real replay
 
         val crossOnly = ScrobbleDeduplicator.planDeduplication(
-            allEvents = listOf(glitch1, glitch2, replay),
+            allEvents = listOf(glitch1, glitch22s, replay),
             ownPackage = ownPkg,
             scope = DedupScope.CROSS_SOURCE_ONLY,
         )
         assertThat(crossOnly.idsToDelete).isEmpty()
 
         val withGlitches = ScrobbleDeduplicator.planDeduplication(
-            allEvents = listOf(glitch1, glitch2, replay),
+            allEvents = listOf(glitch1, glitch22s, replay),
             ownPackage = ownPkg,
             scope = DedupScope.ALL_SAFE_OVERLAPS,
         )
         assertThat(withGlitches.idsToDelete).containsExactly(2L)
+    }
+
+    @Test
+    fun brokenRapidDuplicates1To4s_convergeToZeroInSingleClickAcrossAllScopes() {
+        val base = 1_650_000_000_000L // Pre-Onyx all-time history
+        val rows = listOf(
+            event(1L, tsMs = base, sourcePackage = ownPkg, sourceAppName = "Onyx Music"),
+            event(2L, tsMs = base + 1_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm"),
+            event(3L, tsMs = base + 3_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm"),
+            event(4L, tsMs = base + 4_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm"),
+            // Genuine replay 3.5 minutes later with its own broken 2s double
+            event(5L, tsMs = base + 215_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm"),
+            event(6L, tsMs = base + 217_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm"),
+        )
+
+        for (scope in DedupScope.entries) {
+            val pass1 = ScrobbleDeduplicator.planDeduplication(rows, ownPkg, scope)
+            // 4 copies of Play #1 -> 1 survivor; 2 copies of Play #2 -> 1 survivor => 4 duplicates deleted in ONE pass!
+            assertThat(pass1.idsToDelete).hasSize(4)
+
+            val updatedById = pass1.updatedWinners.associateBy { it.id }
+            val survivors = rows
+                .filterNot { it.id in pass1.idsToDelete }
+                .map { updatedById[it.id] ?: it }
+            assertThat(survivors).hasSize(2)
+
+            // Critical guarantee: clicking Clean Duplicates a 2nd time ALWAYS returns 0!
+            val pass2 = ScrobbleDeduplicator.planDeduplication(survivors, ownPkg, scope)
+            assertThat(pass2.idsToDelete).isEmpty()
+            assertThat(pass2.duplicateCount).isEqualTo(0)
+        }
+    }
+
+    @Test
+    fun backToBackReplayAcrossDifferentSources_isNeverDeletedByEndToStartCollision() {
+        val t1 = 1_760_000_000_000L
+        val dur = 210_000L // 3m30s song
+        // Play #1 on Onyx (starts at t1, scrobbled at t1 + 105s) + matching Last.fm at t1 + 2s
+        val onyxPlay1 = event(1L, tsMs = t1 + 105_000L, startedAtMs = t1, durationMs = dur, sourcePackage = ownPkg, sourceAppName = "Onyx Music")
+        val lastFmPlay1 = event(2L, tsMs = t1 + 2_000L, startedAtMs = t1 + 2_000L, durationMs = dur, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm")
+        // Play #2 started immediately when Play #1 finished (t1 + 215s), logged only on Last.fm
+        val lastFmPlay2 = event(3L, tsMs = t1 + 215_000L, startedAtMs = t1 + 215_000L, durationMs = dur, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm")
+
+        val all = listOf(onyxPlay1, lastFmPlay1, lastFmPlay2)
+        val pass1 = ScrobbleDeduplicator.planDeduplication(all, ownPkg, DedupScope.ALL_SAFE_OVERLAPS)
+        assertThat(pass1.idsToDelete).containsExactly(2L)
+
+        val updatedById = pass1.updatedWinners.associateBy { it.id }
+        val remaining = all.filterNot { it.id in pass1.idsToDelete }.map { updatedById[it.id] ?: it }
+        assertThat(remaining.map { it.id }).containsExactly(1L, 3L)
+
+        // Second pass MUST return 0 and NEVER eat Play #2 (id 3)!
+        val pass2 = ScrobbleDeduplicator.planDeduplication(remaining, ownPkg, DedupScope.ALL_SAFE_OVERLAPS)
+        assertThat(pass2.idsToDelete).isEmpty()
+    }
+
+    @Test
+    fun brokenRapidOnlyScope_cleansAllTime1To4sGlitchesAndLeavesEverythingElseUntouched() {
+        val base = 1_640_000_000_000L
+        val a1 = event(1L, tsMs = base, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm")
+        val a2 = event(2L, tsMs = base + 3_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm")
+        // 45s cross-source skew should NOT be touched in BROKEN_RAPID_ONLY
+        val b1 = event(3L, tsMs = base + 400_000L, sourcePackage = ownPkg, sourceAppName = "Onyx Music")
+        val b2 = event(4L, tsMs = base + 445_000L, sourcePackage = "fm.last.android.sync", sourceAppName = "Last.fm")
+
+        val plan = ScrobbleDeduplicator.planDeduplication(
+            allEvents = listOf(a1, a2, b1, b2),
+            ownPackage = ownPkg,
+            scope = DedupScope.BROKEN_RAPID_ONLY,
+        )
+        assertThat(plan.idsToDelete).containsExactly(2L)
     }
 }

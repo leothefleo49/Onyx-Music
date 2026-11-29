@@ -40,6 +40,25 @@ object AutoBugDetector {
     private const val NET_ERROR_WINDOW_MS = 15_000L
     private const val NET_ERROR_THRESHOLD = 4
 
+    /** Generic Jetpack Compose / video host containers whose clicks handle state inside Compose without emitting separate Android View responses. */
+    private val GENERIC_COMPOSE_TARGETS = setOf(
+        "AndroidViewsHandler",
+        "AndroidComposeView",
+        "TextureView",
+        "SurfaceView",
+        "DecorView",
+        "ContentFrameLayout",
+    )
+
+    internal fun isBenignNetworkCancellation(event: FlightEvent): Boolean {
+        if (event.result != "ERR") return false
+        val detail = event.detail.lowercase(Locale.US)
+        return detail.contains("canceled") ||
+            detail.contains("cancelled") ||
+            detail.contains("cancellationexception") ||
+            detail.contains("socket closed")
+    }
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
     private val recentTaps = ArrayDeque<FlightEvent>()
@@ -64,9 +83,12 @@ object AutoBugDetector {
         synchronized(lock) {
             when (event.category) {
                 FlightRecorder.CAT_UI_TAP -> {
-                    // Check if a previous tap went unanswered before the user tapped again
+                    // Check if a previous tap on a named control went unanswered before the user tapped again.
+                    // Skip generic Compose root views (AndroidViewsHandler, TextureView) because Compose
+                    // handles toggles/clicks internally without firing Android-level app_response events.
                     val prevUnanswered = lastUnansweredTap
                     if (prevUnanswered != null &&
+                        prevUnanswered.target !in GENERIC_COMPOSE_TARGETS &&
                         prevUnanswered.screen == event.screen &&
                         (now - prevUnanswered.tsMs) >= DEAD_TAP_WINDOW_MS &&
                         (now - prevUnanswered.tsMs) <= 8_000L
@@ -81,7 +103,7 @@ object AutoBugDetector {
                             tsMs = now,
                         )
                     }
-                    lastUnansweredTap = event
+                    lastUnansweredTap = if (event.target in GENERIC_COMPOSE_TARGETS) null else event
 
                     recentTaps.addLast(event)
                     while (recentTaps.isNotEmpty() && now - recentTaps.first().tsMs > RAGE_TAP_WINDOW_MS) {
@@ -148,6 +170,7 @@ object AutoBugDetector {
                 }
 
                 FlightRecorder.CAT_NETWORK -> {
+                    if (isBenignNetworkCancellation(event)) return@synchronized
                     val codeNum = event.result.toIntOrNull()
                     val isFailure = event.result == "ERR" || (codeNum != null && (codeNum == 429 || codeNum >= 500 || codeNum == 401 || codeNum == 403))
                     if (isFailure) {

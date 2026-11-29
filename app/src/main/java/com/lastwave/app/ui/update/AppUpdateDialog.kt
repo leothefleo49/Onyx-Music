@@ -76,6 +76,7 @@ fun AppUpdateDialogHost(viewModel: AppUpdateDialogViewModel = hiltViewModel()) {
         onToggleAutoInstall = { enabled ->
             manager.setAutoInstallUpdates(enabled)
         },
+        onInstallViaSystemInstaller = { manager.installViaSystemInstaller(context) },
         onOpenGitHub = { manager.openReleasePage(context) },
         onClose = { skipThisVersion ->
             if (skipThisVersion && info.latestVersion.isNotBlank()) {
@@ -91,6 +92,7 @@ private fun AppUpdateDialog(
     info: UpdateInfo,
     onPrimaryAction: () -> Unit,
     onToggleAutoInstall: (Boolean) -> Unit,
+    onInstallViaSystemInstaller: () -> Unit,
     onOpenGitHub: () -> Unit,
     onClose: (skipThisVersion: Boolean) -> Unit,
 ) {
@@ -250,7 +252,9 @@ private fun AppUpdateDialog(
                     horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (info.isUpdateAvailable) {
+                    if (info.isUpdateAvailable && !info.isShellUpgradeRequired && !info.isInstalling) {
+                        TextButton(onClick = onInstallViaSystemInstaller) { Text("APK Installer") }
+                    } else if (info.isUpdateAvailable) {
                         TextButton(onClick = onOpenGitHub) { Text("GitHub") }
                     }
                     TextButton(onClick = { onClose(skipThisVersion) }) { Text("Later") }

@@ -192,19 +192,112 @@ fun ListeningStatsScreen(
             return@Scaffold
         }
 
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
                 .adaptiveContentWidth(maxWidth = 860.dp),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 8.dp,
-                bottom = FloatingNavDefaults.contentBottomPadding() + 28.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            // Sticky live sync / cleanup / import progress & completion banners (always visible regardless of scroll)
+            if (uiState.syncProgress.isRunning || !uiState.syncProgress.statusText.isNullOrBlank()) {
+                val sync = uiState.syncProgress
+                val isError = sync.lastError != null && !sync.isRunning
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (sync.isRunning) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.CloudSync,
+                                contentDescription = null,
+                                tint = if (isError) {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Text(
+                            text = sync.statusText.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isError) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                if (sync.isRunning) viewModel.cancelHistorySync()
+                                else viewModel.dismissSyncBanner()
+                            },
+                        ) {
+                            Text(if (sync.isRunning) "Stop" else "OK")
+                        }
+                    }
+                }
+            }
+
+            uiState.statusBanner?.let { banner ->
+                Surface(
+                    onClick = viewModel::clearStatusBanner,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = banner,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = viewModel::clearStatusBanner) {
+                            Text("OK")
+                        }
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 8.dp,
+                    bottom = FloatingNavDefaults.contentBottomPadding() + 28.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
             // ── LIVE NOW PLAYING / SYNC BANNER ──
             uiState.nowPlaying?.let { np ->
                 item {
@@ -269,74 +362,6 @@ fun ListeningStatsScreen(
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
-                        }
-                    }
-                }
-            }
-
-            uiState.statusBanner?.let { banner ->
-                item {
-                    Surface(
-                        onClick = viewModel::clearStatusBanner,
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = banner,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        )
-                    }
-                }
-            }
-
-            if (uiState.syncProgress.isRunning || !uiState.syncProgress.statusText.isNullOrBlank()) {
-                item {
-                    val sync = uiState.syncProgress
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (sync.lastError != null && !sync.isRunning) {
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            if (sync.isRunning) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Filled.CloudSync,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            Text(
-                                text = sync.statusText.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = {
-                                    if (sync.isRunning) viewModel.cancelHistorySync()
-                                    else viewModel.dismissSyncBanner()
-                                },
-                            ) {
-                                Text(if (sync.isRunning) "Stop" else "OK")
-                            }
                         }
                     }
                 }
@@ -801,6 +826,7 @@ fun ListeningStatsScreen(
             }
 
             // Duplicate "Most played tracks" block removed — Top Charts -> Tracks already displays ranked tracks with deep-dive sheets.
+            }
         }
     }
 

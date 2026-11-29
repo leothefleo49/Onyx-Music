@@ -36,6 +36,7 @@ data class StorageScreenState(
     val cacheLimitMb: Int = CacheStoragePolicy.DEFAULT_LIMIT_MB,
     val lastCacheClearAtEpochMs: Long = 0L,
     val lastCacheClearFreedBytes: Long = 0L,
+    val busyMessage: String? = null,
 ) {
     val cacheBytes: Long get() = artworkCacheBytes + streamedAudioCacheBytes
 }
@@ -62,25 +63,31 @@ class StorageViewModel @Inject constructor(
     private data class CacheUsage(val artworkBytes: Long = 0L, val audioBytes: Long = 0L)
 
     private val cacheUsage = MutableStateFlow(CacheUsage())
+    private val busyMessage = MutableStateFlow<String?>(null)
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 1)
     val events = _events.asSharedFlow()
 
     val state: StateFlow<StorageScreenState> = combine(
-        cacheUsage,
-        downloadedTrackDao.totalBytes(),
-        downloadedTrackDao.count(),
-        settingsPreferences.storageCacheLimitMb,
-        settingsPreferences.storageCacheClearHistory,
-    ) { usage, downloadBytes, downloadCount, cacheLimitMb, clearHistory ->
-        StorageScreenState(
-            artworkCacheBytes = usage.artworkBytes,
-            streamedAudioCacheBytes = usage.audioBytes,
-            downloadBytes = downloadBytes ?: 0L,
-            downloadCount = downloadCount,
-            cacheLimitMb = cacheLimitMb,
-            lastCacheClearAtEpochMs = clearHistory.clearedAtEpochMs,
-            lastCacheClearFreedBytes = clearHistory.freedBytes,
-        )
+        combine(
+            cacheUsage,
+            downloadedTrackDao.totalBytes(),
+            downloadedTrackDao.count(),
+            settingsPreferences.storageCacheLimitMb,
+            settingsPreferences.storageCacheClearHistory,
+        ) { usage, downloadBytes, downloadCount, cacheLimitMb, clearHistory ->
+            StorageScreenState(
+                artworkCacheBytes = usage.artworkBytes,
+                streamedAudioCacheBytes = usage.audioBytes,
+                downloadBytes = downloadBytes ?: 0L,
+                downloadCount = downloadCount,
+                cacheLimitMb = cacheLimitMb,
+                lastCacheClearAtEpochMs = clearHistory.clearedAtEpochMs,
+                lastCacheClearFreedBytes = clearHistory.freedBytes,
+            )
+        },
+        busyMessage,
+    ) { base, busy ->
+        base.copy(busyMessage = busy)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StorageScreenState())
 
     fun refreshCacheUsage() {
@@ -96,49 +103,60 @@ class StorageViewModel @Inject constructor(
 
     fun setCacheLimit(limitMb: Int) {
         viewModelScope.launch {
-            val safeLimit = limitMb.coerceIn(CacheStoragePolicy.MIN_LIMIT_MB, CacheStoragePolicy.MAX_LIMIT_MB)
-            settingsPreferences.setStorageCacheLimitMb(safeLimit)
-            withContext(Dispatchers.IO) {
-                val application = context.applicationContext as? ImageLoaderFactory
-                if (application != null) {
-                    val oldImageLoader = context.imageLoader
-                    oldImageLoader.shutdown()
-                    Coil.reset()
-                    Coil.setImageLoader(application.newImageLoader())
+            busyMessage.value = "Updating cache limit to $limitMb MB…"
+            try {
+                val safeLimit = limitMb.coerceIn(CacheStoragePolicy.MIN_LIMIT_MB, CacheStoragePolicy.MAX_LIMIT_MB)
+                settingsPreferences.setStorageCacheLimitMb(safeLimit)
+                withContext(Dispatchers.IO) {
+                    val application = context.applicationContext as? ImageLoaderFactory
+                    if (application != null) {
+                        val oldImageLoader = context.imageLoader
+                        oldImageLoader.shutdown()
+                        Coil.reset()
+                        Coil.setImageLoader(application.newImageLoader())
+                    }
                 }
+                refreshCacheUsage()
+            } finally {
+                busyMessage.value = null
             }
-            refreshCacheUsage()
         }
     }
 
     fun clearCache() {
         viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    val imageCache = context.imageLoader.diskCache
-                    val beforeBytes = (runCatching { imageCache?.size ?: 0L }.getOrDefault(0L) +
-                        runCatching { musicPlayer.playbackCacheSpaceBytes() }.getOrDefault(0L))
-                    musicPlayer.clearPlaybackCache()
-                    imageCache?.clear()
-                    val artworkBytes = runCatching { imageCache?.size ?: 0L }.getOrDefault(0L)
-                    CacheStoragePolicy.setArtworkCacheBytes(artworkBytes)
-                    val afterBytes = artworkBytes + runCatching { musicPlayer.playbackCacheSpaceBytes() }.getOrDefault(0L)
-                    settingsPreferences.recordStorageCacheClear(
-                        clearedAtEpochMs = System.currentTimeMillis(),
-                        freedBytes = (beforeBytes - afterBytes).coerceAtLeast(0L),
-                    )
+            busyMessage.value = "Clearing audio & artwork cache…"
+            try {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val imageCache = context.imageLoader.diskCache
+                        val beforeBytes = (runCatching { imageCache?.size ?: 0L }.getOrDefault(0L) +
+                            runCatching { musicPlayer.playbackCacheSpaceBytes() }.getOrDefault(0L))
+                        musicPlayer.clearPlaybackCache()
+                        imageCache?.clear()
+                        val artworkBytes = runCatching { imageCache?.size ?: 0L }.getOrDefault(0L)
+                        CacheStoragePolicy.setArtworkCacheBytes(artworkBytes)
+                        val afterBytes = artworkBytes + runCatching { musicPlayer.playbackCacheSpaceBytes() }.getOrDefault(0L)
+                        settingsPreferences.recordStorageCacheClear(
+                            clearedAtEpochMs = System.currentTimeMillis(),
+                            freedBytes = (beforeBytes - afterBytes).coerceAtLeast(0L),
+                        )
+                    }
+                }.onSuccess {
+                    refreshCacheUsage()
+                    _events.emit(Event.Message(com.lastwave.app.R.string.storage_cache_cleared))
+                }.onFailure {
+                    _events.emit(Event.Message(com.lastwave.app.R.string.storage_operation_failed))
                 }
-            }.onSuccess {
-                refreshCacheUsage()
-                _events.emit(Event.Message(com.lastwave.app.R.string.storage_cache_cleared))
-            }.onFailure {
-                _events.emit(Event.Message(com.lastwave.app.R.string.storage_operation_failed))
+            } finally {
+                busyMessage.value = null
             }
         }
     }
 
     fun deleteDownloadedMusic() {
         viewModelScope.launch {
+            busyMessage.value = "Deleting downloaded music…"
             try {
                 when (val result = withContext(Dispatchers.IO) { downloadManager.clearAllDownloadsWithConsent() }) {
                     TrackDownloadManager.ClearAllDownloadsResult.Cleared ->
@@ -152,6 +170,8 @@ class StorageViewModel @Inject constructor(
                 throw cancelled
             } catch (_: Exception) {
                 _events.emit(Event.Message(com.lastwave.app.R.string.storage_operation_failed))
+            } finally {
+                busyMessage.value = null
             }
         }
     }

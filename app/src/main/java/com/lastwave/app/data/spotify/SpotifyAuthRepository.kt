@@ -156,6 +156,18 @@ class SpotifyAuthRepository @Inject constructor(
     }
 
     /**
+     * Marks the cached personal access token expired so the next [getPersonalToken] call
+     * performs a fresh TOTP token exchange instead of reusing a token rejected by Spotify.
+     */
+    suspend fun invalidatePersonalToken() = personalTokenMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                spotifyPreferences.savePersonalToken("", 0L)
+            }
+        }
+    }
+
+    /**
      * Whether this answer carries a token worth using.
      *
      * An anonymous token is a guest session and is refused outright. A very short token is

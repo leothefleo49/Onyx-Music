@@ -39,6 +39,11 @@ object CrashRecorder {
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     }
 
+    /** Filesystem-safe timestamp without colons so exported ZIPs extract cleanly on Windows too. */
+    private val fileStampFormat = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyy-MM-dd_HH-mm-ss.SSS", Locale.US)
+    }
+
     @Volatile
     private var appContext: Context? = null
 
@@ -97,7 +102,7 @@ object CrashRecorder {
     ) = synchronized(lock) {
         val directory = crashDirectory(context)
         val now = System.currentTimeMillis()
-        val file = File(directory, "$PREFIX${stamp(now)}-${Process.myPid()}$SUFFIX")
+        val file = File(directory, "$PREFIX${fileStamp(now)}-${Process.myPid()}$SUFFIX")
         val leadUp = tail?.snapshot(Retention.CRASH_LEAD_UP_LINES).orEmpty()
 
         file.writeText(buildString {
@@ -147,6 +152,8 @@ object CrashRecorder {
     }
 
     private fun stamp(millis: Long): String = stampFormat.get()!!.format(Date(millis))
+
+    private fun fileStamp(millis: Long): String = fileStampFormat.get()!!.format(Date(millis))
 
     private fun appVersion(context: Context): String = runCatching {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
