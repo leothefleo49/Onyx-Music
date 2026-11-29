@@ -29,6 +29,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -57,9 +58,15 @@ class SpotifyPlaylistImporter @Inject constructor(
     private val playlistCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ExternalPlaylistResult>>()
     private val cacheTtlMs = 60L * 1000L
 
-    fun invalidateCache() {
-        userPlaylistsCache = null
-        playlistCache.clear()
+    fun invalidateCache(playlistId: String? = null) {
+        if (playlistId.isNullOrBlank()) {
+            userPlaylistsCache = null
+            playlistCache.clear()
+        } else {
+            userPlaylistsCache = null
+            playlistCache.remove(playlistId)
+            playlistCache.remove("__liked_songs__")
+        }
     }
 
     /**
@@ -92,9 +99,16 @@ class SpotifyPlaylistImporter @Inject constructor(
                 uri.startsWith(SPOTIFY_TRACK_URI) -> {
                     val trackTitle = name.clean()
                     if (trackTitle.isBlank() || !seenUris.add(uri)) return@parseRow
+                    val spId = uri.removePrefix(SPOTIFY_TRACK_URI).takeIf { it.isNotBlank() && !it.contains(':') }
+                    val durMs = (element["duration"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+                    val previewUrl = (element["audioPreview"] as? JsonObject)?.text("url")
+                        ?: element.text("preview_url")
                     rows += ExternalTrackRow(
                         title = trackTitle,
                         artist = element.text("subtitle").orEmpty().clean(),
+                        durationMs = durMs,
+                        spotifyId = spId,
+                        previewUrl = previewUrl,
                     )
                 }
             }
@@ -208,12 +222,28 @@ class SpotifyPlaylistImporter @Inject constructor(
                     (art as? JsonObject)?.get("profile")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
                         ?: (art as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
                 }?.joinToString(", ").orEmpty()
-                val album = trackData["albumOfTrack"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
-                    ?: (trackData["album"] as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+                val albumObj = trackData["albumOfTrack"] as? JsonObject ?: trackData["album"] as? JsonObject
+                val album = albumObj?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+                val trackArtwork = albumObj?.get("coverArt")?.jsonObject?.get("sources")?.jsonArray
+                    ?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                    ?: albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                val rawUri = (trackData["uri"] as? JsonPrimitive)?.contentOrNull
+                    ?: (trackData["id"] as? JsonPrimitive)?.contentOrNull
+                val spotifyId = rawUri?.removePrefix(SPOTIFY_TRACK_URI)?.takeIf { it.isNotBlank() && !it.contains(':') }
+                val durationMs = trackData["trackDuration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull
+                    ?: trackData["duration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull
+                    ?: (trackData["duration_ms"] as? JsonPrimitive)?.longOrNull
+                val previewUrl = (trackData["preview_url"] as? JsonPrimitive)?.contentOrNull
+                    ?: trackData["previews"]?.jsonObject?.get("audioPreviews")?.jsonObject?.get("items")
+                        ?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
                 rows += ExternalTrackRow(
                     title = name,
                     artist = artists,
                     album = album,
+                    artworkUrl = trackArtwork,
+                    durationMs = durationMs?.takeIf { it > 0L },
+                    spotifyId = spotifyId,
+                    previewUrl = previewUrl?.takeIf { it.isNotBlank() },
                 )
             }
 
@@ -441,7 +471,18 @@ class SpotifyPlaylistImporter @Inject constructor(
                 ?.let { return@withContext it.second }
         }
         val entries = fetchLikedSongsWithIds(forceRefresh = forceRefresh)
-        val rows = entries.map { ExternalTrackRow(title = it.title, artist = it.artist, album = it.album) }
+        val rows = entries.map {
+            ExternalTrackRow(
+                title = it.title,
+                artist = it.artist,
+                album = it.album,
+                artworkUrl = it.artworkUrl,
+                durationMs = it.durationMs,
+                isrc = it.isrc,
+                spotifyId = it.spotifyId,
+                previewUrl = it.previewUrl,
+            )
+        }
         ExternalPlaylistResult(
             source = ExternalPlaylistSource.SPOTIFY,
             title = "Spotify Liked Songs",
@@ -459,6 +500,10 @@ class SpotifyPlaylistImporter @Inject constructor(
         val title: String,
         val artist: String,
         val album: String? = null,
+        val artworkUrl: String? = null,
+        val durationMs: Long? = null,
+        val isrc: String? = null,
+        val previewUrl: String? = null,
     )
 
     suspend fun fetchLikedSongsWithIds(forceRefresh: Boolean = false): List<SpotifyLikedTrackEntry> = withContext(Dispatchers.IO) {
@@ -501,13 +546,25 @@ class SpotifyPlaylistImporter @Inject constructor(
                     (art as? JsonObject)?.get("profile")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
                         ?: (art as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
                 }?.joinToString(", ").orEmpty()
-                val album = trackObj["albumOfTrack"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
-                    ?: (trackObj["album"] as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+                val albumObj = trackObj["albumOfTrack"] as? JsonObject ?: trackObj["album"] as? JsonObject
+                val album = albumObj?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+                val artworkUrl = albumObj?.get("coverArt")?.jsonObject?.get("sources")?.jsonArray
+                    ?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                    ?: albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                val durationMs = trackObj["duration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull
+                    ?: trackObj["trackDuration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull
+                    ?: (trackObj["duration_ms"] as? JsonPrimitive)?.longOrNull
+                val previewUrl = (trackObj["preview_url"] as? JsonPrimitive)?.contentOrNull
+                    ?: trackObj["previews"]?.jsonObject?.get("audioPreviews")?.jsonObject?.get("items")
+                        ?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
                 entries += SpotifyLikedTrackEntry(
                     spotifyId = spotifyId,
                     title = name,
                     artist = artists,
                     album = album,
+                    artworkUrl = artworkUrl,
+                    durationMs = durationMs?.takeIf { it > 0L },
+                    previewUrl = previewUrl?.takeIf { it.isNotBlank() },
                 )
             }
 
@@ -610,12 +667,73 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val artists = track["artists"]?.jsonArray?.mapNotNull {
                     (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
                 }?.joinToString(", ").orEmpty()
-                val album = track["album"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
-                rows += ExternalTrackRow(title = name, artist = artists, album = album)
+                val albumObj = track["album"] as? JsonObject
+                val album = albumObj?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+                val trackArt = albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                val durationMs = (track["duration_ms"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+                val isrc = track["external_ids"]?.jsonObject?.get("isrc")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val spotifyId = track["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val previewUrl = track["preview_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                rows += ExternalTrackRow(
+                    title = name,
+                    artist = artists,
+                    album = album,
+                    artworkUrl = trackArt,
+                    durationMs = durationMs,
+                    isrc = isrc,
+                    spotifyId = spotifyId,
+                    previewUrl = previewUrl,
+                )
             }
             nextUrl = root["next"]?.jsonPrimitive?.contentOrNull
         }
         return if (rows.isEmpty()) null else buildResult(title, author, artworkUrl, rows)
+    }
+
+    /**
+     * Fetches full Spotify metadata (title, artists, album, duration, ISRC, previewUrl, artwork)
+     * for a single Spotify track ID or URL when connected, or null if unavailable.
+     */
+    suspend fun fetchTrackMetadata(urlOrId: String): ExternalTrackRow? = withContext(Dispatchers.IO) {
+        val raw = urlOrId.trim()
+        val id = when {
+            raw.startsWith(SPOTIFY_TRACK_URI) -> raw.removePrefix(SPOTIFY_TRACK_URI)
+            raw.contains("/track/") -> raw.substringAfter("/track/").substringBefore('?').substringBefore('/')
+            raw.matches(Regex("[A-Za-z0-9]{22}")) -> raw
+            else -> null
+        }?.takeIf { it.isNotBlank() } ?: return@withContext null
+
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext null
+        val req = Request.Builder()
+            .url("https://api.spotify.com/v1/tracks/$id")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        val body = runCatching {
+            client.newCall(req).execute().use { resp -> if (resp.isSuccessful) resp.body?.string() else null }
+        }.getOrNull() ?: return@withContext null
+        val track = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext null
+        val name = track["name"]?.jsonPrimitive?.contentOrNull?.clean() ?: return@withContext null
+        val artists = track["artists"]?.jsonArray?.mapNotNull {
+            (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+        }?.joinToString(", ").orEmpty()
+        val albumObj = track["album"] as? JsonObject
+        val album = albumObj?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+        val artworkUrl = albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+        val durationMs = (track["duration_ms"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+        val isrc = track["external_ids"]?.jsonObject?.get("isrc")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val previewUrl = track["preview_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        ExternalTrackRow(
+            title = name,
+            artist = artists,
+            album = album,
+            artworkUrl = artworkUrl,
+            durationMs = durationMs,
+            isrc = isrc,
+            spotifyId = id,
+            previewUrl = previewUrl,
+        )
     }
 
     private fun fetchLikedSongsViaWebApi(token: String): List<SpotifyLikedTrackEntry> {
@@ -644,8 +762,22 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val artists = track["artists"]?.jsonArray?.mapNotNull {
                     (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
                 }?.joinToString(", ").orEmpty()
-                val album = track["album"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
-                entries += SpotifyLikedTrackEntry(spotifyId = id, title = name, artist = artists, album = album)
+                val albumObj = track["album"] as? JsonObject
+                val album = albumObj?.get("name")?.jsonPrimitive?.contentOrNull?.clean()
+                val artworkUrl = albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                val durationMs = (track["duration_ms"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+                val isrc = track["external_ids"]?.jsonObject?.get("isrc")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val previewUrl = track["preview_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                entries += SpotifyLikedTrackEntry(
+                    spotifyId = id,
+                    title = name,
+                    artist = artists,
+                    album = album,
+                    artworkUrl = artworkUrl,
+                    durationMs = durationMs,
+                    isrc = isrc,
+                    previewUrl = previewUrl,
+                )
             }
             nextUrl = root["next"]?.jsonPrimitive?.contentOrNull
         }
@@ -674,34 +806,47 @@ class SpotifyPlaylistImporter @Inject constructor(
         suggestedTitle: String,
     ): ExternalImportResult = coroutineScope {
         val limiter = Semaphore(4)
-        val tracks = rows.map { row ->
+        val matchedResults = rows.map { row ->
             async {
                 limiter.withPermit {
-                    try {
-                        innerTube.findBestMatchOrNull(row.title, row.artist, prefetchStreams = false)?.let { match ->
-                            GeneratedTrack(
-                                name = row.title,
-                                artist = row.artist,
-                                album = row.album ?: match.album,
-                                artworkUrl = match.artworkUrl,
-                                url = "https://music.youtube.com/watch?v=${match.videoId}",
-                            )
-                        }
+                    val match = try {
+                        innerTube.findBestMatchOrNull(
+                            title = row.title,
+                            artist = row.artist,
+                            prefetchStreams = false,
+                            expectedDurationMs = row.durationMs,
+                        )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         null
                     }
+                    // Preserve every track with its authoritative Spotify metadata even when
+                    // an immediate YouTube match isn't found — MusicPlayer resolves lazily on play.
+                    val track = GeneratedTrack(
+                        name = row.title,
+                        artist = row.artist,
+                        album = row.album ?: match?.album,
+                        artworkUrl = row.artworkUrl ?: match?.artworkUrl,
+                        durationMs = row.durationMs ?: match?.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                        isrc = row.isrc,
+                        spotifyId = row.spotifyId,
+                        previewUrl = row.previewUrl,
+                        url = match?.videoId?.takeIf { it.isNotBlank() }
+                            ?.let { "https://music.youtube.com/watch?v=$it" }
+                            .orEmpty(),
+                    )
+                    track to (match != null)
                 }
             }
-        }.awaitAll().filterNotNull()
+        }.awaitAll()
 
         ExternalImportResult(
             source = ExternalPlaylistSource.SPOTIFY,
             suggestedTitle = suggestedTitle,
             totalRows = rows.size,
-            matchedCount = tracks.size,
-            tracks = tracks,
+            matchedCount = matchedResults.count { it.second },
+            tracks = matchedResults.map { it.first },
         )
     }
 

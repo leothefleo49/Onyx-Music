@@ -78,6 +78,7 @@ class UniversalHistorySyncManager @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val sessionPreferences: SessionPreferences,
     private val scrobblerPreferences: ScrobblerPreferences,
+    private val googleDriveStreamImporter: GoogleDriveStreamImporter,
     private val externalScope: CoroutineScope,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -714,59 +715,170 @@ class UniversalHistorySyncManager @Inject constructor(
     }
 
     /**
-     * Universal file & `.zip` importer supporting Spotify (Extended + Account + ZIP),
-     * YouTube / Google Takeout (JSON + ZIP), SoundCloud, stats.fm, Pano Scrobbler,
+     * Universal file & `.zip`/`.tgz` importer supporting Spotify (Extended + Account + ZIP),
+     * YouTube / Google Takeout (JSON + HTML + ZIP + TGZ), SoundCloud, stats.fm, Pano Scrobbler,
      * Last.fm (JSON + CSV), ListenBrainz (JSON/JSONL), Apple Music CSV, and Onyx backups.
+     *
+     * Uses random-access [org.apache.commons.compress.archivers.zip.ZipFile] via seekable
+     * [java.nio.channels.FileChannel] whenever the URI supports seeking (skips irrelevant
+     * multi-GB Takeout entries in 0 ms and eliminates Android zlib "invalid block lengths"),
+     * and falls back cleanly to streaming [ZipArchiveInputStream] for non-seekable cloud pipes
+     * (such as Google Drive SAF streaming with zero local download).
      */
     fun importFromUri(uri: Uri, fileNameHint: String? = null) {
         startSyncJob("File Import") {
+            val resolvedName = resolveDisplayName(uri) ?: fileNameHint ?: uri.lastPathSegment
             _progress.value = HistorySyncProgress(
                 isRunning = true,
                 sourceName = "File Import",
-                statusText = "Reading & analyzing export file…",
+                statusText = "Opening ${resolvedName ?: "export file"}…",
             )
+            val progressUpdater: (String) -> Unit = { msg ->
+                _progress.update { it.copy(statusText = msg) }
+            }
             val result = runCatching {
-                val stream = context.contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Could not open selected file")
-                stream.use { input ->
-                    scrobbleSyncEngine.importFromStream(input, fileNameHint = fileNameHint ?: uri.lastPathSegment)
+                // 1. Try random-access seekable ZIP first (fast Central Directory read on local files).
+                val seekableResult = tryImportSeekableZip(uri, resolvedName, progressUpdater)
+                if (seekableResult != null) {
+                    seekableResult
+                } else {
+                    // 2. Direct zero-copy stream (Google Drive SAF pipes, .json, .html, .csv, .tgz, non-seekable .zip).
+                    val stream = context.contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Could not open selected file")
+                    stream.use { input ->
+                        scrobbleSyncEngine.importFromStream(
+                            inputStream = input,
+                            fileNameHint = resolvedName,
+                            onProgress = progressUpdater,
+                        )
+                    }
                 }
             }
-            result.fold(
-                onSuccess = { res ->
-                    val musicCount = res.events.count { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
-                    val otherCount = res.events.size - musicCount
-                    val breakdown = if (otherCount > 0) " ($musicCount music, $otherCount videos/podcasts)" else ""
-                    val summary = "Imported ${res.events.size} plays$breakdown from ${res.formatDetected}" +
-                        if (res.skippedCount > 0) " · ${res.skippedCount} skipped" else ""
-                    _progress.update {
-                        it.copy(
-                            isRunning = false,
-                            fetchedCount = res.events.size + res.skippedCount,
-                            importedCount = res.events.size,
-                            skippedCount = res.skippedCount,
-                            statusText = summary,
-                            lastCompletedSummary = summary,
-                            lastError = null,
-                        )
-                    }
-                    if (musicCount > 0) {
-                        externalScope.launch(Dispatchers.IO) {
-                            runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
-                        }
-                    }
-                },
-                onFailure = { err ->
-                    _progress.update {
-                        it.copy(
-                            isRunning = false,
-                            lastError = err.message ?: "Import failed",
-                            statusText = "Import failed: ${err.message ?: "Unsupported file"}",
-                        )
-                    }
-                },
-            )
+            publishImportOutcome(result)
         }
+    }
+
+    /**
+     * Streams a Spotify Extended History or Google Takeout archive directly from a
+     * Google Drive share link (`drive.google.com/...`) without downloading it locally.
+     */
+    fun importFromGoogleDriveLink(urlOrId: String) {
+        startSyncJob("Google Drive Stream") {
+            _progress.value = HistorySyncProgress(
+                isRunning = true,
+                sourceName = "Google Drive Stream",
+                statusText = "Connecting to Google Drive…",
+            )
+            val result = runCatching {
+                val parsed = googleDriveStreamImporter.streamAndParse(urlOrId) { msg ->
+                    _progress.update { it.copy(statusText = msg) }
+                }
+                _progress.update { it.copy(statusText = "Saving ${parsed.events.size} plays to Onyx…") }
+                scrobbleSyncEngine.importScrobbleEvents(
+                    events = parsed.events,
+                    formatLabel = "${parsed.formatDetected} (Google Drive)",
+                    initialSkipped = parsed.skippedCount,
+                )
+            }
+            publishImportOutcome(result)
+        }
+    }
+
+    private suspend fun tryImportSeekableZip(
+        uri: Uri,
+        resolvedName: String?,
+        onProgress: (String) -> Unit,
+    ): ScrobbleImportExport.ImportResult? {
+        val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
+        return pfd.use { descriptor ->
+            val fis = java.io.FileInputStream(descriptor.fileDescriptor)
+            try {
+                val channel = fis.channel
+                val size = runCatching { channel.size() }.getOrDefault(-1L)
+                if (size < 22L) return@use null // Too small or non-seekable pipe (returns <= 0 / throws ESPIPE)
+                val probe = java.nio.ByteBuffer.allocate(4)
+                val n = runCatching { channel.read(probe, 0L) }.getOrDefault(-1)
+                if (n < 4) return@use null
+                val arr = probe.array()
+                val isZipMagic = arr[0] == 0x50.toByte() && arr[1] == 0x4B.toByte() &&
+                    (arr[2] == 0x03.toByte() || arr[2] == 0x05.toByte() || arr[2] == 0x07.toByte())
+                if (!isZipMagic && resolvedName?.endsWith(".zip", ignoreCase = true) != true) {
+                    return@use null
+                }
+                runCatching { channel.position(0L) }.getOrNull() ?: return@use null
+                onProgress("Reading ZIP directory (${size / (1024 * 1024)} MB)…")
+                runCatching {
+                    scrobbleSyncEngine.importFromZipChannel(channel, onProgress)
+                }.getOrNull()
+            } finally {
+                runCatching { fis.close() }
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+            } else null
+        }
+    }.getOrNull()
+
+    private fun publishImportOutcome(result: Result<ScrobbleImportExport.ImportResult>) {
+        result.fold(
+            onSuccess = { res ->
+                val musicCount = res.events.count { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
+                val otherCount = res.events.size - musicCount
+                val breakdown = if (otherCount > 0) " ($musicCount music, $otherCount videos/podcasts)" else ""
+                val summary = "Imported ${res.events.size} plays$breakdown from ${res.formatDetected}" +
+                    if (res.skippedCount > 0) " · ${res.skippedCount} skipped" else ""
+                com.lastwave.app.diagnostics.FlightRecorder.recordImportOrSync(
+                    source = "HistoryImport",
+                    action = "complete",
+                    detail = summary,
+                    result = "ok",
+                )
+                _progress.update {
+                    it.copy(
+                        isRunning = false,
+                        fetchedCount = res.events.size + res.skippedCount,
+                        importedCount = res.events.size,
+                        skippedCount = res.skippedCount,
+                        statusText = summary,
+                        lastCompletedSummary = summary,
+                        lastError = null,
+                    )
+                }
+                if (musicCount > 0) {
+                    externalScope.launch(Dispatchers.IO) {
+                        runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
+                    }
+                }
+            },
+            onFailure = { err ->
+                Log.w(TAG, "History import failed", err)
+                com.lastwave.app.diagnostics.FlightRecorder.recordImportOrSync(
+                    source = "HistoryImport",
+                    action = "failed",
+                    detail = err.message ?: err.javaClass.simpleName,
+                    result = "ERROR",
+                )
+                _progress.update {
+                    it.copy(
+                        isRunning = false,
+                        lastError = err.message ?: "Import failed",
+                        statusText = "Import failed: ${err.message ?: "Unsupported file"}",
+                    )
+                }
+            },
+        )
     }
 
     private fun startSyncJob(sourceName: String, block: suspend () -> Unit) {

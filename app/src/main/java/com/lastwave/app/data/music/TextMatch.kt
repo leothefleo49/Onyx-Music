@@ -5,134 +5,190 @@ import java.util.Locale
 
 /**
  * Script-agnostic title/artist matching used by InnerTube search, radio
- * seeds and taste-profile scoring.
- *
- * Previously these helpers lived inside [InnerTubeMusicApi] with a
- * Latin-only word pattern (`[^a-z0-9]+`), which reduced every non-Latin
- * query — Cyrillic, CJK, Arabic, … — to blank and broke matching for
- * those scripts (issue #102). The word pattern is now Unicode-aware
- * (`\p{L}` letters + `\p{N}` numbers + `\p{M}` marks from any script) and
- * case folding uses [Locale.ROOT] so devices in locales like Turkish (where
- * `I` lowercases to `ı`) match identically everywhere. Marks ride along with
- * words because [normalize] strips diacritics only off Latin bases — Hindi
- * matras, Thai vowels and the like are integral letters, not noise.
+ * seeds, playlist pinning, and stream resolution.
  */
 internal object TextMatch {
     private val NON_WORD = Regex("[^\\p{L}\\p{N}\\p{M}]+")
     private val MULTI_SPACE = Regex("\\s+")
-    val VARIANT_WORDS = setOf(
-        "live", "remix", "karaoke", "cover", "instrumental", "slowed", "sped", "nightcore",
-        "acoustic", "demo", "edit", "remaster", "remastered", "mono", "stereo",
-        "version", "deluxe", "bonus", "mix", "extended", "radio", "clean", "explicit",
-        "original", "orchestral", "unplugged", "rerecorded", "anniversary", "edition",
-        // Alternate cuts that otherwise slipped past the variant penalty and
-        // could replace the original (e.g. "VIP", "8D", "Super Slowed").
-        "vip", "8d", "boosted", "bassboosted", "lofi", "phonk", "spedup", "reverb",
-        "hardstyle", "techno", "rework", "bootleg", "flip", "mashup", "reprise",
-        // Same rendition markers in the languages this app serves, stored
-        // normalized to match [normalize] output. They feed the subset matcher
-        // and [matchScore]'s unexpected-variant penalty like the English ones.
-        "vivo", "acustico", "direct", "acoustique", "akustik", "canli",
-        "ライブ", "カバー", "リミックス", "アコースティック",
-        "라이브", "커버", "리믹스", "어쿠스틱",
-        "مباشر", "ريمكس",
-        "लाइव", "कवर", "रीमिक्स",
-        "现场", "翻唱", "混音",
-        "лайв", "кавер", "ремикс",
-    )
-    /**
-     * Words that mark a *different recording* rather than different packaging.
-     * Unlike [VARIANT_WORDS] these never describe the ordinary release
-     * ("Radio Edit", "Album Version", "Remastered" are left out), so a title
-     * carrying one on one side only is a different take and is refused in
-     * both directions: asking for the studio cut must not land on the live
-     * take, and asking for the live take must not land on the studio cut.
-     */
-    val TAKE_WORDS = setOf(
-        "live", "remix", "remixes", "rmx", "karaoke", "cover", "instrumental", "slowed", "sped",
-        "spedup", "nightcore", "acoustic", "demo", "extended", "unplugged", "rerecorded",
-        "vip", "8d", "boosted", "bassboosted", "lofi", "reverb", "rework", "bootleg",
-        "flip", "mashup", "medley", "reprise", "acapella", "acappella", "orchestral",
-        "symphonic", "concert",
-        "vivo", "acustico", "acoustique", "akustik", "canli",
-        "ライブ", "カバー", "リミックス", "アコースティック", "カラオケ",
-        "라이브", "커버", "리믹스", "어쿠스틱",
-        "مباشر", "ريمكس",
-        "लाइव", "कवर", "रीमिक्स",
-        "现场", "翻唱", "混音",
-        "лайв", "кавер", "ремикс",
+    private val COMPOUND_VARIANTS = listOf(
+        Regex("\\blo[\\s\\-_]+fi\\b") to "lofi",
+        Regex("\\b8[\\s\\-_]+bit\\b") to "8bit",
+        Regex("\\bmusic[\\s\\-_]+box\\b") to "musicbox",
+        Regex("\\bbossa[\\s\\-_]+nova\\b") to "bossanova",
+        Regex("\\btype[\\s\\-_]+beats?\\b") to "typebeat",
+        Regex("\\bsped[\\s\\-_]+up\\b") to "spedup",
+        Regex("\\bbass[\\s\\-_]+boosted\\b") to "bassboosted",
     )
 
-    /** Same-recording guard: takes must agree whichever side names one. */
+    val VARIANT_WORDS = setOf(
+        "live", "remix", "remixes", "rmx", "karaoke", "cover", "covers", "instrumental",
+        "slowed", "sped", "nightcore", "acoustic", "demo", "edit", "remaster", "remastered",
+        "mono", "stereo", "version", "deluxe", "bonus", "mix", "extended", "radio", "clean",
+        "explicit", "original", "orchestral", "unplugged", "rerecorded", "anniversary", "edition",
+        "vip", "8d", "boosted", "bassboosted", "lofi", "phonk", "spedup", "reverb",
+        "hardstyle", "techno", "rework", "bootleg", "flip", "mashup", "reprise",
+        // Instrument, chill/sleep/relaxing, and cover/rendition markers that previously
+        // slipped past variant & take checks and allowed piano/lofi covers to replace originals:
+        "piano", "pianoversion", "lofiversion", "coverversion", "relaxing", "relax",
+        "chill", "chillout", "sleep", "sleeping", "lullaby", "study", "studying",
+        "ambient", "meditation", "beat", "beats", "typebeat",
+        "guitar", "violin", "cello", "strings", "harp", "flute", "saxophone", "sax", "ukulele",
+        "musicbox", "kalimba", "8bit", "synthwave", "vaporwave", "jazz", "bossanova", "bossa",
+        "tribute", "rendition", "reimagined", "arrangement",
+        "vivo", "acustico", "direct", "acoustique", "akustik", "canli",
+        "ライブ", "カバー", "リミックス", "アコースティック", "ピアノ", "オルゴール",
+        "라이브", "커버", "리믹스", "어쿠스틱", "피아노",
+        "مباشر", "ريمكس",
+        "लाइव", "कवर", "रीमिक्स",
+        "现场", "翻唱", "混音", "钢琴",
+        "лайв", "кавер", "ремикс", "пианино",
+    )
+
+    /**
+     * Words that mark a *different recording* rather than packaging.
+     * Asking for the studio cut must NEVER land on a piano/lofi/relaxing/cover/remix cut,
+     * and asking for a remix/piano cut must NEVER land on the studio cut.
+     */
+    val TAKE_WORDS = setOf(
+        "live", "remix", "remixes", "rmx", "karaoke", "cover", "covers", "instrumental",
+        "slowed", "sped", "spedup", "nightcore", "acoustic", "demo", "extended", "unplugged",
+        "rerecorded", "vip", "8d", "boosted", "bassboosted", "lofi", "reverb", "rework",
+        "bootleg", "flip", "mashup", "medley", "reprise", "acapella", "acappella",
+        "orchestral", "symphonic", "concert",
+        "piano", "pianoversion", "lofiversion", "coverversion", "relaxing", "relax",
+        "chill", "chillout", "sleep", "sleeping", "lullaby", "study", "studying",
+        "ambient", "meditation", "beat", "beats", "typebeat",
+        "guitar", "violin", "cello", "strings", "harp", "flute", "saxophone", "sax", "ukulele",
+        "musicbox", "kalimba", "8bit", "synthwave", "vaporwave", "jazz", "bossanova", "bossa",
+        "tribute", "rendition", "reimagined", "arrangement",
+        "vivo", "acustico", "acoustique", "akustik", "canli",
+        "ライブ", "カバー", "リミックス", "アコースティック", "カラオケ", "ピアノ", "オルゴール",
+        "라이브", "커버", "리믹스", "어쿠스틱", "피아노",
+        "مباشر", "ريمكس",
+        "लाइव", "कवर", "रीमिक्स",
+        "现场", "翻唱", "混音", "钢琴",
+        "лайв", "кавер", "ремикс", "пианино",
+    )
+
+    /** Channel / uploader branding words that expose cover/lofi/piano accounts (e.g. "Lofi Girl", "Relaxing Piano Covers"). */
+    private val COVER_CHANNEL_WORDS = setOf(
+        "lofi", "piano", "relaxing", "relax", "chill", "chillout", "sleep", "lullaby",
+        "karaoke", "tribute", "covers", "cover", "instrumental", "musicbox", "kalimba",
+        "8bit", "meditation", "ambient", "study", "typebeat", "nightcore", "slowed", "spedup",
+        "bossanova", "acoustic",
+    )
+
     const val SEVERE_DURATION_DRIFT_SEC = 30
+    /** Official music videos by the verified artist can carry longer dramatic intros/outros. */
+    const val VERIFIED_ARTIST_MAX_DURATION_DRIFT_SEC = 75
+    const val RUNTIME_CONFIRM_DRIFT_SEC = 5
 
     fun takes(title: String, ignore: Set<String> = emptySet()): Set<String> =
         normalize(title).split(' ').filter { it in TAKE_WORDS && it !in ignore }.toSet()
 
     /**
-     * True when both titles describe the same take. Artist words are ignored
-     * so a credit like "Lofi Girl" or "Cover Drive" is not read as a version.
+     * True when both titles (and optional candidate album) describe the same take.
+     * IMPORTANT: Only pass the WANTED artist(s) in [wantedArtists] — NEVER pass
+     * `candidate.artist`, otherwise a cover channel like "Lofi Fruits" or "Piano Covers"
+     * erases "lofi" / "piano" / "cover" from `takes(candidateTitle)`!
      */
-    fun isSameTake(candidateTitle: String, wantedTitle: String, vararg artists: String): Boolean {
-        val ignore = artists.flatMap { normalize(it).split(' ') }.toSet()
-        return takes(candidateTitle, ignore) == takes(wantedTitle, ignore)
-    }
-
-    /** Runtimes too far apart to be the same master: loops, snippets, extended cuts. */
-    fun isSevereDurationMismatch(expectedMs: Long?, candidateSec: Int?, limitSec: Int = SEVERE_DURATION_DRIFT_SEC): Boolean {
-        val expected = expectedMs?.takeIf { it > 0 }?.div(1000L) ?: return false
-        val got = candidateSec?.takeIf { it > 0 } ?: return false
-        return kotlin.math.abs(got - expected) > limitSec
+    fun isSameTake(
+        candidateTitle: String,
+        wantedTitle: String,
+        vararg wantedArtists: String,
+        candidateAlbum: String? = null,
+    ): Boolean {
+        val ignore = wantedArtists.flatMap { normalize(it).split(' ') }.filter { it.isNotBlank() }.toSet()
+        val wantedTakes = takes(wantedTitle, ignore)
+        val candTakes = takes(candidateTitle, ignore)
+        if (candTakes != wantedTakes) return false
+        if (!candidateAlbum.isNullOrBlank()) {
+            val albumTakes = takes(candidateAlbum, ignore) - takes(wantedTitle, emptySet())
+            // Reject tracks sitting on a "Piano Covers", "Lo-Fi Remixes", or "Relaxing Sleep" album
+            // unless the wanted song itself carried those take markers.
+            val forbiddenAlbumTakes = albumTakes - wantedTakes
+            if (forbiddenAlbumTakes.any { it in COVER_CHANNEL_WORDS || it == "remix" || it == "remixes" || it == "live" }) {
+                return false
+            }
+        }
+        return true
     }
 
     /**
-     * Same title and runtime within a few seconds identifies the recording even when
-     * the artist credit differs (composer vs singers). Needs both runtimes known.
+     * Detects cover/lofi/piano/karaoke channels pretending to be or covering the wanted artist
+     * (e.g. "Piano Peace", "Lofi Fruits Music", "Guitar Tribute Players").
      */
-    fun isRuntimeConfirmedTitleMatch(candidateTitle: String, wantedTitle: String, expectedMs: Long?, candidateSec: Int?): Boolean {
+    fun isCoverOrDerivativeArtist(candidateArtist: String, wantedArtist: String): Boolean {
+        if (candidateArtist.isBlank()) return false
+        val candTokens = normalize(candidateArtist).split(' ').filter { it.isNotBlank() }.toSet()
+        val wantTokens = normalize(wantedArtist).split(' ').filter { it.isNotBlank() }.toSet()
+        val extraCoverWords = (candTokens intersect COVER_CHANNEL_WORDS) - wantTokens
+        return extraCoverWords.isNotEmpty()
+    }
+
+    /** Runtimes too far apart to be the same master, with intro/outro leeway for verified official uploads. */
+    fun isSevereDurationMismatch(
+        expectedMs: Long?,
+        candidateSec: Int?,
+        limitSec: Int = SEVERE_DURATION_DRIFT_SEC,
+        hasVerifiedArtistMatch: Boolean = false,
+    ): Boolean {
+        val expected = expectedMs?.takeIf { it > 0 }?.div(1000L) ?: return false
+        val got = candidateSec?.takeIf { it > 0 } ?: return false
+        val diff = got - expected
+        val effectiveLimit = if (hasVerifiedArtistMatch && diff > 0) {
+            // Official music videos often have a longer intro/outro pause (+diff), rarely much shorter.
+            maxOf(limitSec, VERIFIED_ARTIST_MAX_DURATION_DRIFT_SEC)
+        } else {
+            limitSec
+        }
+        return kotlin.math.abs(diff) > effectiveLimit
+    }
+
+    fun isRuntimeConfirmedTitleMatch(
+        candidateTitle: String,
+        wantedTitle: String,
+        expectedMs: Long?,
+        candidateSec: Int?,
+    ): Boolean {
         val expected = expectedMs?.takeIf { it > 0 }?.div(1000L) ?: return false
         val got = candidateSec?.takeIf { it > 0 } ?: return false
         if (kotlin.math.abs(got - expected) > RUNTIME_CONFIRM_DRIFT_SEC) return false
+        if (!isSameTake(candidateTitle, wantedTitle)) return false
         val wanted = normalize(baseTitle(wantedTitle))
         return wanted.isNotBlank() && wanted == normalize(baseTitle(candidateTitle))
     }
 
-    const val RUNTIME_CONFIRM_DRIFT_SEC = 5
-
     val MATCH_NOISE_WORDS = setOf(
         "official", "audio", "video", "visualizer", "lyrics", "lyric", "hd", "hq", "4k", "track", "music",
-        "ost", "soundtrack", "lyrical", "full"
+        "ost", "soundtrack", "lyrical", "full",
     )
     private val FEATURING_CLAUSE = Regex("(?i)[(\\[]\\s*(feat(?:uring)?|ft)\\.?\\s+.*?[)\\]]")
     private val SOUNDTRACK_OR_OST_CLAUSE =
         Regex("(?i)[(\\[]\\s*(from\\s+[\"']?|ost\\b|original\\s+(?:motion\\s+picture\\s+)?soundtrack)[^)\\]]*[)\\]]")
+    // Only strip harmless display/packaging clauses in baseTitle — NEVER strip remix/acoustic/live/piano/lofi!
     private val VERSION_OR_LABEL_CLAUSE =
-        Regex("(?i)[(\\[][^)\\]]*(official|music\\s*video|audio|video|visualizer|lyrics?|hd|hq|4k|live|remix|acoustic|demo|edit|remaster(?:ed)?|mono|stereo|deluxe|bonus|version|mix)[^)\\]]*[)\\]]")
+        Regex("(?i)[(\\[][^)\\]]*(official|music\\s*video|audio|video|visualizer|lyrics?|hd|hq|4k|remaster(?:ed)?|mono|stereo|deluxe|bonus|explicit|clean)[^)\\]]*[)\\]]")
 
     fun normalize(value: String): String {
         val lower = value.lowercase(Locale.ROOT)
         val nfd = Normalizer.normalize(lower, Normalizer.Form.NFD)
-        // Strip diacritics only off Latin bases (Café → cafe). In other scripts
-        // marks are integral letters: Hindi matras (तुम → तम), Thai vowels,
-        // Arabic vocalization, Korean jamo (which NFKC below recomposes).
-        // Stripping them merges distinct words across those languages.
         val stripped = nfd.replace(LATIN_DIACRITICS, "")
-        val composed = Normalizer.normalize(stripped, Normalizer.Form.NFKC)
-        return foldArabic(composed)
+        var composed = Normalizer.normalize(stripped, Normalizer.Form.NFKC)
+        composed = foldArabic(composed)
+        for ((pattern, replacement) in COMPOUND_VARIANTS) {
+            composed = composed.replace(pattern, replacement)
+        }
+        return composed
             .replace(NON_WORD, " ")
             .trim()
             .replace(MULTI_SPACE, " ")
     }
 
-    /** Combining marks following a Latin base character. Java supports this
-     *  bounded lookbehind; a leading stray mark falls through to NON_WORD. */
     private val LATIN_DIACRITICS = Regex("(?<=[A-Za-z])\\p{M}+")
     private val ARABIC_ALEF = Regex("[أإآٱ]")
     private val ARABIC_TASHKEEL = Regex("[\u064B-\u0655\u0670]")
 
-    /** Standard Arabic search folding: hamza-alef variants have no NFD
-     *  decomposition, so mark-stripping alone never folds them (أ stays أ).
-     *  Tashkeel (optional vocalization) is stripped; base letters are kept. */
     private fun foldArabic(value: String): String {
         if (value.none { it in '\u0600'..'\u06FF' }) return value
         return value
@@ -144,9 +200,6 @@ internal object TextMatch {
             .replace(ARABIC_TASHKEEL, "")
     }
 
-    /** True when the string carries letters outside A-Z: CJK, Thai, Indic,
-     *  Arabic, Cyrillic, Hangul, … — scripts where partial overlap at modest
-     *  ratios is normal, unlike Latin prefix confusion. */
     private fun hasNonLatinLetter(value: String): Boolean =
         value.any { it.isLetter() && it !in 'a'..'z' && it !in 'A'..'Z' }
 
@@ -169,10 +222,6 @@ internal object TextMatch {
         if (normA.isBlank() || normB.isBlank()) return 0
         if (normA.contains(normB) || normB.contains(normA)) {
             val ratio = (minOf(normA.length, normB.length) * 100) / maxOf(normA.length, normB.length)
-            // 4.0.0 used 45 for everything; 4.2.4 raised it to 75 to stop Latin
-            // prefix confusion (Belong/Belonging at 66). Spaceless scripts
-            // (CJK/Thai/…) legitimately overlap at modest ratios, so the 45 bar
-            // applies only to strings carrying non-Latin letters.
             val bar = if (hasNonLatinLetter(normA) || hasNonLatinLetter(normB)) 45 else 75
             if (ratio >= bar) return maxOf(85, ratio)
         }
@@ -182,13 +231,16 @@ internal object TextMatch {
         val common = left.intersect(right).size
         val dice = (200 * common) / (left.size + right.size)
         val extraWords = (left + right) - left.intersect(right)
+        // NEVER grant subset similarity credit when the extra words are different takes (piano, lofi, remix, cover...)!
         val isSafeSubset = common > 0 && common == minOf(left.size, right.size) &&
+            extraWords.none { it in TAKE_WORDS } &&
             extraWords.all { word -> word in VARIANT_WORDS || word in MATCH_NOISE_WORDS || word.all(Char::isDigit) }
         val subset = if (isSafeSubset) 80 else 0
         return maxOf(dice, subset)
     }
 
     fun isSafeTitleMatch(candidateTitle: String, wantedTitle: String, artist: String = ""): Boolean {
+        if (!isSameTake(candidateTitle, wantedTitle, artist)) return false
         val normWanted = normalize(wantedTitle)
         val normCandidate = normalize(candidateTitle)
         if (normWanted == normCandidate) return true
@@ -204,7 +256,13 @@ internal object TextMatch {
         if (cleanCandidate == normWanted) return true
 
         val baseWanted = normalize(baseTitle(wantedTitle))
-        val baseCandidate = normalize(baseTitle(cleanCandidate))
+        val rawBaseCandidate = normalize(baseTitle(candidateTitle))
+        val baseCandidate = if (artist.isNotBlank()) {
+            val normArtist = normalize(artist)
+            if (normArtist.isNotBlank() && rawBaseCandidate.startsWith(normArtist)) {
+                rawBaseCandidate.removePrefix(normArtist).trim()
+            } else rawBaseCandidate
+        } else rawBaseCandidate
         if (baseWanted.isNotBlank() && baseWanted == baseCandidate) return true
 
         val wantedTokens = tokens(wantedTitle)
@@ -215,7 +273,7 @@ internal object TextMatch {
         if (common.size == wantedTokens.size || common.size == candidateTokens.size) {
             val extraWords = (wantedTokens + candidateTokens) - common
             val artistTokens = if (artist.isNotBlank()) tokens(artist) else emptySet()
-            val allAllowedNoise = VARIANT_WORDS + MATCH_NOISE_WORDS + artistTokens
+            val allAllowedNoise = (VARIANT_WORDS - TAKE_WORDS) + MATCH_NOISE_WORDS + artistTokens
             if (extraWords.all { it in allAllowedNoise || it.all(Char::isDigit) }) {
                 return true
             }
@@ -228,62 +286,77 @@ internal object TextMatch {
         return sim >= 65
     }
 
-    /**
-     * [matchScore] plus agreement with the catalog duration. Alternate cuts
-     * (extended, sped-up, radio edits, re-recordings) usually differ by many
-     * seconds even when the title looks clean, so a near-exact length is a
-     * strong "same recording" signal.
-     */
     fun matchScore(candidate: YouTubeMusicTrack, title: String, artist: String, expectedDurationMs: Long?): Int {
         val base = matchScore(candidate, title, artist)
         val expected = expectedDurationMs?.takeIf { it > 0 }?.div(1000L) ?: return base
         val got = candidate.durationSeconds?.takeIf { it > 0 }?.toLong() ?: return base
         val diff = kotlin.math.abs(got - expected)
+        val strongArtist = artist.isNotBlank() &&
+            !isCoverOrDerivativeArtist(candidate.artist, artist) &&
+            similarity(candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), ""), artist) >= 80
         return base + when {
-            diff <= 3 -> 300
-            diff <= 8 -> 100
-            else -> -minOf(900L, (diff - 8) * 25).toInt()
+            diff <= 3 -> 350
+            diff <= 8 -> 150
+            diff <= 20 && strongArtist && got > expected -> 0 // Official intro/outro pause: neutral instead of harsh penalty
+            strongArtist && got > expected -> -minOf(450L, (diff - 20) * 10).toInt()
+            else -> -minOf(1_100L, (diff - 8) * 30).toInt()
         }
     }
 
     fun matchScore(candidate: YouTubeMusicTrack, title: String, artist: String): Int {
         val wantedTitle = normalize(title)
+        val cleanCandArtistRaw = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val isTopicChannel = candidate.artist.contains("- Topic", ignoreCase = true)
         val wantedArtist = normalize(artist)
         val candidateTitle = normalize(candidate.title)
-        val candidateArtist = normalize(candidate.artist)
+        val candidateArtist = normalize(cleanCandArtistRaw)
         val titleSim = maxOf(
             similarity(candidate.title, title),
             similarity(baseTitle(candidate.title), baseTitle(title)),
         )
-        val artistSim = similarity(candidate.artist, artist)
-        var score = titleSim * 5 + artistSim * 3
+        val artistSim = similarity(cleanCandArtistRaw, artist)
+        var score = titleSim * 5 + artistSim * 4
         if (candidateTitle == wantedTitle) score += 600
-        if (wantedArtist.isNotBlank() && candidateArtist == wantedArtist) score += 350
+        if (wantedArtist.isNotBlank() && candidateArtist == wantedArtist) score += 450
+        if (isTopicChannel && artistSim >= 80) score += 250
+
+        val ignoreArtistTokens = normalize(artist).split(' ').filter { it.isNotBlank() }.toSet()
         val wantedVariants = tokens(title).intersect(VARIANT_WORDS)
-        val unexpectedVariants = tokens(candidate.title).intersect(VARIANT_WORDS) - wantedVariants
-        // Strong enough that a remix / sped-up / VIP cut only wins when no
-        // clean version is available (was 250, smaller than other bonuses).
-        score -= unexpectedVariants.size * 600
+        val unexpectedTitleVariants = (tokens(candidate.title).intersect(VARIANT_WORDS) - wantedVariants) - ignoreArtistTokens
+        val unexpectedTakeWords = unexpectedTitleVariants.intersect(TAKE_WORDS)
+        score -= (unexpectedTitleVariants.size - unexpectedTakeWords.size) * 500
+        score -= unexpectedTakeWords.size * 2_200
+
+        if (!candidate.album.isNullOrBlank()) {
+            val albumUnexpectedTakes = (takes(candidate.album, ignoreArtistTokens) - takes(title, ignoreArtistTokens))
+            if (albumUnexpectedTakes.isNotEmpty()) {
+                score -= albumUnexpectedTakes.size * 2_000
+            }
+        }
+
+        if (isCoverOrDerivativeArtist(candidate.artist, artist)) {
+            score -= 2_500
+        }
+
         if (wantedArtist.isNotBlank()) {
             val artistContains = candidateArtist.contains(wantedArtist) || wantedArtist.contains(candidateArtist)
-            val titleContainsArtist = candidateTitle.contains(wantedArtist)
-            if (artistSim < 35 && !artistContains && !titleContainsArtist) {
-                score -= 1000
+            // Do NOT let a cover channel pass artist verification merely by putting "- The Weeknd" in the video title!
+            val titleContainsArtist = candidateTitle.contains(wantedArtist) && !isCoverOrDerivativeArtist(candidate.artist, artist)
+            if (artistSim < 40 && !artistContains && !titleContainsArtist) {
+                score -= 1_400
             }
         }
         if (titleSim < 50) {
-            score -= 1500
+            score -= 1_500
         }
 
-        // Strongly prefer official YouTube Music tracks (with album and YT Music thumbnails)
-        // over general YouTube videos (with ytimg video thumbnails or video keywords).
         val art = candidate.artworkUrl.orEmpty()
         val isYtMusicThumb = (art.contains("googleusercontent.com") || art.contains("ggpht.com")) && !art.contains("ytimg.com")
         if (isYtMusicThumb) score += 350
         if (!candidate.album.isNullOrBlank()) score += 200
 
         val isVideoThumb = art.contains("ytimg.com") || art.contains("youtube.com/vi")
-        if (isVideoThumb) score -= 400
+        if (isVideoThumb) score -= 350
 
         val candidateTokens = tokens(candidate.title)
         val videoNoise = setOf("video", "mv", "musicvideo")

@@ -60,6 +60,7 @@ object PlaybackDiagnostics {
             if (events.size >= MAX_EVENTS) events.pollFirst()
             events.addLast(Event(SystemClock.elapsedRealtime(), source, truncated))
         }
+        com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(source, truncated)
         if (debuggable == true) Log.d(TAG, "[$source] $truncated")
     }
 

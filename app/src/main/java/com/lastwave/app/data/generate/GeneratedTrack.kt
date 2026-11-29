@@ -39,6 +39,9 @@ data class GeneratedTrack(
     val albumArtist: String? = null,
     val durationMs: Long? = null,
     val lrcUri: String? = null,
+    val isrc: String? = null,
+    val spotifyId: String? = null,
+    val previewUrl: String? = null,
 ) {
     /**
      * Normalized identity: trimmed, inner whitespace collapsed, lowercased.
@@ -166,12 +169,18 @@ suspend fun List<GeneratedTrack>.pinnedWithVideoIds(
             if (track.name.isBlank()) return@async null
             limiter.withPermit {
                 try {
-                    innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)?.let { match ->
+                    innerTube.findBestMatchOrNull(
+                        title = track.name,
+                        artist = track.artist,
+                        prefetchStreams = false,
+                        expectedDurationMs = track.durationMs,
+                    )?.let { match ->
                         track.copy(
                             name = track.name.ifBlank { match.title },
                             artist = track.artist.ifBlank { match.artist },
                             album = track.album ?: match.album,
                             artworkUrl = track.artworkUrl ?: match.artworkUrl,
+                            durationMs = track.durationMs ?: match.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
                             url = "https://music.youtube.com/watch?v=${match.videoId}",
                         )
                     }
@@ -203,12 +212,18 @@ suspend fun List<GeneratedTrack>.pinnedWithVideoIdsPreserving(
             if (track.name.isBlank()) return@async track
             limiter.withPermit {
                 try {
-                    innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)?.let { match ->
+                    innerTube.findBestMatchOrNull(
+                        title = track.name,
+                        artist = track.artist,
+                        prefetchStreams = false,
+                        expectedDurationMs = track.durationMs,
+                    )?.let { match ->
                         track.copy(
                             name = track.name.ifBlank { match.title },
                             artist = track.artist.ifBlank { match.artist },
                             album = track.album ?: match.album,
                             artworkUrl = track.artworkUrl ?: match.artworkUrl,
+                            durationMs = track.durationMs ?: match.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
                             url = "https://music.youtube.com/watch?v=${match.videoId}",
                         )
                     } ?: track
@@ -237,6 +252,9 @@ data class StoredTrack(
     val albumArtist: String? = null,
     val durationMs: Long? = null,
     val lrcUri: String? = null,
+    val isrc: String? = null,
+    val spotifyId: String? = null,
+    val previewUrl: String? = null,
 )
 
 fun GeneratedTrack.toStored() = StoredTrack(
@@ -250,6 +268,9 @@ fun GeneratedTrack.toStored() = StoredTrack(
     albumArtist = albumArtist,
     durationMs = durationMs,
     lrcUri = lrcUri,
+    isrc = isrc,
+    spotifyId = spotifyId,
+    previewUrl = previewUrl,
 )
 
 fun StoredTrack.toGenerated() = GeneratedTrack(
@@ -263,6 +284,9 @@ fun StoredTrack.toGenerated() = GeneratedTrack(
     albumArtist = albumArtist,
     durationMs = durationMs,
     lrcUri = lrcUri,
+    isrc = isrc,
+    spotifyId = spotifyId,
+    previewUrl = previewUrl,
 )
 
 fun GeneratedTrack.youtubeVideoIdOrNull(): String? {

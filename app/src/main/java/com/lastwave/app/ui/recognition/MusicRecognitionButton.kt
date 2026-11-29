@@ -36,10 +36,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -87,6 +89,8 @@ import com.lastwave.app.ui.common.HeaderActionIcon
 fun MusicRecognitionButton(key: String) {
     val viewModel: MusicRecognitionViewModel = hiltViewModel(key = key)
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val screenState by viewModel.screenState.collectAsStateWithLifecycle()
+    val isScreenRunning by viewModel.isScreenCaptureRunning.collectAsStateWithLifecycle()
     val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
     val defaults by viewModel.defaults.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -95,6 +99,33 @@ fun MusicRecognitionButton(key: String) {
     var activeMode by remember { mutableStateOf(RecognitionMode.SONG) }
     var showSensitivity by remember { mutableStateOf(false) }
     var lyricInput by remember { mutableStateOf("") }
+    var pendingScreenCaptureAfterMicPerm by remember { mutableStateOf(false) }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            viewModel.startScreenCapture(context, result.resultCode, data)
+        } else {
+            Toast.makeText(context, "Screen audio capture cancelled", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val launchScreenAudioCapture = {
+        if (!viewModel.isScreenCaptureSupported) {
+            Toast.makeText(context, "Screen / Bluetooth audio capture requires Android 10 or newer", Toast.LENGTH_LONG).show()
+        } else {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+            val captureIntent = mpm?.createScreenCaptureIntent()
+            if (captureIntent != null) {
+                runCatching { mediaProjectionLauncher.launch(captureIntent) }
+                    .onFailure {
+                        Toast.makeText(context, "Unable to request screen audio capture", Toast.LENGTH_SHORT).show()
+                    }
+            }
+        }
+    }
 
     val speechLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -129,9 +160,37 @@ fun MusicRecognitionButton(key: String) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) launchSongListening() else {
+        val wantScreen = pendingScreenCaptureAfterMicPerm
+        pendingScreenCaptureAfterMicPerm = false
+        if (granted) {
+            if (wantScreen) {
+                activeMode = RecognitionMode.SCREEN
+                sheetOpen = true
+                launchScreenAudioCapture()
+            } else {
+                launchSongListening()
+            }
+        } else {
             sheetOpen = true
             viewModel.onPermissionDenied()
+        }
+    }
+
+    val onTriggerScreenAudio = {
+        activeMode = RecognitionMode.SCREEN
+        sheetOpen = true
+        viewModel.dismiss()
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            if (isScreenRunning) {
+                viewModel.detectScreenAgain(context)
+            } else {
+                launchScreenAudioCapture()
+            }
+        } else {
+            pendingScreenCaptureAfterMicPerm = true
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -148,6 +207,8 @@ fun MusicRecognitionButton(key: String) {
     if (sheetOpen || state != RecognitionState.Idle) {
         RecognitionSheet(
             state = state,
+            screenState = screenState,
+            isScreenRunning = isScreenRunning,
             activeMode = activeMode,
             audioLevel = audioLevel,
             sensitivity = defaults.second,
@@ -158,6 +219,10 @@ fun MusicRecognitionButton(key: String) {
                 activeMode = mode
                 when (mode) {
                     RecognitionMode.SONG -> onTriggerListen()
+                    RecognitionMode.SCREEN -> {
+                        viewModel.dismiss()
+                        sheetOpen = true
+                    }
                     RecognitionMode.LYRICS -> {
                         viewModel.dismiss()
                         sheetOpen = true
@@ -169,6 +234,8 @@ fun MusicRecognitionButton(key: String) {
                     }
                 }
             },
+            onStartScreenAudio = onTriggerScreenAudio,
+            onStopScreenAudio = { viewModel.stopScreenCapture(context) },
             onToggleSensitivity = { showSensitivity = !showSensitivity },
             onSensitivityChange = viewModel::updateSensitivity,
             onLyricInputChange = { lyricInput = it },
@@ -194,6 +261,7 @@ fun MusicRecognitionButton(key: String) {
             onRetry = {
                 when (activeMode) {
                     RecognitionMode.SONG -> onTriggerListen()
+                    RecognitionMode.SCREEN -> onTriggerScreenAudio()
                     RecognitionMode.LYRICS -> startVoiceLyrics()
                     RecognitionMode.HUM -> launchGoogleHumSearch(context)
                 }
@@ -201,6 +269,7 @@ fun MusicRecognitionButton(key: String) {
             onDismiss = {
                 sheetOpen = false
                 viewModel.dismiss()
+                viewModel.clearScreenResult()
             },
             onOpenSettings = {
                 context.startActivity(
@@ -242,6 +311,8 @@ private fun launchGoogleHumSearch(context: Context): Boolean {
 @Composable
 private fun RecognitionSheet(
     state: RecognitionState,
+    screenState: com.lastwave.app.data.recognition.ScreenRecognitionState,
+    isScreenRunning: Boolean,
     activeMode: RecognitionMode,
     audioLevel: Float,
     sensitivity: Int,
@@ -249,6 +320,8 @@ private fun RecognitionSheet(
     lyricInput: String,
     hasGoogleHum: Boolean,
     onSelectMode: (RecognitionMode) -> Unit,
+    onStartScreenAudio: () -> Unit,
+    onStopScreenAudio: () -> Unit,
     onToggleSensitivity: () -> Unit,
     onSensitivityChange: (Int) -> Unit,
     onLyricInputChange: (String) -> Unit,
@@ -273,29 +346,49 @@ private fun RecognitionSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Mode Switcher Bar: Song | Sing / Lyrics | Hum
+            // Mode Switcher Bar: Mic | Screen / BT | Lyrics | Hum
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ModePill(
-                    label = "Listen",
+                    label = "Mic",
                     selected = activeMode == RecognitionMode.SONG,
                     onClick = { onSelectMode(RecognitionMode.SONG) },
                     modifier = Modifier.weight(1f),
                 )
                 ModePill(
-                    label = "Sing / Lyrics",
+                    label = "Screen / BT",
+                    selected = activeMode == RecognitionMode.SCREEN,
+                    onClick = { onSelectMode(RecognitionMode.SCREEN) },
+                    modifier = Modifier.weight(1.25f),
+                )
+                ModePill(
+                    label = "Lyrics",
                     selected = activeMode == RecognitionMode.LYRICS,
                     onClick = { onSelectMode(RecognitionMode.LYRICS) },
                     modifier = Modifier.weight(1f),
                 )
                 ModePill(
-                    label = "Hum a Tune",
+                    label = "Hum",
                     selected = activeMode == RecognitionMode.HUM,
                     onClick = { onSelectMode(RecognitionMode.HUM) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(0.9f),
                 )
+            }
+
+            if (activeMode == RecognitionMode.SCREEN) {
+                ScreenAudioModeContent(
+                    screenState = screenState,
+                    isScreenRunning = isScreenRunning,
+                    onStartOrDetectAgain = onStartScreenAudio,
+                    onStop = onStopScreenAudio,
+                    onPlay = onPlay,
+                    onSearch = onSearch,
+                    onDismiss = onDismiss,
+                )
+                Spacer(Modifier.height(4.dp))
+                return@Column
             }
 
             when (state) {
@@ -539,7 +632,8 @@ private fun RecognitionSheet(
                             TextButton(onClick = onDismiss) { Text(stringResource(R.string.recognize_cancel)) }
                         }
 
-                        RecognitionMode.SONG -> {
+                        RecognitionMode.SONG,
+                        RecognitionMode.SCREEN -> {
                             Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
                                 Text("Start Listening")
                             }
@@ -548,6 +642,165 @@ private fun RecognitionSheet(
                 }
             }
             Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun ScreenAudioModeContent(
+    screenState: com.lastwave.app.data.recognition.ScreenRecognitionState,
+    isScreenRunning: Boolean,
+    onStartOrDetectAgain: () -> Unit,
+    onStop: () -> Unit,
+    onPlay: (RecognizedSong) -> Unit,
+    onSearch: (RecognizedSong) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    when (screenState) {
+        is com.lastwave.app.data.recognition.ScreenRecognitionState.WaitingForAudio -> {
+            LivePulsingMic(audioLevel = 0.25f)
+            Text(
+                text = "Waiting for screen / Bluetooth audio…",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "Switch back to TikTok, Reels, Shorts, or any app playing audio — works even over Bluetooth headphones! Onyx will pop up a notification as soon as it finds the song.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Stop Listening")
+            }
+        }
+        is com.lastwave.app.data.recognition.ScreenRecognitionState.Listening -> {
+            LivePulsingMic(audioLevel = screenState.audioLevel)
+            Text(
+                text = if (screenState.elapsedSec >= 2.8f) "Matching screen audio…" else "Capturing internal audio…",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Bluetooth / screen stream (${"%.1f".format(screenState.elapsedSec)}s)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Stop")
+            }
+        }
+        is com.lastwave.app.data.recognition.ScreenRecognitionState.Identifying -> {
+            LivePulsingMic(audioLevel = 0.55f)
+            Text(
+                text = screenState.hint,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        is com.lastwave.app.data.recognition.ScreenRecognitionState.Found -> {
+            val song = screenState.song
+            if (song.coverUrl != null) {
+                AsyncImage(
+                    model = song.coverUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(116.dp)
+                        .clip(RoundedCornerShape(18.dp)),
+                )
+            }
+            Text(
+                text = song.title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = song.artist,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(onClick = { onPlay(song) }, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Play")
+                }
+                OutlinedButton(onClick = { onSearch(song) }, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Search")
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(onClick = onStartOrDetectAgain, modifier = Modifier.weight(1f)) {
+                    Text("Detect Again")
+                }
+                if (isScreenRunning) {
+                    TextButton(onClick = onStop, modifier = Modifier.weight(1f)) {
+                        Text("Stop")
+                    }
+                }
+            }
+        }
+        is com.lastwave.app.data.recognition.ScreenRecognitionState.Failed -> {
+            Text(
+                text = screenState.message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Button(onClick = onStartOrDetectAgain, modifier = Modifier.fillMaxWidth()) {
+                Text(if (isScreenRunning) "Detect Again" else "Start Screen / Bluetooth Detection")
+            }
+            if (isScreenRunning) {
+                TextButton(onClick = onStop) { Text("Stop Screen Listener") }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+        com.lastwave.app.data.recognition.ScreenRecognitionState.Idle -> {
+            Icon(
+                imageVector = Icons.Filled.Headphones,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(48.dp),
+            )
+            Text(
+                text = "Identify Screen & Bluetooth Audio",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "Detects songs playing in TikTok, Instagram Reels, YouTube Shorts, or any app on your screen — even when audio only plays through your Bluetooth headphones.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Button(onClick = onStartOrDetectAgain, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (isScreenRunning) "Detect Screen Audio Now" else "Start Screen Audio Detector")
+            }
+            if (isScreenRunning) {
+                TextButton(onClick = onStop) { Text("Stop Background Listener") }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
         }
     }
 }

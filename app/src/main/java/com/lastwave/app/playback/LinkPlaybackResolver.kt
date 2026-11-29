@@ -7,6 +7,7 @@ import com.lastwave.app.data.generate.isLocalAudioPath
 import com.lastwave.app.data.localmusic.LocalMusicLibrary
 import com.lastwave.app.data.music.InnerTubeMusicApi
 import com.lastwave.app.data.music.YouTubeMusicTrack
+import com.lastwave.app.data.playlist.SpotifyPlaylistImporter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +29,7 @@ class LinkPlaybackResolver @Inject constructor(
     private val innerTube: InnerTubeMusicApi,
     private val http: OkHttpClient,
     private val localMusicLibrary: LocalMusicLibrary,
+    private val spotifyPlaylistImporter: SpotifyPlaylistImporter,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
@@ -167,37 +169,69 @@ class LinkPlaybackResolver @Inject constructor(
     }
 
     private suspend fun resolveSpotify(url: String) {
-        // Fetch metadata via Spotify's public oEmbed service
-        val oembedUrl = "https://open.spotify.com/oembed?url=${Uri.encode(url)}"
-        val request = Request.Builder()
-            .url(oembedUrl)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            .build()
+        // 0. If this is a Spotify playlist link, resolve and play the playlist directly
+        if (url.contains("/playlist/")) {
+            val playlist = runCatching { spotifyPlaylistImporter.fetchPlaylist(url) }.getOrNull()
+            if (playlist != null && playlist.rows.isNotEmpty()) {
+                val playableList = playlist.rows.map { row ->
+                    PlayableTrack(
+                        title = row.title,
+                        artist = row.artist.ifBlank { "Spotify" },
+                        album = row.album,
+                        artworkUrl = row.artworkUrl ?: playlist.artworkUrl,
+                        durationMs = row.durationMs,
+                        isrc = row.isrc,
+                        spotifyId = row.spotifyId,
+                        previewUrl = row.previewUrl,
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    musicPlayer.playQueue(playableList, startIndex = 0, sourceLabel = playlist.title)
+                }
+                return
+            }
+        }
 
-        val response = runCatching { http.newCall(request).execute() }.getOrNull()
-        // use{} guarantees the connection returns to the pool even when the
-        // body is abandoned; without it a failed parse leaked the socket.
-        val jsonString = response?.use { it.body?.string().orEmpty() } ?: ""
+        // 1. Prefer full Spotify Web API track metadata (gives exact duration, ISRC, previewUrl)
+        val fullTrack = runCatching { spotifyPlaylistImporter.fetchTrackMetadata(url) }.getOrNull()
+        var title = fullTrack?.title.orEmpty()
+        var artist = fullTrack?.artist.orEmpty()
+        var album = fullTrack?.album
+        var artworkUrl: String? = fullTrack?.artworkUrl
+        val expectedDurationMs = fullTrack?.durationMs
+        val isrc = fullTrack?.isrc
+        val spotifyId = fullTrack?.spotifyId
+        val previewUrl = fullTrack?.previewUrl
 
-        var title = ""
-        var artist = ""
-        var artworkUrl: String? = null
+        // 2. Fall back to Spotify's public oEmbed service if unauthenticated or unavailable
+        if (title.isBlank()) {
+            val oembedUrl = "https://open.spotify.com/oembed?url=${Uri.encode(url)}"
+            val request = Request.Builder()
+                .url(oembedUrl)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .build()
 
-        if (jsonString.isNotBlank()) {
-            runCatching {
-                val obj = json.parseToJsonElement(jsonString).jsonObject
-                val rawTitle = obj["title"]?.jsonPrimitive?.content.orEmpty()
-                artworkUrl = obj["thumbnail_url"]?.jsonPrimitive?.content
+            val response = runCatching { http.newCall(request).execute() }.getOrNull()
+            // use{} guarantees the connection returns to the pool even when the
+            // body is abandoned; without it a failed parse leaked the socket.
+            val jsonString = response?.use { it.body?.string().orEmpty() } ?: ""
 
-                if (rawTitle.contains(" - ")) {
-                    title = rawTitle.substringBefore(" - ").trim()
-                    artist = rawTitle.substringAfter(" - ").trim()
-                } else if (rawTitle.contains(" by ")) {
-                    title = rawTitle.substringBefore(" by ").trim()
-                    artist = rawTitle.substringAfter(" by ").trim()
-                } else {
-                    title = rawTitle
-                    artist = obj["author_name"]?.jsonPrimitive?.content.orEmpty()
+            if (jsonString.isNotBlank()) {
+                runCatching {
+                    val obj = json.parseToJsonElement(jsonString).jsonObject
+                    val rawTitle = obj["title"]?.jsonPrimitive?.content.orEmpty()
+                    artworkUrl = artworkUrl ?: obj["thumbnail_url"]?.jsonPrimitive?.content
+
+                    if (rawTitle.contains(" - ")) {
+                        title = rawTitle.substringBefore(" - ").trim()
+                        artist = rawTitle.substringAfter(" - ").trim()
+                    } else if (rawTitle.contains(" by ")) {
+                        title = rawTitle.substringBefore(" by ").trim()
+                        artist = rawTitle.substringAfter(" by ").trim()
+                    } else {
+                        title = rawTitle
+                        artist = obj["author_name"]?.jsonPrimitive?.content.orEmpty()
+                    }
                 }
             }
         }
@@ -206,22 +240,36 @@ class LinkPlaybackResolver @Inject constructor(
             title = url.substringAfterLast('/').substringBefore('?')
         }
 
-        // Match the song with exact high quality audio
-        val match = runCatching { innerTube.findBestMatch(title, artist) }.getOrNull()
+        // Match the song with exact high quality audio, honoring Spotify's exact duration
+        val match = runCatching {
+            innerTube.findBestMatch(
+                title = title,
+                artist = artist,
+                expectedDurationMs = expectedDurationMs,
+            )
+        }.getOrNull()
         val playable = if (match != null) {
             PlayableTrack(
                 title = title.ifBlank { match.title },
                 artist = artist.ifBlank { match.artist },
-                album = match.album,
+                album = album ?: match.album,
                 artworkUrl = artworkUrl ?: match.artworkUrl,
                 videoId = match.videoId,
-                durationMs = match.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                durationMs = expectedDurationMs ?: match.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                isrc = isrc,
+                spotifyId = spotifyId,
+                previewUrl = previewUrl,
             )
         } else {
             PlayableTrack(
                 title = title,
                 artist = artist.ifBlank { "Spotify" },
+                album = album,
                 artworkUrl = artworkUrl,
+                durationMs = expectedDurationMs,
+                isrc = isrc,
+                spotifyId = spotifyId,
+                previewUrl = previewUrl,
             )
         }
 

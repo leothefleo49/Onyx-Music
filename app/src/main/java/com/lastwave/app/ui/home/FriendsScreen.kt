@@ -105,6 +105,16 @@ fun FriendsScreen(
         friendsViewModel.onContactsPermissionResult(granted)
     }
 
+    // Re-check Contacts permission on resume so granting it in Android Settings hides the inline button immediately.
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        friendsViewModel.onContactsPermissionResult(granted)
+        onPauseOrDispose { }
+    }
+
     fun copyText(label: String, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))

@@ -169,9 +169,12 @@ data class PlayableTrack(
     val playbackMimeType: String? = null,
     val durationMs: Long? = null,
     val mediaType: MediaType = MediaType.SONG,
-    /** Podcast show id (MPSPPLâ€¦) when this entry is a podcast episode. */
+    /** Podcast show id (MPSPPL…) when this entry is a podcast episode. */
     val showId: String? = null,
     val trackNumber: Int? = null,
+    val isrc: String? = null,
+    val spotifyId: String? = null,
+    val previewUrl: String? = null,
 )
 
 @Serializable

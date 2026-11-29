@@ -95,6 +95,8 @@ object SpotifyTrackNormalizer {
     private val ARTIST_CHANNEL_NOISE_REGEX = Regex(
         """(?i)(?:\s*-\s*topic$|\s*vevo$|\s+official$|\s+music$)""",
     )
+    private val CAMEL_SPLIT_REGEX = Regex("""([a-z])([A-Z])""")
+    private val APOSTROPHE_REGEX = Regex("""['’`´]""")
     private val ARTIST_SPLIT_REGEX = Regex(
         """(?i)\s*(?:,|&|\+|/|;|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\band\b|\bx\b|×)\s*""",
     )
@@ -140,7 +142,8 @@ object SpotifyTrackNormalizer {
     }
 
     fun extractSpotifyUri(track: PlayableTrack): String? =
-        extractSpotifyUri(track.internalTrackId)
+        extractSpotifyUri(track.spotifyId)
+            ?: extractSpotifyUri(track.internalTrackId)
             ?: extractSpotifyUri(track.playbackUrl)
             ?: extractSpotifyUri(track.videoId)
 
@@ -154,7 +157,8 @@ object SpotifyTrackNormalizer {
     }
 
     fun extractIsrc(track: PlayableTrack): String? =
-        extractIsrc(track.internalTrackId)
+        extractIsrc(track.isrc)
+            ?: extractIsrc(track.internalTrackId)
 
     fun stripDiacritics(input: String): String {
         val decomposed = Normalizer.normalize(input, Normalizer.Form.NFKD)
@@ -163,15 +167,21 @@ object SpotifyTrackNormalizer {
 
     fun normalizeComparable(input: String): String =
         stripDiacritics(input)
+            .replace(APOSTROPHE_REGEX, "")
             .lowercase(Locale.US)
             .replace(NON_ALNUM_REGEX, " ")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
 
-    fun cleanArtistString(rawArtist: String): String =
-        rawArtist.trim()
-            .replace(ARTIST_CHANNEL_NOISE_REGEX, "")
-            .trim()
+    fun cleanArtistString(rawArtist: String): String {
+        val trimmed = rawArtist.trim()
+        val hadVevoSuffix = trimmed.endsWith("VEVO", ignoreCase = true)
+        var cleaned = trimmed.replace(ARTIST_CHANNEL_NOISE_REGEX, "").trim()
+        if (hadVevoSuffix && !cleaned.contains(' ')) {
+            cleaned = CAMEL_SPLIT_REGEX.replace(cleaned, "$1 $2").trim()
+        }
+        return cleaned
+    }
 
     fun splitArtists(rawArtist: String): List<String> =
         cleanArtistString(rawArtist)
@@ -247,6 +257,28 @@ object SpotifyTrackNormalizer {
         val t = q.normalizedTitle.ifBlank { normalizeComparable(title) }
         val a = normalizeComparable(q.primaryArtist).ifBlank { normalizeComparable(artist) }
         return "$t|$a"
+    }
+
+    /**
+     * Returns all normalized keys for cross-service matching: primary-artist key plus
+     * every distinct collaborator and sorted multi-artist combo so collaborator ordering
+     * differences between Spotify, YouTube Music, and Last.fm still match reliably.
+     */
+    fun canonicalTrackKeys(title: String, artist: String): Set<String> {
+        val q = normalizeQuery(title, artist)
+        val t = q.normalizedTitle.ifBlank { normalizeComparable(title) }
+        if (t.isBlank()) return emptySet()
+        val out = LinkedHashSet<String>()
+        val primary = normalizeComparable(q.primaryArtist).ifBlank { normalizeComparable(artist) }
+        if (primary.isNotBlank()) out += "$t|$primary"
+        val normArtists = q.allArtists.map(::normalizeComparable).filter { it.isNotBlank() }.distinct()
+        if (normArtists.size > 1) {
+            out += "$t|${normArtists.sorted().joinToString(",")}"
+            for (art in normArtists) {
+                out += "$t|$art"
+            }
+        }
+        return out
     }
 
     fun canonicalTrackKey(track: PlayableTrack): String =

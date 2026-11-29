@@ -476,6 +476,7 @@ fun PlaylistDetailScreen(
                                 if (isThisPlaylistPlaying) {
                                     musicPlayer.toggleShuffle()
                                 } else if (displayTracks.isNotEmpty()) {
+                                    viewModel.markPlaylistPlayed(playlist)
                                     val playableTracks = displayTracks.map(GeneratedTrack::toPlayableTrack)
                                     val randomIndex = playableTracks.indices.random()
                                     musicPlayer.playQueue(
@@ -516,6 +517,7 @@ fun PlaylistDetailScreen(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                                 if (displayTracks.isNotEmpty()) {
+                                    viewModel.markPlaylistPlayed(playlist)
                                     musicPlayer.playQueue(
                                         displayTracks.map(GeneratedTrack::toPlayableTrack),
                                         startIndex = 0,
@@ -809,6 +811,7 @@ fun PlaylistDetailScreen(
                                 // an OOB startIndex crashed playback at the edge.
                                 val safeIndex = index.coerceIn(displayTracks.indices)
                                 runCatching {
+                                    viewModel.markPlaylistPlayed(playlist)
                                     musicPlayer.playQueue(
                                         displayTracks.map(GeneratedTrack::toPlayableTrack),
                                         startIndex = safeIndex,

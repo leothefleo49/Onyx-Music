@@ -148,6 +148,40 @@ private enum class PlaylistFilter(val label: String) {
     PINNED("Pinned"),
 }
 
+private sealed interface LibraryCardItem {
+    val stableKey: String
+    val sortTitle: String
+    val isPinned: Boolean
+    val isUnifiedLiked: Boolean
+    val recencyMs: Long
+    val createdMs: Long
+    val trackCount: Int
+
+    data class Saved(
+        val playlist: SavedPlaylist,
+        override val recencyMs: Long,
+    ) : LibraryCardItem {
+        override val stableKey: String = "pl_${playlist.id}_${playlist.remotePlaylistId ?: "local"}"
+        override val sortTitle: String = playlist.title.lowercase()
+        override val isPinned: Boolean = playlist.isPinned
+        override val isUnifiedLiked: Boolean = playlist.mode == LIKED_SONGS_MODE
+        override val createdMs: Long = playlist.createdAtMillis
+        override val trackCount: Int = playlist.remoteTrackCount ?: playlist.tracks.size
+    }
+
+    data class Spotify(
+        val playlist: com.lastwave.app.data.playlist.SpotifyUserPlaylist,
+        override val recencyMs: Long,
+    ) : LibraryCardItem {
+        override val stableKey: String = "sp_${playlist.id}"
+        override val sortTitle: String = playlist.name.lowercase()
+        override val isPinned: Boolean = playlist.id == "liked"
+        override val isUnifiedLiked: Boolean = false
+        override val createdMs: Long = 0L
+        override val trackCount: Int = playlist.trackCount ?: 0
+    }
+}
+
 private fun connectedShape(index: Int, count: Int): RoundedCornerShape {
     val outer = 24.dp
     val inner = 6.dp
@@ -428,13 +462,19 @@ fun PlaylistScreen(
                     .filter { it.mode != LOCAL_SONGS_MODE && it.matchesPlaylistSearch(searchQuery) }
                     .filter { pl ->
                         when (selectedFilter) {
-                            PlaylistFilter.ALL -> true
+                            PlaylistFilter.ALL -> {
+                                // Hide duplicate YTM "Liked Yt Song" in ALL since Onyx's unified
+                                // Liked Songs card merges Onyx + Spotify + YT Music + Local likes.
+                                val isYtLiked = pl.remotePlaylistId?.let {
+                                    com.lastwave.app.data.playlist.PlaylistImportManager.isYtLikedId(it)
+                                } == true
+                                !isYtLiked
+                            }
                             PlaylistFilter.GENERATED -> pl.mode == "discover" || pl.mode == "generate" || pl.mode == "recommendations" || pl.mode == "mix"
                             PlaylistFilter.YTMUSIC -> pl.isYouTubeOnly || pl.remotePlaylistId != null
                             PlaylistFilter.SPOTIFY -> false
                             PlaylistFilter.IMPORTED -> pl.mode == "imported" || pl.mode == "custom"
                             PlaylistFilter.PINNED -> pl.isPinned
-                            else -> true
                         }
                     }
             }
@@ -442,16 +482,68 @@ fun PlaylistScreen(
             val filteredSpotifyPlaylists = remember(state.spotifyPlaylists, searchQuery, selectedFilter) {
                 if (selectedFilter != PlaylistFilter.ALL && selectedFilter != PlaylistFilter.SPOTIFY) {
                     emptyList()
-                } else if (searchQuery.isBlank()) {
-                    state.spotifyPlaylists
                 } else {
-                    state.spotifyPlaylists.filter {
-                        it.name.contains(searchQuery, ignoreCase = true)
-                    }
+                    state.spotifyPlaylists
+                        .filter { pl ->
+                            // In ALL, Spotify Liked Songs are already unified inside Onyx's single
+                            // Liked Songs card; keep the Spotify-only card under the Spotify filter.
+                            if (selectedFilter == PlaylistFilter.ALL && pl.id == "liked") false
+                            else searchQuery.isBlank() || pl.name.contains(searchQuery, ignoreCase = true)
+                        }
                 }
             }
 
             val effectiveSpotify = if (state.isSpotifySyncEnabled) filteredSpotifyPlaylists else emptyList()
+
+            val unifiedItems = remember(
+                filteredPlaylists,
+                effectiveSpotify,
+                state.sortMode,
+                state.lastPlayedByKey,
+            ) {
+                val recency = state.lastPlayedByKey
+                val savedItems = filteredPlaylists.map { pl ->
+                    val key = if (pl.remotePlaylistId != null) {
+                        com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(pl.remotePlaylistId)
+                    } else {
+                        com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(pl.id)
+                    }
+                    val lastPlayed = maxOf(
+                        recency[key] ?: 0L,
+                        recency[com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(pl.title)] ?: 0L,
+                        pl.createdAtMillis,
+                    )
+                    LibraryCardItem.Saved(pl, recencyMs = lastPlayed)
+                }
+                val spotifyItems = effectiveSpotify.map { pl ->
+                    val key = com.lastwave.app.data.playlist.PlaylistRecencyStore.spotifyKey(pl.id)
+                    val lastPlayed = maxOf(
+                        recency[key] ?: 0L,
+                        recency[com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(pl.name)] ?: 0L,
+                    )
+                    LibraryCardItem.Spotify(pl, recencyMs = lastPlayed)
+                }
+                val combined = savedItems + spotifyItems
+                combined.sortedWith(
+                    when (state.sortMode) {
+                        PlaylistSortMode.DATE_DESC -> compareByDescending<LibraryCardItem> { it.isUnifiedLiked && it.isPinned }
+                            .thenByDescending { it.isPinned }
+                            .thenByDescending { it.recencyMs }
+                            .thenBy { it.sortTitle }
+                        PlaylistSortMode.DATE_ASC -> compareByDescending<LibraryCardItem> { it.isUnifiedLiked && it.isPinned }
+                            .thenByDescending { it.isPinned }
+                            .thenBy { it.createdMs }
+                            .thenBy { it.sortTitle }
+                        PlaylistSortMode.NAME -> compareByDescending<LibraryCardItem> { it.isUnifiedLiked && it.isPinned }
+                            .thenByDescending { it.isPinned }
+                            .thenBy { it.sortTitle }
+                        PlaylistSortMode.TRACK_COUNT -> compareByDescending<LibraryCardItem> { it.isUnifiedLiked && it.isPinned }
+                            .thenByDescending { it.isPinned }
+                            .thenByDescending { it.trackCount }
+                            .thenBy { it.sortTitle }
+                    },
+                )
+            }
             val downloadedCount by viewModel.downloadedCount.collectAsStateWithLifecycle()
             // Downloads lives here now (it left the Home/Stats headers): always
             // shown, except while a search for something else is typed.
@@ -545,72 +637,87 @@ fun PlaylistScreen(
                             }
                         }
 
-                        val groupedPlaylistCount = effectiveSpotify.size + filteredPlaylists.size
-
-                        if (effectiveSpotify.isNotEmpty()) {
-                            itemsIndexed(
-                                items = effectiveSpotify,
-                                key = { _, pl -> "sp_${pl.id}" },
-                            ) { index, pl ->
-                                Box(Modifier.animateItem()) {
-                                    SpotifyPlaylistCard(
-                                        playlist = pl,
-                                        position = com.lastwave.app.ui.common.groupPositionFor(index, groupedPlaylistCount),
-                                        onClick = {
-                                            val routeId = if (pl.id == "liked") "sp_liked" else "sp_${pl.id}"
-                                            onOpenFeedPlaylist(routeId)
-                                        },
-                                    )
-                                }
-                            }
-                        }
+                        val groupedPlaylistCount = unifiedItems.size
 
                         itemsIndexed(
-                            items = filteredPlaylists,
-                            key = { _, playlist -> "pl_${playlist.id}_${playlist.remotePlaylistId ?: "local"}" },
-                        ) { index, playlist ->
-                            val isNewest = playlist.id == state.newestId
-                            val globalIndex = effectiveSpotify.size + index
+                            items = unifiedItems,
+                            key = { _, item -> item.stableKey },
+                        ) { index, item ->
+                            val position = com.lastwave.app.ui.common.groupPositionFor(index, groupedPlaylistCount)
                             Box(Modifier.animateItem()) {
-                                PlaylistCard(
-                                    playlist = playlist,
-                                    isNewest = isNewest,
-                                    position = com.lastwave.app.ui.common.groupPositionFor(globalIndex, groupedPlaylistCount),
-                                    isRegenerating = state.regeneratingId == playlist.id,
-                                    currentTrack = playbackState.current,
-                                    isPlaying = playbackState.isPlaying,
-                                    playbackSource = playbackState.sourceLabel,
-                                    onClick = {
-                                        if (selectedPlaylists.isNotEmpty()) {
-                                            selectedPlaylists = if (selectedPlaylists.contains(playlist.id)) selectedPlaylists - playlist.id else selectedPlaylists + playlist.id
-                                        } else {
-                                            onOpenPlaylist(playlist.id)
-                                        }
-                                    },
-                                    onExport = { viewModel.openExportSheet(playlist.id) },
-                                    onRename = { viewModel.requestRename(playlist.id) },
-                                    onEditCover = { coverEditorPlaylistId = playlist.id },
-                                    onTogglePin = { viewModel.togglePinned(playlist.id) },
-                                    onDownload = { viewModel.downloadPlaylist(playlist.id) },
-                                    onRegenerate = {
-                                        viewModel.regenerate(playlist.id) { newId ->
-                                            onOpenPlaylist(newId)
-                                        }
-                                    },
-                                    onDelete = { viewModel.requestDelete(playlist.id) },
-                                    onMakeLocal = { viewModel.makeLocal(playlist.id) },
-                                    onPlay = {
-                                        musicPlayer.playQueue(
-                                            playlist.tracks.map(GeneratedTrack::toPlayableTrack),
-                                            startIndex = 0,
-                                            sourceLabel = playlist.title,
+                                when (item) {
+                                    is LibraryCardItem.Spotify -> {
+                                        val pl = item.playlist
+                                        val spKey = com.lastwave.app.data.playlist.PlaylistRecencyStore.spotifyKey(pl.id)
+                                        val isActiveSp = state.activePlaylistKey == spKey ||
+                                            (state.activePlaylistKey == null && playbackState.sourceLabel.equals(pl.name, ignoreCase = true))
+                                        SpotifyPlaylistCard(
+                                            playlist = pl,
+                                            position = position,
+                                            isPlaying = playbackState.isPlaying,
+                                            playbackSource = playbackState.sourceLabel,
+                                            isActivePlaylist = isActiveSp,
+                                            onClick = {
+                                                val routeId = if (pl.id == "liked") "sp_liked" else "sp_${pl.id}"
+                                                onOpenFeedPlaylist(routeId)
+                                            },
                                         )
-                                    },
-                                    isSelected = selectedPlaylists.contains(playlist.id),
-                                    onLongClick = {
-                                        selectedPlaylists = if (selectedPlaylists.contains(playlist.id)) selectedPlaylists - playlist.id else selectedPlaylists + playlist.id
-                                    },
-                                )
+                                    }
+                                    is LibraryCardItem.Saved -> {
+                                        val playlist = item.playlist
+                                        val isNewest = playlist.id == state.newestId
+                                        val plKey = if (playlist.remotePlaylistId != null) {
+                                            com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(playlist.remotePlaylistId)
+                                        } else {
+                                            com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(playlist.id)
+                                        }
+                                        val isActiveSaved = when {
+                                            state.activePlaylistKey != null -> state.activePlaylistKey == plKey
+                                            else -> playbackState.sourceLabel == playlist.title
+                                        }
+                                        PlaylistCard(
+                                            playlist = playlist,
+                                            isNewest = isNewest,
+                                            position = position,
+                                            isRegenerating = state.regeneratingId == playlist.id,
+                                            currentTrack = playbackState.current,
+                                            isPlaying = playbackState.isPlaying,
+                                            playbackSource = playbackState.sourceLabel,
+                                            isActivePlaylist = isActiveSaved,
+                                            onClick = {
+                                                if (selectedPlaylists.isNotEmpty()) {
+                                                    selectedPlaylists = if (selectedPlaylists.contains(playlist.id)) selectedPlaylists - playlist.id else selectedPlaylists + playlist.id
+                                                } else {
+                                                    onOpenPlaylist(playlist.id)
+                                                }
+                                            },
+                                            onExport = { viewModel.openExportSheet(playlist.id) },
+                                            onRename = { viewModel.requestRename(playlist.id) },
+                                            onEditCover = { coverEditorPlaylistId = playlist.id },
+                                            onTogglePin = { viewModel.togglePinned(playlist.id) },
+                                            onDownload = { viewModel.downloadPlaylist(playlist.id) },
+                                            onRegenerate = {
+                                                viewModel.regenerate(playlist.id) { newId ->
+                                                    onOpenPlaylist(newId)
+                                                }
+                                            },
+                                            onDelete = { viewModel.requestDelete(playlist.id) },
+                                            onMakeLocal = { viewModel.makeLocal(playlist.id) },
+                                            onPlay = {
+                                                viewModel.markPlaylistPlayed(playlist)
+                                                musicPlayer.playQueue(
+                                                    playlist.tracks.map(GeneratedTrack::toPlayableTrack),
+                                                    startIndex = 0,
+                                                    sourceLabel = playlist.title,
+                                                )
+                                            },
+                                            isSelected = selectedPlaylists.contains(playlist.id),
+                                            onLongClick = {
+                                                selectedPlaylists = if (selectedPlaylists.contains(playlist.id)) selectedPlaylists - playlist.id else selectedPlaylists + playlist.id
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

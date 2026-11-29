@@ -954,8 +954,17 @@ class ScrobbleSyncEngine @Inject constructor(
     suspend fun importFromStream(
         inputStream: InputStream,
         fileNameHint: String? = null,
+        onProgress: ((String) -> Unit)? = null,
     ): ScrobbleImportExport.ImportResult = withContext(Dispatchers.IO) {
-        val parsed = ScrobbleImportExport.importFromStream(inputStream, fileNameHint)
+        val parsed = ScrobbleImportExport.importFromStream(inputStream, fileNameHint, onProgress)
+        importScrobbleEvents(parsed.events, parsed.formatDetected, parsed.skippedCount)
+    }
+
+    suspend fun importFromZipChannel(
+        channel: java.nio.channels.SeekableByteChannel,
+        onProgress: ((String) -> Unit)? = null,
+    ): ScrobbleImportExport.ImportResult = withContext(Dispatchers.IO) {
+        val parsed = ScrobbleImportExport.importFromZipChannel(channel, onProgress)
         importScrobbleEvents(parsed.events, parsed.formatDetected, parsed.skippedCount)
     }
 

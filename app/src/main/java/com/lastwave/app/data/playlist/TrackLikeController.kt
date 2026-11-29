@@ -53,13 +53,14 @@ class TrackLikeController @Inject constructor(
             localOfflineRepository.likedUrls.value.map { "local:$it" },
     )
 
-    fun isLiked(track: PlayableTrack, likedKeys: Set<String> = likedTrackKeys.value): Boolean =
-        if (isDeviceLocalTrack(track)) {
-            val norm = LocalAudioFormats.importedPathOrNull(track.playbackUrl) ?: return false
-            localOfflineRepository.isLiked(norm) || "local:$norm" in likedKeys
-        } else {
-            track.toGeneratedTrack().isLikedIn(likedKeys)
+    fun isLiked(track: PlayableTrack, likedKeys: Set<String> = likedTrackKeys.value): Boolean {
+        if (!track.spotifyId.isNullOrBlank() && "sp:${track.spotifyId}" in likedKeys) return true
+        val localNorm = deviceLocalUrl(track)
+        if (localNorm != null && (localOfflineRepository.isLiked(localNorm) || "local:$localNorm" in likedKeys)) {
+            return true
         }
+        return track.toGeneratedTrack().isLikedIn(likedKeys)
+    }
 
     /** Flips the heart across Onyx, YouTube Music, and Spotify. */
     suspend fun toggle(track: PlayableTrack): Boolean {
@@ -70,7 +71,7 @@ class TrackLikeController @Inject constructor(
         val currentlyLiked = isLiked(track)
         val desired = !currentlyLiked
         val result = likedSongsManager.setLiked(track.toGeneratedTrack(), desired)
-        spotifyLikedSongsSync.onLocalLikeChanged(track.title, track.artist, result)
+        spotifyLikedSongsSync.onLocalLikeChanged(track, result)
         return result
     }
 
@@ -82,7 +83,7 @@ class TrackLikeController @Inject constructor(
             return true
         }
         val result = likedSongsManager.like(track.toGeneratedTrack())
-        spotifyLikedSongsSync.onLocalLikeChanged(track.title, track.artist, true)
+        spotifyLikedSongsSync.onLocalLikeChanged(track, true)
         return result
     }
 
@@ -94,7 +95,7 @@ class TrackLikeController @Inject constructor(
             return liked
         }
         val result = likedSongsManager.setLiked(track.toGeneratedTrack(), liked)
-        spotifyLikedSongsSync.onLocalLikeChanged(track.title, track.artist, result)
+        spotifyLikedSongsSync.onLocalLikeChanged(track, result)
         return result
     }
 

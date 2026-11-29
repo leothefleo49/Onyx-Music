@@ -360,6 +360,9 @@ class PlayerViewModel @Inject constructor(
     private val previewQueueRepository: com.lastwave.app.data.queue.PreviewQueueRepository,
     private val trackOverridesRepository: com.lastwave.app.data.local.TrackOverridesRepository,
     private val autoMixPreferences: com.lastwave.app.playback.automix.api.AutoMixPreferences,
+    private val spotifyLikedSongsSync: com.lastwave.app.data.spotify.SpotifyLikedSongsSync,
+    private val spotifyPlaylistWriter: com.lastwave.app.data.spotify.SpotifyPlaylistWriter,
+    private val playlistRecencyStore: com.lastwave.app.data.playlist.PlaylistRecencyStore,
 ) : ViewModel() {
     val navEvents = navigator.events
     val state = player.state
@@ -612,6 +615,11 @@ class PlayerViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            spotifyLikedSongsSync.livePlaylists.collect {
+                if (customPlaylistsLoaded) refreshCustomPlaylists()
+            }
+        }
+        viewModelScope.launch {
             combine(
                 player.chromeState.map { it.current }.distinctUntilChanged(),
                 settingsPreferences.settings.map { it.wordByWordLyrics }.distinctUntilChanged(),
@@ -694,18 +702,45 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
+    fun isTrackLiked(track: PlayableTrack, likedKeys: Set<String> = likedTrackKeys.value): Boolean =
+        trackLikeController.isLiked(track, likedKeys)
+
+    private fun spotifySyntheticId(spotifyPlaylistId: String): Long {
+        val rawHash = (spotifyPlaylistId.hashCode().toLong() and 0x7FFFFFFFL)
+        return -(4_000_000_000L + rawHash)
+    }
+
     private suspend fun refreshCustomPlaylists() {
         try {
             val local = playlistRepository.getAll()
                 .filter { it.mode == "custom" || it.mode == LIKED_SONGS_MODE }
                 .sortedByDescending { it.mode == LIKED_SONGS_MODE }
-            val remote = ytMusicLibraryManager.playlists.value.filterNot { r ->
-                local.any { l ->
-                    (l.remotePlaylistId != null && l.remotePlaylistId == r.remotePlaylistId) ||
-                    l.title.equals(r.title, ignoreCase = true)
+            val spotifyRemote = spotifyLikedSongsSync.livePlaylists.value
+                .filter { it.id != "liked" && it.id.isNotBlank() }
+                .map { sp ->
+                    SavedPlaylist(
+                        id = spotifySyntheticId(sp.id),
+                        title = sp.name,
+                        subtitle = "Spotify",
+                        mode = "spotify_remote",
+                        tracks = emptyList(),
+                        createdAtMillis = 0L,
+                        remotePlaylistId = "sp:${sp.id}",
+                        remoteArtworkUrl = sp.artworkUrl,
+                        remoteTrackCount = sp.trackCount,
+                    )
                 }
+            val spotifyTitles = spotifyRemote.mapTo(mutableSetOf()) { it.title.trim().lowercase() }
+            val filteredLocal = local.filterNot { l ->
+                l.mode != LIKED_SONGS_MODE && l.title.trim().lowercase() in spotifyTitles
             }
-            _customPlaylists.value = (local + remote).distinctBy { it.id }
+            val remote = ytMusicLibraryManager.playlists.value.filterNot { r ->
+                filteredLocal.any { l ->
+                    (l.remotePlaylistId != null && l.remotePlaylistId == r.remotePlaylistId) ||
+                        l.title.equals(r.title, ignoreCase = true)
+                } || r.title.trim().lowercase() in spotifyTitles
+            }
+            _customPlaylists.value = (filteredLocal + spotifyRemote + remote).distinctBy { it.id }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -944,32 +979,75 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val generatedTrack = track.toGeneratedTrack()
-                var remoteChanged = false
+                val byId = _customPlaylists.value.associateBy { it.id }
+                var ytRemoteChanged = false
+                var spotifyAdded = false
+                var lastSpotifyError: String? = null
                 var anyAdded = false
                 playlistIds.forEach { playlistId ->
                     val allowDuplicate = playlistId in duplicatePlaylistIds
+                    val target = byId[playlistId]
+                    val remoteId = target?.remotePlaylistId
                     try {
-                        if (playlistId < 0L) {
-                            val added = ytMusicLibraryManager.addTrack(playlistId, generatedTrack, allowDuplicate)
-                            remoteChanged = remoteChanged || added
-                            anyAdded = anyAdded || added
-                        } else {
-                            val res = playlistRepository.addTrack(
-                                id = playlistId,
-                                track = generatedTrack,
-                                allowDuplicate = allowDuplicate,
-                            )
-                            anyAdded = res != null || anyAdded
+                        when {
+                            remoteId?.startsWith("sp:") == true -> {
+                                val spId = remoteId.removePrefix("sp:")
+                                val res = spotifyPlaylistWriter.addTrackToPlaylist(
+                                    playlistId = spId,
+                                    track = track,
+                                    playlistTitle = target.title,
+                                )
+                                if (res.success) {
+                                    spotifyAdded = true
+                                    anyAdded = true
+                                    spotifyLikedSongsSync.onPlaylistTrackAdded(spId)
+                                } else {
+                                    lastSpotifyError = res.errorMessage
+                                }
+                            }
+                            playlistId < 0L -> {
+                                val added = ytMusicLibraryManager.addTrack(playlistId, generatedTrack, allowDuplicate)
+                                ytRemoteChanged = ytRemoteChanged || added
+                                anyAdded = anyAdded || added
+                                if (added && remoteId != null) {
+                                    playlistRecencyStore.markModified(
+                                        com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(remoteId),
+                                        target.title,
+                                    )
+                                }
+                            }
+                            else -> {
+                                val res = playlistRepository.addTrack(
+                                    id = playlistId,
+                                    track = generatedTrack,
+                                    allowDuplicate = allowDuplicate,
+                                )
+                                if (res != null) {
+                                    anyAdded = true
+                                    playlistRecencyStore.markModified(
+                                        com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(playlistId),
+                                        target?.title,
+                                    )
+                                }
+                            }
                         }
                     } catch (e: Exception) {
                         android.util.Log.w("PlayerViewModel", "Failed adding track to playlist $playlistId", e)
                     }
                 }
-                if (remoteChanged) {
+                if (ytRemoteChanged) {
                     ytMusicLibraryManager.refresh()
+                }
+                if (ytRemoteChanged || spotifyAdded) {
                     refreshCustomPlaylists()
                 }
-                _toastMessage.emit(if (anyAdded) "Added to playlist" else "Couldn't add to playlist")
+                val toast = when {
+                    anyAdded && spotifyAdded && playlistIds.size == 1 -> "Added to Spotify playlist"
+                    anyAdded -> "Added to playlist"
+                    !lastSpotifyError.isNullOrBlank() -> lastSpotifyError
+                    else -> "Couldn't add to playlist"
+                }
+                _toastMessage.emit(toast)
             } catch (e: Exception) {
                 android.util.Log.e("PlayerViewModel", "Error adding track to playlists", e)
                 _toastMessage.emit("Couldn't add to playlist")
@@ -979,6 +1057,7 @@ class PlayerViewModel @Inject constructor(
 
     suspend fun findDuplicatePlaylistIds(playlistIds: Set<Long>, track: PlayableTrack): Set<Long> {
         val generatedTrack = track.toGeneratedTrack()
+        val byId = _customPlaylists.value.associateBy { it.id }
         val localDuplicates = _customPlaylists.value
             .filter { playlist ->
                 playlist.id in playlistIds &&
@@ -989,14 +1068,19 @@ class PlayerViewModel @Inject constructor(
                     }
             }
             .mapTo(mutableSetOf(), SavedPlaylist::id)
-        val remoteIds = playlistIds.filterTo(mutableSetOf()) { it < 0L }
-        return localDuplicates + ytMusicLibraryManager.findDuplicatePlaylistIds(remoteIds, generatedTrack)
+        val ytRemoteIds = playlistIds.filterTo(mutableSetOf()) { id ->
+            id < 0L && byId[id]?.remotePlaylistId?.startsWith("sp:") != true
+        }
+        return localDuplicates + ytMusicLibraryManager.findDuplicatePlaylistIds(ytRemoteIds, generatedTrack)
     }
 
     suspend fun findCachedDuplicatePlaylistIds(playlistIds: Set<Long>, track: PlayableTrack): Set<Long> {
         val generatedTrack = track.toGeneratedTrack()
-        val remoteIds = playlistIds.filterTo(mutableSetOf()) { it < 0L }
-        return ytMusicLibraryManager.findCachedDuplicatePlaylistIds(remoteIds, generatedTrack)
+        val byId = _customPlaylists.value.associateBy { it.id }
+        val ytRemoteIds = playlistIds.filterTo(mutableSetOf()) { id ->
+            id < 0L && byId[id]?.remotePlaylistId?.startsWith("sp:") != true
+        }
+        return ytMusicLibraryManager.findCachedDuplicatePlaylistIds(ytRemoteIds, generatedTrack)
     }
 
     fun createPlaylistAndAdd(title: String, track: PlayableTrack) {

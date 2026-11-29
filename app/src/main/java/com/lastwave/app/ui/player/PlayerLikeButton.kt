@@ -37,9 +37,9 @@ import com.lastwave.app.ui.theme.LocalLiquidGlass
 import com.lastwave.app.ui.theme.liquidGlassChrome
 import com.lastwave.app.ui.theme.liquidGlassContainerColor
 
-private val LikedColor = Color(0xFFE91E63) // Vibrant pink-red
+private val LikedColor = Color(0xFFFF2442) // True vibrant red heart
 private val UnlikedColor = Color.White.copy(alpha = 0.85f)
-private val LikedBg = Color.White.copy(alpha = 0.92f)
+private val LikedBg = Color(0xFFFF2442).copy(alpha = 0.24f)
 private val UnlikedBg = Color.White.copy(alpha = 0.14f)
 
 @Composable

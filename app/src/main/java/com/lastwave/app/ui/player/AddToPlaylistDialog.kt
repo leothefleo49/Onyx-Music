@@ -770,15 +770,24 @@ internal fun AddToPlaylistDialog(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val isSpotifyPl = playlist.remotePlaylistId?.startsWith("sp:") == true
+                                    val isYtPl = playlist.remotePlaylistId != null && !isSpotifyPl
+                                    val sourcePrefix = when {
+                                        isSpotifyPl -> "Spotify \u2022 "
+                                        isYtPl -> "YouTube Music \u2022 "
+                                        else -> ""
+                                    }
                                     Text(
                                         when {
-                                            isCheckingDuplicates && selected -> "$countLabel \u2022 Checking contents..."
-                                            alreadyAdded -> "$countLabel \u2022 Already added"
-                                            else -> countLabel
+                                            isCheckingDuplicates && selected -> "$sourcePrefix$countLabel \u2022 Checking contents..."
+                                            alreadyAdded -> "$sourcePrefix$countLabel \u2022 Already added"
+                                            else -> "$sourcePrefix$countLabel"
                                         },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = if (alreadyAdded) {
                                             MaterialTheme.colorScheme.primary
+                                        } else if (isSpotifyPl) {
+                                            androidx.compose.ui.graphics.Color(0xFF1DB954)
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
                                         },

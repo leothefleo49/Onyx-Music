@@ -1174,22 +1174,31 @@ internal suspend fun InnerTubeMusicApi.findBestMatchImpl(
             prefetchStreams = prefetchStreams,
         )
         val isCandidateMatch: (YouTubeMusicTrack) -> Boolean = { candidate ->
-            // Hard vetoes first: a different take (live/remix/cover/sped up…)
-            // or a runtime far from the catalog's is never the same recording,
-            // however well the rest of the title reads. Scoring only demoted
-            // these, so they still played whenever no clean upload ranked.
-            TextMatch.isSameTake(candidate.title, title, cleanArtist, candidate.artist) &&
-                !TextMatch.isSevereDurationMismatch(expectedDurationMs, candidate.durationSeconds) &&
-            (maxOf(
-                similarity(candidate.title, title),
-                similarity(baseTitle(candidate.title), baseTitle(title)),
-            ) >= 60 || TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist)) &&
+            val cleanCandArtist = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+            val notCoverChannel = !TextMatch.isCoverOrDerivativeArtist(candidate.artist, cleanArtist)
+            val strongArtistMatch = cleanArtist.isNotBlank() && notCoverChannel && (
+                similarity(cleanCandArtist, cleanArtist) >= 80 ||
+                    normalize(cleanCandArtist) == normalize(cleanArtist)
+                )
+            // Hard vetoes first: never pass `candidate.artist` into `isSameTake` (which used to
+            // erase "lofi" / "piano" / "cover" whenever the cover channel's own name contained them),
+            // reject cover/lofi/relaxing channels, and verify album take markers too.
+            notCoverChannel &&
+                TextMatch.isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
+                !TextMatch.isSevereDurationMismatch(
+                    expectedMs = expectedDurationMs,
+                    candidateSec = candidate.durationSeconds,
+                    hasVerifiedArtistMatch = strongArtistMatch,
+                ) &&
+                (maxOf(
+                    similarity(candidate.title, title),
+                    similarity(baseTitle(candidate.title), baseTitle(title)),
+                ) >= 60 || TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist)) &&
                 (cleanArtist.isBlank() ||
-                    similarity(candidate.artist, cleanArtist) >= 35 ||
-                    normalize(candidate.artist).contains(normalize(cleanArtist)) ||
-                    normalize(cleanArtist).contains(normalize(candidate.artist)) ||
-                    normalize(candidate.title).contains(normalize(cleanArtist)) ||
-                    // Sources often credit the composer while YTM credits the singers.
+                    similarity(cleanCandArtist, cleanArtist) >= 40 ||
+                    normalize(cleanCandArtist).contains(normalize(cleanArtist)) ||
+                    normalize(cleanArtist).contains(normalize(cleanCandArtist)) ||
+                    (notCoverChannel && normalize(candidate.title).contains(normalize(cleanArtist))) ||
                     TextMatch.isRuntimeConfirmedTitleMatch(candidate.title, title, expectedDurationMs, candidate.durationSeconds))
         }
         fun pick(found: List<YouTubeMusicTrack>): YouTubeMusicTrack? = found.asSequence()
@@ -1271,7 +1280,9 @@ internal suspend fun InnerTubeMusicApi.findDownloadCandidatesImpl(
         if (merged.isEmpty()) return@withContext emptyList()
         val ranked = merged.values.sortedByDescending { matchScore(it, title, cleanArtist) }
         val plausible = ranked.filter { candidate ->
-            TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist)
+            !TextMatch.isCoverOrDerivativeArtist(candidate.artist, cleanArtist) &&
+                TextMatch.isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
+                TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist)
         }
         plausible.take(limit.coerceIn(1, 10))
     }

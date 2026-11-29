@@ -394,22 +394,39 @@ class LosslessMusicApi @Inject constructor(
             val context: Set<String>,
         )
 
+        private val COMPOUND_VERSION_FOLDS = listOf(
+            Regex("\\blo[\\s\\-_]+fi\\b", RegexOption.IGNORE_CASE) to "lofi",
+            Regex("\\b8[\\s\\-_]+bit\\b", RegexOption.IGNORE_CASE) to "8bit",
+            Regex("\\bmusic[\\s\\-_]+box\\b", RegexOption.IGNORE_CASE) to "musicbox",
+            Regex("\\bbossa[\\s\\-_]+nova\\b", RegexOption.IGNORE_CASE) to "bossanova",
+            Regex("\\btype[\\s\\-_]+beats?\\b", RegexOption.IGNORE_CASE) to "typebeat",
+            Regex("\\bsped[\\s\\-_]+up\\b", RegexOption.IGNORE_CASE) to "spedup",
+            Regex("\\bpiano[\\s\\-_]+version\\b", RegexOption.IGNORE_CASE) to "pianoversion",
+            Regex("\\blofi[\\s\\-_]+version\\b", RegexOption.IGNORE_CASE) to "lofiversion",
+            Regex("\\bcover[\\s\\-_]+version\\b", RegexOption.IGNORE_CASE) to "coverversion",
+        )
+
         private val VERSION_WORDS = setOf(
             "remix", "remixes", "rmx", "refix", "flip", "bootleg", "mashup", "medley",
             "live", "concert", "unplugged", "acoustic", "instrumental", "karaoke",
             "vocals", "vocal", "acapella", "acappella", "backing", "stems", "stem",
-            "cover", "demo", "reprise", "remake", "rework", "extended", "edit",
+            "cover", "covers", "coverversion", "demo", "reprise", "remake", "rework", "extended", "edit",
             "version", "mix", "dub", "vip", "session", "sessions",
-            "sped", "slowed", "reverb", "nightcore", "lofi", "orchestral", "symphonic",
+            "sped", "spedup", "slowed", "reverb", "nightcore", "lofi", "lofiversion", "orchestral", "symphonic",
+            "piano", "pianoversion", "relaxing", "relax", "chill", "chillout", "sleep", "sleeping",
+            "lullaby", "study", "studying", "ambient", "meditation", "beat", "beats", "typebeat",
+            "guitar", "violin", "cello", "strings", "harp", "flute", "saxophone", "sax", "ukulele",
+            "musicbox", "kalimba", "8bit", "synthwave", "vaporwave", "jazz", "bossanova", "bossa",
+            "tribute", "rendition", "reimagined", "arrangement",
             "part", "pt", "chapter", "atmos", "dolby", "spatial",
-            "カバー", "カラオケ", "リミックス", "ライブ", "アコースティック",
+            "カバー", "カラオケ", "リミックス", "ライブ", "アコースティック", "ピアノ", "オルゴール",
             "インスト", "バージョン", "歌ってみた", "踊ってみた", "弾いてみた",
-            "翻唱", "现场", "混音",
-            "커버", "라이브", "리믹스",
+            "翻唱", "现场", "混音", "钢琴",
+            "커버", "라이브", "리믹스", "피아노",
         ) + LANGUAGE_TOKENS
 
-        /** Markers for a singer's own cut of the same song ("Reprise - Female", "Female Version"). */
-        private val SOFT_VERSION_WORDS = setOf("reprise", "version")
+        /** Markers for a singer's own cut of the same song ("Reprise - Female"). */
+        private val SOFT_VERSION_WORDS = setOf("reprise")
         private const val SOFT_VERSION_MAX_DURATION_DIFF = 5
         private const val SOFT_VERSION_PENALTY = 400
 
@@ -453,8 +470,9 @@ class LosslessMusicApi @Inject constructor(
         private val ARTIST_SEPARATORS =
             Regex("""\s*(?:[,&/;·|]|\band\b|\bx\b|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*""", RegexOption.IGNORE_CASE)
 
-        /** Candidates scoring further than this below the best match are dropped. */
-        private const val MATCH_SCORE_MARGIN = 250
+        /** Candidates scoring further than this below the best match are dropped so
+         *  orderCandidates() never promotes a lower-scoring Hi-Res remix/cover ahead of an exact match. */
+        private const val MATCH_SCORE_MARGIN = 90
         // Only strip accents from Latin letters: stripping marks from kana
         // (dakuten), Hangul jamo or Indic vowel signs destroys the title and
         // made non-English songs normalize to blank, so they never matched a
@@ -513,6 +531,9 @@ class LosslessMusicApi @Inject constructor(
             var text = raw.lowercase(Locale.ROOT)
                 .replace("&", " and ")
                 .replace("$", "s")
+            for ((pattern, replacement) in COMPOUND_VERSION_FOLDS) {
+                text = text.replace(pattern, replacement)
+            }
 
             // 0. Pipe-separated video titles put the song first:
             // "Vaaroon Forever (Official Video) | Mirzapur The Movie | Shreya Ghoshal | Romy"
@@ -702,13 +723,16 @@ class LosslessMusicApi @Inject constructor(
             "karaoke" to Regex("\\bkaraoke\\b"),
             "instrumental" to Regex("\\binstrumental\\b"),
             "tribute" to Regex("\\btribute\\b"),
-            "cover" to Regex("\\bcover\\b"),
-            "remix" to Regex("\\bremix(?:ed)?\\b"),
+            "cover" to Regex("\\bcovers?\\b|\\bcoverversion\\b"),
+            "piano" to Regex("\\bpiano\\b|\\bpianoversion\\b"),
+            "lofi" to Regex("\\blo[\\s\\-_]*fi\\b|\\blofiversion\\b"),
+            "relaxing" to Regex("\\brelax(?:ing)?\\b|\\bchill(?:out)?\\b|\\bsleep(?:ing)?\\b|\\blullaby\\b|\\bmeditation\\b|\\bmusic\\s*box\\b|\\bmusicbox\\b"),
+            "remix" to Regex("\\bremix(?:ed|es)?\\b|\\brmx\\b"),
             "mashup" to Regex("""\bmash[ -]?up\b|\b[a-z0-9]+\s+x\s+[a-z0-9]+\b"""),
             "demo" to Regex("\\bdemo\\b"),
             "slowed" to Regex("\\bslowed\\b"),
             "reverb" to Regex("\\breverb\\b"),
-            "sped-up" to Regex("\\bsped up\\b"),
+            "sped-up" to Regex("\\bsped[\\s\\-_]*up\\b"),
             "nightcore" to Regex("\\bnightcore\\b"),
             "radio-edit" to Regex("\\bradio edit\\b"),
             "extended" to Regex("\\bextended(?: version| mix)?\\b"),
@@ -1465,15 +1489,11 @@ class LosslessMusicApi @Inject constructor(
         val got = parseTitle(item.title, item.performerName, item.albumTitle)
         if (wanted.core.isBlank() || got.core.isBlank()) return null
 
-        // 1. Version agreement: asking for original must never land on remix, live, acoustic, karaoke, etc.
-        // And asking for remix must never land on original cut.
-        val albumMarks = albumVersionMarkers(item.albumTitle)
-        val effectiveVersions = got.versions + (albumMarks intersect wanted.versions)
-        // A singer's own cut is often catalogued as "Saiyaara Reprise - Female"
-        // while the player shows just "Saiyaara" by Shreya Ghoshal. Extra
-        // soft markers (reprise/female/male/version) are tolerated, but only
-        // with a verified artist credit and a matching length (checked below),
-        // and with a penalty so an exact-version master always wins.
+        // 1. Version agreement: asking for original must never land on remix, piano, lofi, live, acoustic, karaoke, etc.
+        // Include album version markers unconditionally (not `albumMarks intersect wanted.versions`,
+        // which used to hide "Piano Covers" / "Lo-Fi Remixes" albums whenever wanted.versions was empty!).
+        val albumMarks = albumVersionMarkers(item.albumTitle) - setOf("deluxe", "edition", "remaster", "remastered")
+        val effectiveVersions = got.versions + albumMarks
         var softVersionOnly = false
         if (wanted.versions != effectiveVersions) {
             val extra = effectiveVersions - wanted.versions
@@ -1485,13 +1505,19 @@ class LosslessMusicApi @Inject constructor(
             }
         }
 
-        // Severe mismatches (karaoke, instrumental, tribute, cover)
-        val targetVariants = identityVariants(title, matchArtist)
-        val candidateVariants = identityVariants(item.title, matchArtist)
-        val severeMismatch = (!targetVariants.contains("instrumental") && candidateVariants.contains("instrumental")) ||
-            (!targetVariants.contains("karaoke") && candidateVariants.contains("karaoke")) ||
-            (!targetVariants.contains("tribute") && candidateVariants.contains("tribute")) ||
-            (!targetVariants.contains("cover") && candidateVariants.contains("cover"))
+        // Reject cover / lofi / piano / relaxing channels pretending to be or collaborating with the artist
+        if (com.lastwave.app.data.music.TextMatch.isCoverOrDerivativeArtist(item.performerName, matchArtist) ||
+            com.lastwave.app.data.music.TextMatch.isCoverOrDerivativeArtist(item.albumArtistName, matchArtist)
+        ) {
+            Log.d(TAG, "reject candidate id=${item.id}: derivative/cover artist '${item.performerName}' for '$title'")
+            return null
+        }
+
+        // Severe mismatches (karaoke, instrumental, tribute, cover, piano, lofi, relaxing)
+        val targetVariants = identityVariants("$title ${expectedAlbum.orEmpty()}", matchArtist)
+        val candidateVariants = identityVariants("${item.title} ${item.albumTitle}", matchArtist)
+        val severeTags = setOf("instrumental", "karaoke", "tribute", "cover", "piano", "lofi", "relaxing")
+        val severeMismatch = severeTags.any { tag -> tag in candidateVariants && tag !in targetVariants }
         if (severeMismatch) {
             Log.d(TAG, "reject candidate id=${item.id}: severe variant mismatch target=$targetVariants candidate=$candidateVariants for '$title'")
             return null

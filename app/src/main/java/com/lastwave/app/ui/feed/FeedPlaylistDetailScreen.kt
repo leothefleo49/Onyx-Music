@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.foundation.shape.CircleShape
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lastwave.app.data.music.YouTubeMusicTrack
 import com.lastwave.app.data.music.YouTubePlaylistResult
@@ -79,6 +81,7 @@ import com.lastwave.app.ui.common.TrackMiniTrayData
 import com.lastwave.app.ui.common.TrackMiniTraySheet
 import com.lastwave.app.ui.player.LocalMiniPlayerScrollClearance
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun FeedPlaylistDetailScreen(
     playlistId: String,
@@ -86,9 +89,19 @@ fun FeedPlaylistDetailScreen(
     viewModel: FeedPlaylistDetailViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var hasLoadedOnce by remember(playlistId) { mutableStateOf(false) }
 
     LaunchedEffect(playlistId) {
         viewModel.load(playlistId)
+        hasLoadedOnce = true
+    }
+
+    // Instantly pick up songs just added in Spotify / YT Music when returning to this screen.
+    LifecycleResumeEffect(playlistId) {
+        if (hasLoadedOnce) {
+            viewModel.load(playlistId, force = true)
+        }
+        onPauseOrDispose { }
     }
 
     Box(
@@ -110,9 +123,22 @@ fun FeedPlaylistDetailScreen(
             subtitle = playlist?.author?.takeIf { it.isNotBlank() }
                 ?: if (playlistId.startsWith("sp_") || playlistId.startsWith("spotify")) "Spotify" else "YouTube Music",
             onBack = onBack,
+            actions = {
+                com.lastwave.app.ui.common.HeaderActionIcon(
+                    icon = Icons.Filled.Refresh,
+                    contentDescription = "Refresh playlist",
+                    onClick = { viewModel.load(playlistId, force = true) },
+                )
+            },
         )
             },
         ) { headerInset ->
+        val isRefreshing = (state as? FeedPlaylistDetailUiState.Success)?.isLoadingMore == true
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { viewModel.load(playlistId, force = true) },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         Column(Modifier.fillMaxSize()) {
         when (val current = state) {
             FeedPlaylistDetailUiState.Loading -> {
@@ -172,6 +198,7 @@ fun FeedPlaylistDetailScreen(
                     topInset = if (current.isLoadingMore || current.loadError != null) 0.dp else headerInset,
                 )
             }
+        }
         }
         }
         }

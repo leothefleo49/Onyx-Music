@@ -20,12 +20,24 @@ object LogConfig {
 
     private const val PREFS_NAME = "diagnostics"
     private const val KEY_VERBOSE = "verbose_logging"
+    private const val KEY_FLIGHT_RECORDER = "flight_recorder_enabled"
+    private const val KEY_AUTO_BUG_DETECTOR = "auto_bug_detector_enabled"
+    private const val KEY_BUG_TOAST_ALERTS = "bug_toast_alerts_enabled"
 
     @Volatile
     private var debuggable: Boolean = false
 
     @Volatile
     private var verbose: Boolean = false
+
+    @Volatile
+    private var flightRecorder: Boolean = true
+
+    @Volatile
+    private var autoBugDetector: Boolean = true
+
+    @Volatile
+    private var bugToastAlerts: Boolean = false
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -37,6 +49,9 @@ object LogConfig {
             val appContext = context.applicationContext ?: context
             prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             verbose = prefs?.getBoolean(KEY_VERBOSE, false) ?: false
+            flightRecorder = prefs?.getBoolean(KEY_FLIGHT_RECORDER, true) ?: true
+            autoBugDetector = prefs?.getBoolean(KEY_AUTO_BUG_DETECTOR, true) ?: true
+            bugToastAlerts = prefs?.getBoolean(KEY_BUG_TOAST_ALERTS, false) ?: false
         }
     }
 
@@ -44,10 +59,31 @@ object LogConfig {
 
     fun isDebuggable(): Boolean = debuggable
 
+    fun isFlightRecorderEnabled(): Boolean = flightRecorder
+
+    fun isAutoBugDetectorEnabled(): Boolean = autoBugDetector
+
+    fun isBugToastAlertsEnabled(): Boolean = bugToastAlerts
+
     /** Persists the user's verbose choice so it survives a restart. */
     fun setVerboseEnabled(enabled: Boolean) {
         verbose = enabled
         prefs?.edit()?.putBoolean(KEY_VERBOSE, enabled)?.apply()
+    }
+
+    fun setFlightRecorderEnabled(enabled: Boolean) {
+        flightRecorder = enabled
+        prefs?.edit()?.putBoolean(KEY_FLIGHT_RECORDER, enabled)?.apply()
+    }
+
+    fun setAutoBugDetectorEnabled(enabled: Boolean) {
+        autoBugDetector = enabled
+        prefs?.edit()?.putBoolean(KEY_AUTO_BUG_DETECTOR, enabled)?.apply()
+    }
+
+    fun setBugToastAlertsEnabled(enabled: Boolean) {
+        bugToastAlerts = enabled
+        prefs?.edit()?.putBoolean(KEY_BUG_TOAST_ALERTS, enabled)?.apply()
     }
 
     /** The least severe level that reaches disk. */

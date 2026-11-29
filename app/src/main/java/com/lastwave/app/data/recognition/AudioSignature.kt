@@ -95,6 +95,41 @@ object AudioSignature {
     fun toConditionedDataUri(pcm16k: ShortArray): String =
         toDataUri(conditionLivePcm(pcm16k))
 
+    /**
+     * Conditions clean digital internal playback PCM (from AudioPlaybackCapture / Bluetooth
+     * screen audio): gentle 30 Hz DC-blocker without stripping bass, plus wide adaptive RMS
+     * auto-gain down to very quiet volumes (rms > 2.0) so low Bluetooth/social-media volumes match.
+     */
+    fun conditionDigitalPcm(pcm: ShortArray): ShortArray {
+        if (pcm.size < FRAME) return pcm
+        val filtered = DoubleArray(pcm.size)
+        // Gentle DC / sub-30 Hz blocker for 16 kHz PCM
+        val alpha = 0.988
+        var prevX = 0.0
+        var prevY = 0.0
+        var sumSq = 0.0
+        for (i in pcm.indices) {
+            val x = pcm[i].toDouble()
+            val y = alpha * (prevY + x - prevX)
+            prevX = x
+            prevY = y
+            filtered[i] = y
+            sumSq += y * y
+        }
+        val rms = kotlin.math.sqrt(sumSq / pcm.size)
+        val targetRms = 7000.0
+        val gain = if (rms > 2.0) (targetRms / rms).coerceIn(0.35, 36.0) else 1.0
+        val out = ShortArray(pcm.size)
+        for (i in filtered.indices) {
+            val scaled = (filtered[i] * gain).toInt()
+            out[i] = scaled.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+        return out
+    }
+
+    fun toConditionedDigitalDataUri(pcm16k: ShortArray): String =
+        toDataUri(conditionDigitalPcm(pcm16k))
+
     /** Serialised bytes; separate from Base64 so unit tests can inspect them. */
     internal fun encode(pcm: ShortArray): ByteArray {
         require(pcm.size >= FRAME) { "need at least $FRAME samples" }

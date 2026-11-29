@@ -1,0 +1,342 @@
+package com.lastwave.app.diagnostics
+
+import java.io.BufferedWriter
+import java.io.File
+import java.io.FileWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Serializable
+data class DetectedBug(
+    val id: String,
+    val tsMs: Long,
+    val severity: String, // CRITICAL, HIGH, MEDIUM, LOW
+    val code: String,
+    val title: String,
+    val detail: String,
+    val screen: String,
+    val contextTrail: List<String> = emptyList(),
+)
+
+/**
+ * Automated real-time & retrospective bug detector inspecting user actions,
+ * app responses, network errors, playback stalls, import failures, and logs.
+ */
+object AutoBugDetector {
+
+    private const val MAX_BUGS = 200
+    private const val COOLDOWN_MS = 10_000L
+    private const val RAGE_TAP_WINDOW_MS = 2_500L
+    private const val RAGE_TAP_THRESHOLD = 4
+    private const val DEAD_TAP_WINDOW_MS = 1_800L
+    private const val NET_ERROR_WINDOW_MS = 15_000L
+    private const val NET_ERROR_THRESHOLD = 4
+
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val lock = Any()
+    private val recentTaps = ArrayDeque<FlightEvent>()
+    private val recentNetErrors = ArrayDeque<FlightEvent>()
+    private val lastBugByFingerprint = ConcurrentHashMap<String, Long>()
+    private val bugList = ArrayDeque<DetectedBug>(MAX_BUGS)
+    private var lastUnansweredTap: FlightEvent? = null
+    private var storageFile: File? = null
+
+    private val _bugs = MutableStateFlow<List<DetectedBug>>(emptyList())
+    val bugs: StateFlow<List<DetectedBug>> = _bugs.asStateFlow()
+
+    fun install(flightDir: File) {
+        synchronized(lock) {
+            storageFile = File(flightDir, "detected-bugs.jsonl")
+            loadPersistedLocked()
+        }
+    }
+
+    fun observe(event: FlightEvent) {
+        val now = event.tsMs
+        synchronized(lock) {
+            when (event.category) {
+                FlightRecorder.CAT_UI_TAP -> {
+                    // Check if a previous tap went unanswered before the user tapped again
+                    val prevUnanswered = lastUnansweredTap
+                    if (prevUnanswered != null &&
+                        prevUnanswered.screen == event.screen &&
+                        (now - prevUnanswered.tsMs) >= DEAD_TAP_WINDOW_MS &&
+                        (now - prevUnanswered.tsMs) <= 8_000L
+                    ) {
+                        reportLocked(
+                            severity = "MEDIUM",
+                            code = "DEAD_TAP",
+                            title = "Unresponsive button or tap",
+                            detail = "Tap on '${prevUnanswered.target}' on ${prevUnanswered.screen} produced no app response for ${now - prevUnanswered.tsMs}ms.",
+                            screen = prevUnanswered.screen,
+                            fingerprint = "DEAD_TAP:${prevUnanswered.screen}:${prevUnanswered.target}",
+                            tsMs = now,
+                        )
+                    }
+                    lastUnansweredTap = event
+
+                    recentTaps.addLast(event)
+                    while (recentTaps.isNotEmpty() && now - recentTaps.first().tsMs > RAGE_TAP_WINDOW_MS) {
+                        recentTaps.removeFirst()
+                    }
+                    if (recentTaps.size >= RAGE_TAP_THRESHOLD) {
+                        val sameScreen = recentTaps.all { it.screen == event.screen }
+                        if (sameScreen) {
+                            reportLocked(
+                                severity = "HIGH",
+                                code = "RAGE_TAP",
+                                title = "Repeated taps detected (${recentTaps.size}x)",
+                                detail = "User tapped ${recentTaps.size} times within ${RAGE_TAP_WINDOW_MS}ms on ${event.screen} (target: ${event.target}). Possible frozen or unresponsive control.",
+                                screen = event.screen,
+                                fingerprint = "RAGE_TAP:${event.screen}:${event.target}",
+                                tsMs = now,
+                            )
+                            recentTaps.clear()
+                        }
+                    }
+                }
+
+                FlightRecorder.CAT_NAV,
+                FlightRecorder.CAT_APP_RESPONSE -> {
+                    lastUnansweredTap = null
+                    recentTaps.clear()
+                }
+
+                FlightRecorder.CAT_PLAYBACK -> {
+                    lastUnansweredTap = null
+                    val lower = "${event.action} ${event.detail} ${event.result}".lowercase(Locale.US)
+                    if (lower.contains("stall") ||
+                        lower.contains("error") ||
+                        lower.contains("failed") ||
+                        lower.contains("unable to resolve") ||
+                        lower.contains("timeout")
+                    ) {
+                        reportLocked(
+                            severity = "HIGH",
+                            code = "PLAYBACK_FAULT",
+                            title = "Playback stall or resolution error",
+                            detail = "${event.action}: ${event.detail.ifBlank { event.result }}",
+                            screen = event.screen,
+                            fingerprint = "PLAYBACK:${event.action}:${event.detail.take(60)}",
+                            tsMs = now,
+                        )
+                    }
+                }
+
+                FlightRecorder.CAT_IMPORT_SYNC -> {
+                    lastUnansweredTap = null
+                    val lower = "${event.action} ${event.detail} ${event.result}".lowercase(Locale.US)
+                    if (lower.contains("fail") || lower.contains("error") || lower.contains("invalid")) {
+                        reportLocked(
+                            severity = "HIGH",
+                            code = "IMPORT_SYNC_BUG",
+                            title = "Import or sync failure",
+                            detail = "${event.action}: ${event.detail.ifBlank { event.result }}",
+                            screen = event.screen,
+                            fingerprint = "IMPORT:${event.action}:${event.detail.take(60)}",
+                            tsMs = now,
+                        )
+                    }
+                }
+
+                FlightRecorder.CAT_NETWORK -> {
+                    val codeNum = event.result.toIntOrNull()
+                    val isFailure = event.result == "ERR" || (codeNum != null && (codeNum == 429 || codeNum >= 500 || codeNum == 401 || codeNum == 403))
+                    if (isFailure) {
+                        recentNetErrors.addLast(event)
+                        while (recentNetErrors.isNotEmpty() && now - recentNetErrors.first().tsMs > NET_ERROR_WINDOW_MS) {
+                            recentNetErrors.removeFirst()
+                        }
+                        if (recentNetErrors.size >= NET_ERROR_THRESHOLD) {
+                            val hosts = recentNetErrors.map { it.action }.distinct().take(3).joinToString(", ")
+                            reportLocked(
+                                severity = "MEDIUM",
+                                code = "HTTP_ERROR_STORM",
+                                title = "Repeated network failures (${recentNetErrors.size}x)",
+                                detail = "Hosts: $hosts (latest result=${event.result}, ${event.detail})",
+                                screen = event.screen,
+                                fingerprint = "NET_STORM:$hosts",
+                                tsMs = now,
+                            )
+                            recentNetErrors.clear()
+                        }
+                    }
+                }
+
+                FlightRecorder.CAT_ERROR -> {
+                    val lower = "${event.action} ${event.detail}".lowercase(Locale.US)
+                    val isFreeze = lower.contains("anr") || lower.contains("stalled for")
+                    reportLocked(
+                        severity = if (isFreeze) "CRITICAL" else "HIGH",
+                        code = if (isFreeze) "UI_FREEZE_ANR" else "RUNTIME_ERROR",
+                        title = if (isFreeze) "UI freeze / ANR stall" else "Runtime error in ${event.action}",
+                        detail = event.detail.ifBlank { event.action },
+                        screen = event.screen,
+                        fingerprint = "ERR:${event.action}:${event.detail.take(60)}",
+                        tsMs = now,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Scans raw log text (e.g. operational logs or logcat) for well-known bug signatures
+     * so historical errors are also flagged automatically.
+     */
+    fun scanLogText(rawText: String): List<DetectedBug> {
+        if (rawText.isBlank()) return emptyList()
+        val found = mutableListOf<DetectedBug>()
+        val seenKeys = mutableSetOf<String>()
+        val lines = rawText.lineSequence()
+        val now = System.currentTimeMillis()
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isBlank()) continue
+            val hit: Triple<String, String, String>? = when {
+                line.contains("OutOfMemoryError", ignoreCase = true) ->
+                    Triple("CRITICAL", "OOM_CRASH", "Out-of-memory error")
+                line.contains("Main thread stalled", ignoreCase = true) || line.contains("ANR", ignoreCase = false) ->
+                    Triple("CRITICAL", "UI_FREEZE_ANR", "Main thread freeze / ANR")
+                line.contains("ZipException", ignoreCase = true) || line.contains("invalid block lengths", ignoreCase = true) ->
+                    Triple("HIGH", "ARCHIVE_PARSE_BUG", "Archive / ZIP parse error")
+                line.contains("NullPointerException", ignoreCase = true) ||
+                    line.contains("IllegalStateException", ignoreCase = true) ||
+                    line.contains("IndexOutOfBoundsException", ignoreCase = true) ->
+                    Triple("HIGH", "EXCEPTION_LOGGED", "Exception logged")
+                line.contains("Unable to resolve", ignoreCase = true) ||
+                    line.contains("playback stall", ignoreCase = true) ->
+                    Triple("HIGH", "PLAYBACK_FAULT", "Playback resolution or stall")
+                line.contains("PersistedQueryNotFound", ignoreCase = true) ->
+                    Triple("MEDIUM", "API_HASH_ROTATED", "Spotify GraphQL hash rotated")
+                else -> null
+            }
+            if (hit != null) {
+                val key = "${hit.second}:${line.take(80)}"
+                if (seenKeys.add(key)) {
+                    found += DetectedBug(
+                        id = "scan_${found.size + 1}",
+                        tsMs = now,
+                        severity = hit.first,
+                        code = hit.second,
+                        title = hit.third,
+                        detail = DiagnosticsRedactor.redact(line.take(260)),
+                        screen = "LogScan",
+                    )
+                }
+            }
+        }
+        return found
+    }
+
+    fun clearAll() {
+        synchronized(lock) {
+            bugList.clear()
+            recentTaps.clear()
+            recentNetErrors.clear()
+            lastBugByFingerprint.clear()
+            lastUnansweredTap = null
+            _bugs.value = emptyList()
+            storageFile?.let { runCatching { it.delete() } }
+        }
+    }
+
+    fun resetForTest() {
+        synchronized(lock) {
+            storageFile = null
+            bugList.clear()
+            recentTaps.clear()
+            recentNetErrors.clear()
+            lastBugByFingerprint.clear()
+            lastUnansweredTap = null
+            _bugs.value = emptyList()
+        }
+    }
+
+    fun formatBugReport(bugs: List<DetectedBug>): String {
+        if (bugs.isEmpty()) {
+            return "Auto-Bug Detector Report: No bugs detected in current session logs.\n"
+        }
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        val sb = StringBuilder()
+        sb.appendLine("=== ONYX MUSIC AUTO-BUG DETECTOR REPORT ===")
+        sb.appendLine("Detected issues: ${bugs.size}")
+        sb.appendLine()
+        bugs.forEachIndexed { idx, b ->
+            sb.appendLine("${idx + 1}. [${b.severity}] ${b.code} — ${b.title}")
+            sb.appendLine("   Time: ${fmt.format(Date(b.tsMs))} | Screen: ${b.screen}")
+            sb.appendLine("   Detail: ${b.detail}")
+            if (b.contextTrail.isNotEmpty()) {
+                sb.appendLine("   Preceding actions:")
+                b.contextTrail.forEach { step -> sb.appendLine("     - $step") }
+            }
+            sb.appendLine()
+        }
+        return sb.toString()
+    }
+
+    private fun reportLocked(
+        severity: String,
+        code: String,
+        title: String,
+        detail: String,
+        screen: String,
+        fingerprint: String,
+        tsMs: Long,
+    ) {
+        val prevAt = lastBugByFingerprint[fingerprint] ?: 0L
+        if (tsMs - prevAt < COOLDOWN_MS) return
+        lastBugByFingerprint[fingerprint] = tsMs
+
+        val trail = FlightRecorder.snapshotAllMemoryEvents()
+            .takeLast(6)
+            .map { "[${it.category}] ${it.action}${if (it.target.isNotBlank()) " -> ${it.target}" else ""}" }
+
+        val bug = DetectedBug(
+            id = "bug_${tsMs}_${bugList.size}",
+            tsMs = tsMs,
+            severity = severity,
+            code = code,
+            title = title,
+            detail = DiagnosticsRedactor.redact(detail).take(400),
+            screen = screen,
+            contextTrail = trail,
+        )
+        if (bugList.size >= MAX_BUGS) bugList.removeFirst()
+        bugList.addLast(bug)
+        _bugs.value = bugList.toList().reversed()
+        persistBugLocked(bug)
+    }
+
+    private fun persistBugLocked(bug: DetectedBug) {
+        val file = storageFile ?: return
+        runCatching {
+            file.parentFile?.mkdirs()
+            BufferedWriter(FileWriter(file, true)).use { bw ->
+                bw.write(json.encodeToString(bug))
+                bw.newLine()
+            }
+        }
+    }
+
+    private fun loadPersistedLocked() {
+        val file = storageFile ?: return
+        if (!file.exists()) return
+        runCatching {
+            val loaded = file.readLines().takeLast(MAX_BUGS).mapNotNull { line ->
+                runCatching { json.decodeFromString<DetectedBug>(line) }.getOrNull()
+            }
+            bugList.clear()
+            loaded.forEach { bugList.addLast(it) }
+            _bugs.value = bugList.toList().reversed()
+        }
+    }
+}

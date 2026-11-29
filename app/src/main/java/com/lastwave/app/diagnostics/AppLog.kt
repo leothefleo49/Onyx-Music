@@ -100,6 +100,12 @@ object AppLog {
             LogLevel.ERROR -> Log.e(tag, message, throwable)
         }
 
+        if (level == LogLevel.ERROR) {
+            FlightRecorder.recordError(tag, message, throwable)
+        } else if (level == LogLevel.WARN) {
+            FlightRecorder.recordBackground(tag, "warn", message)
+        }
+
         val target = sink ?: return
         if (!LogConfig.shouldPersist(level)) return
         target.queue.offer(

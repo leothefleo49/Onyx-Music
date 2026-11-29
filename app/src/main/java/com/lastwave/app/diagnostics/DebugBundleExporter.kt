@@ -1,0 +1,165 @@
+package com.lastwave.app.diagnostics
+
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import androidx.core.content.FileProvider
+import com.lastwave.app.StartupTrail
+import com.lastwave.app.data.scrobble.OnyxNotificationScrobblerService
+import com.lastwave.app.playback.PlaybackDiagnostics
+import com.lastwave.app.util.BatteryOptimizationHelper
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * Builds a complete, privacy-redacted `.zip` debug bundle containing:
+ * - Auto-Bug Detector report (live + log scan findings)
+ * - System, device, permissions & playback snapshot
+ * - Full human-readable & JSONL Flight Recorder timeline (taps, swipes, responses, background, network, errors)
+ * - Operational disk logs & crash/ANR reports
+ * - Redacted process-only logcat tail
+ */
+object DebugBundleExporter {
+
+    private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
+
+    data class ExportedBundle(
+        val file: File,
+        val shareUri: Uri,
+        val sizeBytes: Long,
+        val eventCount: Int,
+        val bugCount: Int,
+    )
+
+    suspend fun exportBundle(context: Context): ExportedBundle = withContext(Dispatchers.IO) {
+        FlightRecorder.flush()
+        AppLog.flush()
+
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val sharedDir = File(context.cacheDir, "shared").apply { mkdirs() }
+        // Clean old debug bundles so cache never grows unbounded
+        sharedDir.listFiles { f -> f.isFile && f.name.startsWith("onyx-debug-bundle-") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(3)
+            ?.forEach { runCatching { it.delete() } }
+
+        val outFile = File(sharedDir, "onyx-debug-bundle-$stamp.zip")
+        val memEvents = FlightRecorder.snapshotAllMemoryEvents()
+        val logcatText = captureProcessLogcat()
+        val liveBugs = AutoBugDetector.bugs.value
+        val scannedBugs = AutoBugDetector.scanLogText(logcatText)
+        val combinedBugs = (liveBugs + scannedBugs).distinctBy { "${it.code}:${it.detail.take(80)}" }
+
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile))).use { zos ->
+            // 1. Auto-Bug Detector Report
+            writeTextEntry(zos, "00_AUTO_BUG_REPORT.txt", AutoBugDetector.formatBugReport(combinedBugs))
+
+            // 2. System, Permissions & Playback Snapshot
+            writeTextEntry(zos, "01_SYSTEM_SNAPSHOT.json", buildSystemSnapshot(context, memEvents.size, combinedBugs.size))
+
+            // 3. Human-readable chronological Flight Timeline
+            writeTextEntry(zos, "02_FLIGHT_TIMELINE_READABLE.txt", FlightRecorder.formatReadableTimeline(memEvents))
+
+            // 4. Full persisted + memory JSONL Flight Events
+            val persistedFlight = FlightRecorder.persistedFlightFiles()
+            if (persistedFlight.isNotEmpty()) {
+                persistedFlight.forEach { file ->
+                    writeRedactedFileEntry(zos, "03_FLIGHT_LOGS/${file.name}", file)
+                }
+            } else {
+                val jsonl = memEvents.joinToString("\n") { Json.encodeToString(it) }
+                writeTextEntry(zos, "03_FLIGHT_LOGS/flight-memory.jsonl", jsonl)
+            }
+
+            // 5. Playback Diagnostics + Startup Trail
+            val playbackSnap = runCatching { PlaybackDiagnostics.snapshot().joinToString("\n") }.getOrElse { "unavailable" }
+            writeTextEntry(zos, "04_PLAYBACK_DIAGNOSTICS.txt", DiagnosticsRedactor.redact(playbackSnap))
+            val startupSnap = runCatching { StartupTrail.readTail(context, maxLines = 200) }.getOrElse { "unavailable" }
+            writeTextEntry(zos, "04_STARTUP_TRAIL.txt", DiagnosticsRedactor.redact(startupSnap))
+
+            // 6. Operational Disk Logs
+            val logsDir = File(context.filesDir, "diagnostics/logs")
+            logsDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(6)
+                ?.forEach { f -> writeRedactedFileEntry(zos, "05_APP_LOGS/${f.name}", f) }
+
+            // 7. Crash & ANR Records
+            val crashesDir = File(context.filesDir, "diagnostics/crashes")
+            crashesDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(12)
+                ?.forEach { f -> writeRedactedFileEntry(zos, "06_CRASHES/${f.name}", f) }
+
+            // 8. Process-only Redacted Logcat
+            writeTextEntry(zos, "07_LOGCAT_PROCESS.txt", logcatText)
+        }
+
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", outFile)
+        ExportedBundle(
+            file = outFile,
+            shareUri = uri,
+            sizeBytes = outFile.length(),
+            eventCount = memEvents.size,
+            bugCount = combinedBugs.size,
+        )
+    }
+
+    private fun buildSystemSnapshot(context: Context, eventCount: Int, bugCount: Int): String {
+        val pkgInfo = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
+        val rt = Runtime.getRuntime()
+        val obj = buildJsonObject {
+            put("appPackage", context.packageName)
+            put("versionName", pkgInfo?.versionName ?: "unknown")
+            put("versionCode", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo?.longVersionCode ?: 0L else 0L)
+            put("sdkInt", Build.VERSION.SDK_INT)
+            put("androidRelease", Build.VERSION.RELEASE ?: "unknown")
+            put("deviceManufacturer", Build.MANUFACTURER ?: "unknown")
+            put("deviceModel", Build.MODEL ?: "unknown")
+            put("timestampIso", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date()))
+            put("flightRecorderEnabled", LogConfig.isFlightRecorderEnabled())
+            put("autoBugDetectorEnabled", LogConfig.isAutoBugDetectorEnabled())
+            put("verboseLoggingEnabled", LogConfig.isVerboseEnabled())
+            put("recordedMemoryEvents", eventCount)
+            put("detectedBugCount", bugCount)
+            put("heapUsedMb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
+            put("heapMaxMb", rt.maxMemory() / (1024 * 1024))
+            put("notificationAccessGranted", OnyxNotificationScrobblerService.isNotificationAccessGranted(context))
+            put("batteryUnrestricted", BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
+        }
+        return prettyJson.encodeToString(obj)
+    }
+
+    private fun captureProcessLogcat(): String = runCatching {
+        val pid = android.os.Process.myPid()
+        val process = ProcessBuilder("logcat", "-d", "-v", "threadtime", "--pid=$pid", "-t", "1500")
+            .redirectErrorStream(true)
+            .start()
+        val raw = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        process.waitFor()
+        DiagnosticsRedactor.redact(raw)
+    }.getOrElse { err ->
+        "Logcat capture unavailable: ${err.message}"
+    }
+
+    private fun writeTextEntry(zos: ZipOutputStream, name: String, content: String) {
+        zos.putNextEntry(ZipEntry(name))
+        zos.write(content.toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+    }
+
+    private fun writeRedactedFileEntry(zos: ZipOutputStream, name: String, file: File) {
+        runCatching {
+            val content = DiagnosticsRedactor.redact(file.readText(Charsets.UTF_8))
+            writeTextEntry(zos, name, content)
+        }
+    }
+}

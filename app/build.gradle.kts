@@ -247,8 +247,8 @@ android {
         buildConfigField("boolean", "VIVO_ORIGIN", vivoOrigin.toString())
         minSdk = (project.findProperty("minSdk") as? String)?.toIntOrNull() ?: 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.2.8"
+        versionCode = 12
+        versionName = "1.2.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         (project.findProperty("targetAbis") as? String)?.let { prop ->
@@ -480,6 +480,9 @@ dependencies {
     implementation(libs.okhttp.core)
     implementation(libs.okhttp.logging)
     implementation(libs.jsoup)
+    // Standards-compliant ZIP / ZIP64 / Data-Descriptor / GZIP / TAR streaming for
+    // Spotify Extended History & Google Takeout exports (fixes Android zlib "invalid block lengths").
+    implementation("org.apache.commons:commons-compress:1.27.1")
 
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)

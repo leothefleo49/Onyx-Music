@@ -147,6 +147,7 @@ class ListeningStatsViewModel @Inject constructor(
     fun syncSpotifyRecentNow() = historySyncManager.syncSpotifyRecentHistory()
     fun deduplicateHistoryNow() = historySyncManager.deduplicateHistory()
     fun importHistoryFromUri(uri: Uri, fileNameHint: String? = null) = historySyncManager.importFromUri(uri, fileNameHint)
+    fun importHistoryFromGoogleDriveLink(urlOrId: String) = historySyncManager.importFromGoogleDriveLink(urlOrId)
     fun cancelHistorySync() = historySyncManager.cancelActiveSync()
     fun dismissSyncBanner() = historySyncManager.clearBanner()
 

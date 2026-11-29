@@ -143,6 +143,7 @@ internal fun PlaylistCard(
     currentTrack: com.lastwave.app.playback.PlayableTrack?,
     isPlaying: Boolean,
     playbackSource: String,
+    isActivePlaylist: Boolean? = null,
     onClick: () -> Unit,
     onExport: () -> Unit,
     onRename: () -> Unit,
@@ -158,7 +159,7 @@ internal fun PlaylistCard(
 ) {
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
-    val isThisPlaylistPlaying = isPlaying && playbackSource == playlist.title
+    val isThisPlaylistPlaying = isPlaying && (isActivePlaylist ?: (playbackSource == playlist.title))
     var menuExpanded by remember { mutableStateOf(false) }
 
     val interactionSource = remember { MutableInteractionSource() }
@@ -574,10 +575,14 @@ internal fun LocalSongsHeroCard(
 internal fun SpotifyPlaylistCard(
     playlist: com.lastwave.app.data.playlist.SpotifyUserPlaylist,
     position: com.lastwave.app.ui.common.GroupPosition = com.lastwave.app.ui.common.GroupPosition.SINGLE,
+    isPlaying: Boolean = false,
+    playbackSource: String = "",
+    isActivePlaylist: Boolean = false,
     onClick: () -> Unit,
 ) {
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val isLiked = playlist.id == "liked"
+    val isThisPlaylistPlaying = isPlaying && (isActivePlaylist || playbackSource.equals(playlist.name, ignoreCase = true))
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val cardScale by animateFloatAsState(
@@ -585,10 +590,19 @@ internal fun SpotifyPlaylistCard(
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
         label = "spCardScale",
     )
+    val cardBackground by animateColorAsState(
+        targetValue = if (isThisPlaylistPlaying) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        animationSpec = tween(350),
+        label = "spCardBg",
+    )
 
     Card(
         shape = com.lastwave.app.ui.common.groupShape(position),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        colors = CardDefaults.cardColors(containerColor = cardBackground),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -659,6 +673,11 @@ internal fun SpotifyPlaylistCard(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+                if (isThisPlaylistPlaying) {
+                    com.lastwave.app.ui.player.PlayingWaveBars(
+                        Modifier.align(Alignment.BottomEnd).padding(4.dp).size(24.dp, 18.dp),
+                    )
                 }
             }
 

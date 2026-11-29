@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.2.9] - 2026-11-29
+
+### 🛠️ Fixed
+* **Stopped Piano Remixes, Lo-Fi & Relaxing Covers Replacing Original Spotify Tracks + Beat/Onset Verification:**
+  * Hardened `TextMatch`, `InnerTubeMusicApiStreamResolver`, and `LosslessMusicApi` to reject unmarked piano, lo-fi, relaxing, sleep, lullaby, tribute, music-box, and instrumental covers across titles, albums, and derivative channel/artist names (fixing compound terms like `lo-fi` and removing the bug where `candidate.artist` accidentally ignored cover markers).
+  * Passed Spotify's authoritative `durationMs`, `isrc`, `spotifyId`, and `previewUrl` end-to-end (`SpotifyPlaylistImporter`, `FeedPlaylistDetailViewModel`, `LinkPlaybackResolver`, `MusicPlayer`) while tolerating extended intro/outro pauses on verified official artist uploads.
+  * Added pause-tolerant, quality-invariant `BeatMatchVerifier` (sliding onset-envelope cross-correlation against Spotify's preview) running asynchronously with 0 ms startup overhead — if an unmarked remix slips past text matching, Onyx automatically rejects that video ID and swaps to the beat-matched original recording.
+* **Immediate Live Sync for Spotify & YouTube Music:**
+  * Upgraded `AppVisibility` with reactive `visibilityFlow` so switching back from Spotify or YouTube Music immediately refreshes playlists and likes (no more missed 15s polling windows), tightened foreground sync cadence to 20s, invalidated `FeedPlaylistDetailViewModel` caches automatically whenever any playlist track count changes, and added pull-to-refresh + `LifecycleResumeEffect` + header Refresh on `FeedPlaylistDetailScreen`.
+* **Unified All-Source Liked Songs & True Red Heart Button Everywhere:**
+  * Merged Onyx, Spotify, YouTube Music, and Local liked tracks into Onyx's single **Liked Songs** playlist under **Library → All** (hiding duplicate Spotify/YTM liked cards in `All` while keeping them under their respective filters) and stopped `YtLikedSongsSync` from dropping Spotify-sourced likes or partial continuation pages.
+  * Fixed cross-service heart matching (`SpotifyTrackNormalizer` apostrophes like `Don't` → `dont`, joined `VEVO` channel splitting, collaborator-order invariance, and local-file canonical keys) and changed `PlayerLikeButton` to a vibrant true **Red (`#FF2442`)** heart.
+* **Library Recent Bumping & Stale Playlist Deduplication (25-Song vs 70+ Song Fix):**
+  * Added persisted `PlaylistRecencyStore` tracking last-played/modified timestamps and active playlist keys across Onyx, Spotify, and YouTube Music; unified **Library → Recent** sorting so playing any Spotify, YTM, or Onyx playlist immediately bumps it to the top and highlights the active live playlist card with animated wave bars.
+  * Deduplicated stale static local Spotify snapshots against live synced Spotify playlists and stopped `FeedPlaylistDetailViewModel` / `SpotifyPlaylistImporter` from dropping unmatched Spotify tracks (preserving all 70+ songs with authoritative Spotify metadata).
+* **Fixed `"Import failed: invalid block lengths"` on Official Spotify Extended History & Google Takeout Exports:**
+  * Replaced Android `java.util.zip.ZipInputStream` with Apache Commons Compress random-access `ZipFile` (Central Directory jump skipping multi-GB non-music entries in 0 ms) and data-descriptor-safe `ZipArchiveInputStream` plus `.tgz`/`.tar.gz`/`.gz`, nested `.zip`, and per-entry fault isolation.
+  * Registered direct **"Send / Share to Onyx"** (`ACTION_SEND` / `ACTION_VIEW`) for `.zip`, `.tgz`, `.gz`, `.json`, `.csv`, `.html`, and `drive.google.com` links.
+* **Cleaned Up Already-Granted Inline Permission Redirects:**
+  * Hid granted Notification Access cards in Scrobbler Settings, granted Zero-Tap Update setup banners in About & Update Dialog, and added `ON_RESUME` permission refreshes for Battery Optimization and Contacts prompts.
+
+### ✨ What's New
+* **Add Songs Directly to Spotify Playlists from Onyx:**
+  * Added `SpotifyPlaylistWriter` (Pathfinder v2 `addToPlaylist` / `addToLibrary` / `removeFromLibrary` with live web-player mutation hash discovery + REST Web API fallback) wired directly into Onyx's global **Add to Playlist** sheet (`PlayerViewModel` + `AddToPlaylistDialog`) with instant track-count updates and recency bumping.
+* **On-Screen / Bluetooth Internal Audio Song Detector (`Screen / BT` Mode):**
+  * Added `ScreenAudioRecognitionService` (`AudioPlaybackCapture` on Android 10+, excluding Onyx's own UID) so you can identify music playing on TikTok, Instagram Reels, YouTube Shorts, or any app on your screen — even when sound only plays through Bluetooth headphones — with a 60s wait window, `MediaSession` DRM fallback, **[Detect Again] / [Stop]** controls, and heads-up **[Play in Onyx]** match notifications.
+* **Zero-Download Google Drive Cloud Streaming Imports:**
+  * Added `GoogleDriveStreamImporter` and **"Import from Google Drive (No Download)"** in Stats & Scrobbler Settings supporting both signed-in Google Drive SAF streaming and direct `drive.google.com` link streaming (handling large-file confirmation forms) without writing multi-hundred-MB archives to local storage.
+* **Dedicated 24/7 Permissions & System Access Hub (`Settings → Permissions & System Access`):**
+  * Centralized live status and 1-tap management for Notification Access, Unrestricted Battery, Unknown Apps / Silent Updates, Notifications, Microphone, Local Audio, and Contacts.
+* **Developer Options, Full Action Flight Recorder & Auto-Bug Detector (`Settings → Developer Options`):**
+  * Added `FlightRecorder` capturing every tap, swipe, key press, screen navigation, playback event, background sync, network response, and error (with automatic secret/token/cookie/email redaction via `DiagnosticsRedactor`), real-time & log-scan `AutoBugDetector` (rage taps, unresponsive controls, playback stalls, import failures, HTTP error storms, ANR freezes), and 1-tap **Share / Save `.zip` Debug Bundle** export (`DebugBundleExporter`).
+
 ## [1.2.8] - 2026-11-24
 
 ### 🛠️ Fixed

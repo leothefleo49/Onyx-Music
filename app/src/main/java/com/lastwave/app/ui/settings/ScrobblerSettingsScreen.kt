@@ -488,6 +488,10 @@ class ScrobblerSettingsViewModel @Inject constructor(
         historySyncManager.importFromUri(uri, uri.lastPathSegment)
     }
 
+    fun importFromGoogleDriveLink(urlOrId: String) {
+        historySyncManager.importFromGoogleDriveLink(urlOrId)
+    }
+
     fun syncLastFmHistoryNow() = historySyncManager.syncLastFmFullHistory()
     fun syncYouTubeMusicHistoryNow() = historySyncManager.syncYouTubeMusicHistory()
     fun syncListenBrainzHistoryNow() = historySyncManager.syncListenBrainzFullHistory()
@@ -523,6 +527,8 @@ fun ScrobblerSettingsScreen(
 
     var showAddRuleDialog by remember { mutableStateOf(false) }
     var showAddAppPicker by remember { mutableStateOf(false) }
+    var showDriveImportDialog by remember { mutableStateOf(false) }
+    var driveLinkInput by remember { mutableStateOf("") }
     var blockedArtistInput by remember { mutableStateOf("") }
     var lbTokenInput by remember(uiState.settings.listenBrainzToken) {
         mutableStateOf(uiState.settings.listenBrainzToken)
@@ -629,61 +635,50 @@ fun ScrobblerSettingsScreen(
                 }
             }
 
-            // 1. Notification Listener Permission Status Card
-            item {
-                val granted = uiState.notificationAccessGranted
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = if (granted) {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    } else {
-                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+            // 1. Notification Listener Permission Prompt (hidden once granted — 24/7 details live in Settings -> Permissions)
+            if (!uiState.notificationAccessGranted) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (granted) Icons.Filled.NotificationsActive else Icons.Filled.NotificationsOff,
-                                contentDescription = null,
-                                tint = if (granted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (granted) {
-                                        stringResource(R.string.scrobbler_permission_granted)
-                                    } else {
-                                        stringResource(R.string.scrobbler_permission_missing)
-                                    },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Filled.NotificationsOff,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
                                 )
-                                Text(
-                                    text = if (granted && uiState.serviceConnected) {
-                                        "System listener active for external apps"
-                                    } else {
-                                        stringResource(R.string.scrobbler_permission_subtitle)
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        FilledTonalButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(
-                                        OnyxNotificationScrobblerService.notificationListenerSettingsIntent(),
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.scrobbler_permission_missing),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.scrobbler_permission_subtitle),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(stringResource(R.string.scrobbler_open_android_settings))
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            OnyxNotificationScrobblerService.notificationListenerSettingsIntent(),
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.scrobbler_open_android_settings))
+                            }
                         }
                     }
                 }
@@ -1209,6 +1204,7 @@ fun ScrobblerSettingsScreen(
                                     arrayOf(
                                         "application/zip",
                                         "application/json",
+                                        "application/gzip",
                                         "text/html",
                                         "text/csv",
                                         "text/plain",
@@ -1222,6 +1218,17 @@ fun ScrobblerSettingsScreen(
                             Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Import Lifetime Export (Spotify ZIP / Takeout HTML+JSON / CSV)")
+                        }
+
+                        // Zero-download Google Drive streaming importer
+                        OutlinedButton(
+                            onClick = { showDriveImportDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !uiState.isBusy && !sync.isRunning,
+                        ) {
+                            Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Import from Google Drive (No Download)")
                         }
 
                         Row(
@@ -1405,6 +1412,93 @@ fun ScrobblerSettingsScreen(
             },
         )
     }
+
+    if (showDriveImportDialog) {
+        GoogleDriveImportDialog(
+            linkValue = driveLinkInput,
+            onLinkChange = { driveLinkInput = it },
+            onPickFromDriveApp = {
+                showDriveImportDialog = false
+                importLauncher.launch(
+                    arrayOf(
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "application/json",
+                        "application/gzip",
+                        "text/html",
+                        "text/csv",
+                        "*/*",
+                    ),
+                )
+            },
+            onStreamLink = { link ->
+                showDriveImportDialog = false
+                driveLinkInput = ""
+                viewModel.importFromGoogleDriveLink(link)
+            },
+            onDismiss = { showDriveImportDialog = false },
+        )
+    }
+}
+
+@Composable
+internal fun GoogleDriveImportDialog(
+    linkValue: String,
+    onLinkChange: (String) -> Unit,
+    onPickFromDriveApp: () -> Unit,
+    onStreamLink: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val canStream = remember(linkValue) {
+        com.lastwave.app.data.scrobble.GoogleDriveStreamImporter.extractDriveFileId(linkValue) != null
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Import from Google Drive") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Stream Spotify Extended History or Google Takeout (.zip, .tgz, .json, .html) directly from Google Drive without downloading the archive to your phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilledTonalButton(
+                    onClick = onPickFromDriveApp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Browse Signed-in Google Drive")
+                }
+                Text(
+                    text = "Or paste a shared Google Drive link (\"Anyone with the link\"):",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = linkValue,
+                    onValueChange = onLinkChange,
+                    label = { Text("Google Drive link or file ID") },
+                    placeholder = { Text("https://drive.google.com/file/d/…") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onStreamLink(linkValue.trim()) },
+                enabled = canStream,
+            ) {
+                Text("Stream & Import")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

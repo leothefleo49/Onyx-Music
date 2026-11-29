@@ -340,3 +340,44 @@ Full audit of all prior Z.ai / ZCode chat messages plus new live issues:
 ### Delivered in 1.2.8
 - Fixed headphone playback freeze at `0:00`: removed off-looper `AudioSink.flush()` on `internalDirectOutput.availability` route transitions (and 6 other Main-thread `playerToSink[player]?.flush()` calls), replaced off-thread `sink.setPreferredDevice(...)` in `applyDacRoutingFor` with thread-safe `player.setPreferredAudioDevice(...)` only when USB DAC device ID changes, and fixed the render-stall watchdog blind spot for frozen playheads while `player.isPlaying == true` (even when `player.isLoading == true`) with 2.5s `FROZEN_PLAYHEAD_TIMEOUT_MS` tiered recovery (ExoPlayer seek reset → PCM16 compatibility sink & platform-decoder rebuild).
 - Rebuilt Android 12+ zero-tap silent full-APK self-updater (`AppUpdateManager`, `UpdateInstallReceiver`, `PackageReplacedReceiver`, `AppVisibility`, `MainShellActivity`, `AppUpdateDialog`, `SettingsScreen`): ETag-cached `onResume()` (15m cooldown) + 2h periodic checks, verified APK staging (Content-Length + ZIP magic + stale session cleanup), non-interrupting playback-aware silent auto-commit, 3-layer `STATUS_PENDING_USER_ACTION` confirmation delivery (foreground Activity launch + dialog button + notification fallback), instant offline **Claim Silent Update Ownership** 1-tap transfer from Chrome/Files (`applicationInfo.sourceDir` + `setRequestUpdateOwnership(true)` + `PACKAGE_SOURCE_STORE`), `ACTION_MY_PACKAGE_REPLACED` post-update cleanup/notification/relaunch, and optional Custom GitHub Release Feed URL override.
+
+---
+
+## Session 12 — 2026-11-29 (1.2.9 beat-matched playback, live sync, unified likes, Spotify playlist adds, ZIP/Drive streaming, screen/BT song detector, Permissions hub, Developer Options)
+
+### Message 1
+> Make more fixes to Onyx Musc:
+>
+> It played a  piano remix of a song instead of the actual song from Spotify, maybe it should use beat matching like rven if the quality is way lower or there is a longer pause at the beginning or end if its the exact same beat it should be a match idk. Idk its doing a lofi or relaxing beat of another one but it was supposed to play the original idk.
+>
+> Spotify and maybe other software I havent tested arent syncing immediately like they should. I added a song to a playlist and it didnt update, but the ones I added before updated somewhat fastish so idk maybe I clicked something. Fix that
+>
+> Like I said all liked songs on all my softwares should be in liked songs in Onyx which means in library in all under liked songs it shouldn't just be Spotify liked songs but all and also the heart button should be red on all those songs when played
+>
+> I'm playing a Spotify playlist and it Doesn’t bump it up to recent in library? Besides even worse it says I'm playing this version of the playlist with 25 songs but it has over 70 now and there is a version in library showing 70 which is almost all songs but anyways they are literally the same playlist so it should show me playing on the updated one.
+>
+> Also make it so I can add songs to my Spotify playlists too from Onyx.
+>
+> There needs to be developer options where i can export data of EVERY thing I ever click or swipe or do as an action and how the app responds and everything it does in the background and any error so I can send it to you to debug in cases. And also ayto bug detector in the logs too.
+>
+> Make it so the song detector has a mode where it works with whatever is on your screen even if the sound isn't coming out of speakers because Bluetooth but you are on social media and still wanna know the song being played.
+>
+> In parts where it needs special notification or other access in settings for that part of the settings or app to work, if enabled it shouldn't have a redirect to go to settings cuz its alreasy enabled lol. It shouldn't even say anything there. There should probably be a permissions section in settings somewhere that should show the details 24/7 though.
+>
+> When I tried to send my Spotify extended history I got directly from Spotify it couldn't  and said import failed invalid block lengths... same thing for my youtube and youtube music import
+>
+> If possible to import stuff from google drive without downloading locally add that option too.
+
+### Message 2
+> once done make sure to push to github as well so it updates
+
+### Delivered in 1.2.9
+- Hardened track matching against piano/lo-fi/relaxing/sleep/cover remixes (`TextMatch`, `InnerTubeMusicApiStreamResolver`, `LosslessMusicApi`) and wired pause-tolerant, quality-invariant `BeatMatchVerifier` onset-envelope verification into `MusicPlayer` with automatic fallback replacement when an unmarked cover slips through.
+- Made Spotify & YouTube Music sync instant on app switch (`AppVisibility.visibilityFlow`, 20s foreground poll, automatic `FeedPlaylistDetailViewModel` cache invalidation on count changes, pull-to-refresh + `LifecycleResumeEffect` on `FeedPlaylistDetailScreen`).
+- Unified Liked Songs across Onyx + Spotify + YouTube Music + Local under Library → All with vibrant red (`#FF2442`) heart button (`PlayerLikeButton`, `SpotifyTrackNormalizer`, `LikedSongsManager`, `TrackLikeController`, `YtLikedSongsSync`).
+- Added `PlaylistRecencyStore` bumping any played/modified Onyx, Spotify, or YTM playlist to the top of Recent, deduplicated stale local Spotify snapshots against live Spotify playlists, preserved all 70+ Spotify tracks without drops, and added active playing wave bars + highlight to `SpotifyPlaylistCard`.
+- Enabled adding songs directly from Onyx to Spotify playlists (`SpotifyPlaylistWriter` Pathfinder v2 `addToPlaylist` + REST fallback inside `PlayerViewModel` & `AddToPlaylistDialog`).
+- Fixed `"Import failed: invalid block lengths"` on Spotify Extended History & Google Takeout ZIPs via Apache Commons Compress random-access `ZipFile` + data-descriptor `ZipArchiveInputStream` + `.tgz`/`.gz` + direct Share-to-Onyx handling, and added zero-download Google Drive streaming (`GoogleDriveStreamImporter`).
+- Added **Screen / BT** song detector mode (`ScreenAudioRecognitionService` using Android 10+ `AudioPlaybackCapture` + `MediaSession` DRM fallback + Detect Again / Play in Onyx notifications).
+- Hid already-granted inline permission cards across Scrobbler, Updates, Battery, and Contacts, and added a 24/7 **Permissions & System Access** tab (`SettingsPermissionsSection`).
+- Added **Developer Options** (`FlightRecorder`, `AutoBugDetector`, `DebugBundleExporter`, `DeveloperOptionsSection`) capturing taps, swipes, keys, routes, playback, network, background events, errors, auto-detected issues, and 1-tap redacted `.zip` debug bundle sharing/saving.

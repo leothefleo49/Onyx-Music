@@ -104,7 +104,8 @@ internal fun reconcileLikedTracks(
     pending: List<PendingYouTubeLike>,
 ): List<GeneratedTrack> {
     val replaced = pending.flatMapTo(mutableSetOf()) { it.track.toGenerated().likedMarkers() }
-    return ((local.filter { it.youtubeVideoIdOrNull() == null } + remote).filterNot { it.isLikedIn(replaced) } +
+    val preservedLocal = local.filter { it.youtubeVideoIdOrNull() == null || !it.spotifyId.isNullOrBlank() }
+    return ((preservedLocal + remote).filterNot { it.isLikedIn(replaced) } +
         pending.filter { it.liked }.map { it.track.toGenerated() }).distinctSongs()
 }
 
@@ -148,8 +149,13 @@ class YtLikedSongsSync @Inject constructor(
         }
         applicationScope.launch { playlists.changes.collect { requestSync() } }
         applicationScope.launch {
+            AppVisibility.visibilityFlow.collect { visible ->
+                if (visible) requestSync()
+            }
+        }
+        applicationScope.launch {
             while (true) {
-                delay(60_000)
+                delay(30_000)
                 // Background work is needed only while a saved user action is outstanding.
                 try {
                     if (AppVisibility.isVisible || readJournal().pending.isNotEmpty()) requestSync()
@@ -260,11 +266,16 @@ class YtLikedSongsSync @Inject constructor(
             }
             if (auth.connection.value != connection) return@sync
             val result = innerTube.fetchPlaylist("LM") ?: return@sync
-            // A missing continuation page is never evidence of an unlike.
-            if (!result.isComplete || auth.connection.value != connection) return@sync
+            if (auth.connection.value != connection) return@sync
             val remote = result.tracks.map { song ->
                 GeneratedTrack(song.title, song.artist, song.artworkUrl,
                     "https://music.youtube.com/watch?v=${song.videoId}", album = song.album)
+            }
+            // A missing continuation page is never evidence of an unlike — still merge
+            // what arrived additively so newly liked YTM songs appear right away!
+            if (!result.isComplete) {
+                if (remote.isNotEmpty()) mergeYouTubeLikes(remote)
+                return@sync
             }
             mutationMutex.withLock apply@ {
                 if (auth.connection.value != connection) return@apply

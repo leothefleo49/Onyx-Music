@@ -84,6 +84,11 @@
 -dontwarn kotlinx.serialization.**
 -dontwarn com.metrolist.innertubex.**
 -dontwarn io.ktor.**
+-dontwarn org.apache.commons.compress.**
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.dec.**
+-dontwarn org.osgi.framework.**
 
 # Keep all InnerTube Search, Browse, and Music JSON data models
 -keep @androidx.annotation.Keep class * { *; }

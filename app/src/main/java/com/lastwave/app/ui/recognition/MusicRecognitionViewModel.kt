@@ -35,7 +35,7 @@ import kotlinx.coroutines.withContext
 
 enum class RecognitionError { PERMISSION, MICROPHONE, SILENCE, NO_MATCH, RATE_LIMITED, NETWORK }
 
-enum class RecognitionMode { SONG, LYRICS, HUM }
+enum class RecognitionMode { SONG, SCREEN, LYRICS, HUM }
 
 sealed interface RecognitionState {
     data object Idle : RecognitionState
@@ -53,7 +53,29 @@ class MusicRecognitionViewModel @Inject constructor(
     private val musicPlayer: MusicPlayer,
     private val routeNavigator: AppRouteNavigator,
     private val settingsPreferences: SettingsPreferences,
+    private val screenAudioManager: com.lastwave.app.data.recognition.ScreenAudioRecognitionManager,
 ) : ViewModel() {
+
+    val screenState = screenAudioManager.state
+    val isScreenCaptureRunning = screenAudioManager.isServiceRunning
+    val isScreenCaptureSupported: Boolean get() = screenAudioManager.isSupported()
+
+    fun startScreenCapture(context: android.content.Context, resultCode: Int, data: android.content.Intent) {
+        activeJob?.cancel()
+        screenAudioManager.startCapture(context, resultCode, data)
+    }
+
+    fun detectScreenAgain(context: android.content.Context) {
+        screenAudioManager.detectAgain(context)
+    }
+
+    fun stopScreenCapture(context: android.content.Context) {
+        screenAudioManager.stopCapture(context)
+    }
+
+    fun clearScreenResult() {
+        screenAudioManager.clearResult()
+    }
 
     private val _state = MutableStateFlow<RecognitionState>(RecognitionState.Idle)
     val state: StateFlow<RecognitionState> = _state.asStateFlow()

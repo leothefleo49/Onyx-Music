@@ -6,15 +6,19 @@ import androidx.lifecycle.viewModelScope
 import com.lastwave.app.data.feed.FeedRepository
 import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.music.InnerTubeMusicApi
-import com.lastwave.app.data.music.distinctPlaylistSongs
 import com.lastwave.app.data.music.YouTubeMusicTrack
 import com.lastwave.app.data.music.YouTubePlaylistResult
+import com.lastwave.app.data.music.distinctPlaylistSongs
+import com.lastwave.app.data.playlist.ExternalTrackRow
 import com.lastwave.app.data.playlist.PlaylistImportManager
+import com.lastwave.app.data.playlist.PlaylistRecencyStore
 import com.lastwave.app.data.playlist.PlaylistRepository
 import com.lastwave.app.data.playlist.SpotifyPlaylistImporter
 import com.lastwave.app.playback.MusicPlayer
 import com.lastwave.app.playback.PlayableTrack
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -56,16 +60,23 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     private val feedRepository: FeedRepository,
     private val spotifyPlaylistImporter: SpotifyPlaylistImporter,
     private val downloadManager: com.lastwave.app.data.download.TrackDownloadManager,
+    private val playlistRecencyStore: PlaylistRecencyStore,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow<FeedPlaylistDetailUiState>(FeedPlaylistDetailUiState.Loading)
     val uiState: StateFlow<FeedPlaylistDetailUiState> = _uiState.asStateFlow()
+
+    /**
+     * Authoritative Spotify metadata (spotifyId, isrc, previewUrl, durationMs) keyed by
+     * lowercase title|artist so PlayableTrack retains full beat-verification & heart info.
+     */
+    private val spotifyMetaByKey = ConcurrentHashMap<String, ExternalTrackRow>()
 
     init {
         // Progressive pages re-emit Success; only a new opening changes what "Play" would start.
         viewModelScope.launch {
             _uiState
                 .map { (it as? FeedPlaylistDetailUiState.Success)?.playlist?.tracks?.take(WARM_CANDIDATES).orEmpty() }
-                .distinctUntilChanged { a, b -> a.map { it.videoId } == b.map { it.videoId } }
+                .distinctUntilChanged { a, b -> a.map { it.videoId to it.title } == b.map { it.videoId to it.title } }
                 .collect { opening ->
                     if (opening.isNotEmpty()) musicPlayer.warmLikelyPlays(opening.map { it.toPlayableTrack() })
                 }
@@ -73,7 +84,6 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     }
 
     private var currentPlaylistId: String? = null
-
     private var loadJob: Job? = null
 
     fun load(playlistId: String, force: Boolean = false) {
@@ -113,16 +123,29 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                 liked -> "Your favorites"
                 else -> "YouTube Music"
             }
-            fun showTracks(tracks: List<YouTubeMusicTrack>) {
+            fun showTracks(
+                tracks: List<YouTubeMusicTrack>,
+                displayTitle: String = title,
+                displayAuthor: String = author,
+                displayArtwork: String? = null,
+                allowShrink: Boolean = false,
+            ) {
                 coroutineContext.ensureActive()
                 if (tracks.isEmpty()) return
                 val state = _uiState.value as? FeedPlaylistDetailUiState.Success
-                // Keep the larger warm snapshot until the full fetch catches up.
-                if (state != null && state.playlist.tracks.size > tracks.size) return
+                if (!allowShrink && state != null && state.playlist.tracks.size > tracks.size) return
+                val distinct = tracks.distinctBy { t ->
+                    t.videoId.takeIf { it.isNotBlank() } ?: "${t.title.lowercase(Locale.US)}|${t.artist.lowercase(Locale.US)}"
+                }
                 _uiState.value = FeedPlaylistDetailUiState.Success(
-                    YouTubePlaylistResult(id = playlistId, title = title, author = author,
-                        artworkUrl = tracks.firstOrNull()?.artworkUrl, trackCount = tracks.size,
-                        tracks = tracks.distinctPlaylistSongs()),
+                    YouTubePlaylistResult(
+                        id = playlistId,
+                        title = displayTitle.ifBlank { title },
+                        author = displayAuthor.ifBlank { author },
+                        artworkUrl = displayArtwork ?: distinct.firstOrNull()?.artworkUrl,
+                        trackCount = distinct.size,
+                        tracks = distinct,
+                    ),
                     isLoadingMore = true,
                 )
             }
@@ -142,54 +165,124 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             try {
                 val result = if (isSpotify) {
                     val spResult = if (isSpotifyLiked) {
-                        spotifyPlaylistImporter.fetchLikedSongs()
+                        spotifyPlaylistImporter.fetchLikedSongs(forceRefresh = force)
                     } else {
                         val cleanId = playlistId.removePrefix("sp_").removePrefix("spotify:playlist:")
-                        spotifyPlaylistImporter.fetchPlaylist(cleanId)
+                        spotifyPlaylistImporter.fetchPlaylist(cleanId, forceRefresh = force)
                     }
-                    val spTracks = mutableListOf<YouTubeMusicTrack>()
-                    val limiter = Semaphore(8)
+                    val spTitle = spResult.title.ifBlank { title }
+                    val spAuthor = spResult.author?.takeIf(String::isNotBlank) ?: author
+                    val spArt = spResult.artworkUrl
+
+                    // Preserve EVERY row immediately with authoritative Spotify metadata so no
+                    // song is ever silently dropped and playback works for all 70+ tracks immediately.
                     val totalRows = spResult.rows
-                    val firstWave = totalRows.take(4)
-                    val remainingWaves = totalRows.drop(4).chunked(16)
+                    totalRows.forEach { row ->
+                        spotifyMetaByKey[metaKey(row.title, row.artist)] = row
+                    }
+                    val workingTracks = totalRows.map { row ->
+                        YouTubeMusicTrack(
+                            videoId = "",
+                            title = row.title,
+                            artist = row.artist,
+                            album = row.album,
+                            artworkUrl = row.artworkUrl ?: spArt,
+                            durationSeconds = row.durationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 },
+                        )
+                    }.toMutableList()
+                    if (workingTracks.isNotEmpty()) {
+                        showTracks(
+                            tracks = workingTracks.toList(),
+                            displayTitle = spTitle,
+                            displayAuthor = spAuthor,
+                            displayArtwork = spArt,
+                            allowShrink = force,
+                        )
+                    }
+
+                    // Enrich videoIds progressively in waves WITHOUT overwriting Spotify title/artist
+                    // and WITHOUT dropping unmatched rows (MusicPlayer resolves lazily if empty).
+                    val limiter = Semaphore(8)
+                    val indices = totalRows.indices.toList()
+                    val firstWave = indices.take(6)
+                    val remainingWaves = indices.drop(6).chunked(16)
                     for (batch in listOf(firstWave).filter { it.isNotEmpty() } + remainingWaves) {
                         coroutineContext.ensureActive()
-                        val resolved = coroutineScope {
-                            batch.map { row ->
+                        val updates = coroutineScope {
+                            batch.map { idx ->
+                                val row = totalRows[idx]
                                 async {
                                     limiter.withPermit {
-                                        runCatching {
-                                            innerTube.findBestMatchOrNull(row.title, row.artist, prefetchStreams = false)?.copy(
-                                                album = row.album,
+                                        val match = runCatching {
+                                            innerTube.findBestMatchOrNull(
+                                                title = row.title,
+                                                artist = row.artist,
+                                                prefetchStreams = false,
+                                                expectedDurationMs = row.durationMs,
                                             )
                                         }.getOrNull()
+                                        idx to match
                                     }
                                 }
-                            }.awaitAll().filterNotNull()
+                            }.awaitAll()
                         }
-                        if (resolved.isNotEmpty()) {
-                            spTracks.addAll(resolved)
-                            showTracks(spTracks.toList())
+                        var changed = false
+                        for ((idx, match) in updates) {
+                            if (match != null && match.videoId.isNotBlank()) {
+                                val row = totalRows[idx]
+                                workingTracks[idx] = YouTubeMusicTrack(
+                                    videoId = match.videoId,
+                                    title = row.title,
+                                    artist = row.artist,
+                                    album = row.album ?: match.album,
+                                    artworkUrl = row.artworkUrl ?: match.artworkUrl ?: spArt,
+                                    durationSeconds = row.durationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 }
+                                        ?: match.durationSeconds,
+                                )
+                                changed = true
+                            }
+                        }
+                        if (changed) {
+                            showTracks(
+                                tracks = workingTracks.toList(),
+                                displayTitle = spTitle,
+                                displayAuthor = spAuthor,
+                                displayArtwork = spArt,
+                                allowShrink = true,
+                            )
                         }
                     }
-                    val distinct = spTracks.distinctPlaylistSongs()
+
+                    val finalTracks = workingTracks.distinctBy { t ->
+                        "${t.title.lowercase(Locale.US)}|${t.artist.lowercase(Locale.US)}|${t.videoId}"
+                    }
                     YouTubePlaylistResult(
                         id = playlistId,
-                        title = spResult.title.ifBlank { title },
-                        author = spResult.author?.takeIf(String::isNotBlank) ?: author,
-                        artworkUrl = spResult.artworkUrl ?: distinct.firstOrNull()?.artworkUrl,
-                        trackCount = distinct.size,
-                        tracks = distinct,
+                        title = spTitle,
+                        author = spAuthor,
+                        artworkUrl = spArt ?: finalTracks.firstOrNull()?.artworkUrl,
+                        trackCount = finalTracks.size,
+                        tracks = finalTracks,
                     )
                 } else if (recent) {
                     val taste = innerTube.fetchTasteSignals(recentLimit = 50, likedLimit = 0, feedLimit = 0)
                     taste.recentTracks.takeIf { it.isNotEmpty() }?.let { tracks ->
                         val distinct = tracks.distinctPlaylistSongs()
-                        YouTubePlaylistResult(id = playlistId, title = title, author = author,
-                            artworkUrl = distinct.firstOrNull()?.artworkUrl, trackCount = distinct.size, tracks = distinct)
+                        YouTubePlaylistResult(
+                            id = playlistId,
+                            title = title,
+                            author = author,
+                            artworkUrl = distinct.firstOrNull()?.artworkUrl,
+                            trackCount = distinct.size,
+                            tracks = distinct,
+                        )
                     }
                 } else {
-                    val fetched = innerTube.fetchPlaylist(if (liked) "LM" else playlistId, progressive = true, onPageLoaded = ::showTracks)
+                    val fetched = innerTube.fetchPlaylist(
+                        if (liked) "LM" else playlistId,
+                        progressive = true,
+                        onPageLoaded = { pageTracks -> showTracks(pageTracks) },
+                    )
                     if (fetched == null && liked) {
                         val localLiked = playlistRepository.getLikedSongs()?.tracks.orEmpty()
                         if (localLiked.isNotEmpty()) {
@@ -211,7 +304,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     throw java.io.IOException("Couldn't finish loading this playlist. Tap Retry.")
                 }
                 if (result != null) {
-                    val distinctTracks = result.tracks.distinctPlaylistSongs()
+                    val distinctTracks = if (isSpotify) result.tracks else result.tracks.distinctPlaylistSongs()
                     val finalPlaylist = result.copy(
                         id = playlistId,
                         title = if (liked || recent) title else result.title.ifBlank { title },
@@ -224,9 +317,6 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     }
                     _uiState.value = FeedPlaylistDetailUiState.Success(
                         finalPlaylist,
-                        // Truncated continuation pages still show what loaded, with
-                        // an inline retry for the remainder (fixes logged-out
-                        // playlists that previously collapsed to a dead Error).
                         isLoadingMore = false,
                         loadError = if (result.isComplete) null else "Some tracks couldn't load. Retry.",
                     )
@@ -279,6 +369,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     fun playTracks(tracks: List<YouTubeMusicTrack>, startIndex: Int = 0) {
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist ?: return
         if (tracks.isEmpty()) return
+        markPlaylistPlayed(playlist)
         musicPlayer.playQueue(
             tracks = tracks.map { it.toPlayableTrack() },
             startIndex = startIndex.coerceIn(0, tracks.lastIndex),
@@ -289,6 +380,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     fun shuffleTracks(tracks: List<YouTubeMusicTrack>) {
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist ?: return
         if (tracks.isEmpty()) return
+        markPlaylistPlayed(playlist)
         val playable = tracks.map { it.toPlayableTrack() }
         musicPlayer.playQueue(
             tracks = playable,
@@ -308,6 +400,15 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         shuffleTracks(playlist.tracks)
     }
 
+    private fun markPlaylistPlayed(playlist: YouTubePlaylistResult) {
+        val id = currentPlaylistId ?: playlist.id
+        val key = when {
+            id.startsWith("sp_") || id.startsWith("spotify:") -> PlaylistRecencyStore.spotifyKey(id)
+            else -> PlaylistRecencyStore.ytKey(id)
+        }
+        playlistRecencyStore.markPlayed(key, playlist.title)
+    }
+
     fun downloadAll(tracks: List<YouTubeMusicTrack>): Int {
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist
         var count = 0
@@ -325,6 +426,9 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         return count
     }
 
+    private fun metaKey(title: String, artist: String): String =
+        "${title.trim().lowercase(Locale.US)}|${artist.trim().lowercase(Locale.US)}"
+
     private fun GeneratedTrack.toYouTubeMusicTrack(): YouTubeMusicTrack = YouTubeMusicTrack(
         videoId = if (url.startsWith("http")) "" else url,
         title = name,
@@ -333,18 +437,35 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         artworkUrl = artworkUrl,
     )
 
-    private fun YouTubeMusicTrack.toPlayableTrack() = PlayableTrack(
-        title = title,
-        artist = artist,
-        album = album,
-        artworkUrl = artworkUrl,
-        videoId = videoId,
-        durationMs = durationSeconds?.takeIf { it > 0 }?.times(1_000L),
-    )
+    private fun YouTubeMusicTrack.toPlayableTrack(): PlayableTrack {
+        val meta = spotifyMetaByKey[metaKey(title, artist)]
+        return PlayableTrack(
+            title = title,
+            artist = artist,
+            album = album ?: meta?.album,
+            artworkUrl = artworkUrl ?: meta?.artworkUrl,
+            videoId = videoId.takeIf { it.isNotBlank() },
+            durationMs = meta?.durationMs ?: durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+            isrc = meta?.isrc,
+            spotifyId = meta?.spotifyId,
+            previewUrl = meta?.previewUrl,
+        )
+    }
 
-    private companion object {
-        const val WARM_CANDIDATES = 6
-        const val RESOLVED_CACHE_TTL_MS = 10L * 60L * 1000L
-        val resolvedPlaylistCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, YouTubePlaylistResult>>()
+    companion object {
+        private const val WARM_CANDIDATES = 6
+        private const val RESOLVED_CACHE_TTL_MS = 60L * 1000L
+        private val resolvedPlaylistCache = ConcurrentHashMap<String, Pair<Long, YouTubePlaylistResult>>()
+
+        fun invalidateCache(playlistId: String? = null) {
+            if (playlistId.isNullOrBlank()) {
+                resolvedPlaylistCache.clear()
+            } else {
+                resolvedPlaylistCache.remove(playlistId)
+                val clean = playlistId.removePrefix("sp_").removePrefix("sp:").removePrefix("spotify:playlist:")
+                resolvedPlaylistCache.remove("sp_$clean")
+                resolvedPlaylistCache.remove(clean)
+            }
+        }
     }
 }

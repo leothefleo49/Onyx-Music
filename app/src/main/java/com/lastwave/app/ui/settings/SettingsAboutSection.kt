@@ -583,6 +583,7 @@ internal fun MoreFromUsCard(
 internal fun AboutCard(
     versionName: String,
     appIcon: AppIcon = AppIcon.DEFAULT,
+    onOpenDeveloperOptions: () -> Unit = {},
 ) {
     val context = LocalContext.current
     Card(
@@ -604,6 +605,7 @@ internal fun AboutCard(
             Surface(
                 shape = ExpressivePillShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
+                onClick = onOpenDeveloperOptions,
             ) {
                 Text(
                     "Version $versionName",

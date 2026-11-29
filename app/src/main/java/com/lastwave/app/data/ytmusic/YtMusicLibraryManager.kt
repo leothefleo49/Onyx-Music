@@ -139,6 +139,11 @@ class YtMusicLibraryManager @Inject constructor(
         // Only while a screen is shown: polling in a UI-less background
         // process got the app killed for excessive CPU.
         applicationScope.launch {
+            AppVisibility.visibilityFlow.collect { visible ->
+                if (visible && auth.connection.value.isConnected) refresh()
+            }
+        }
+        applicationScope.launch {
             while (true) {
                 delay(REALTIME_REFRESH_MS)
                 if (AppVisibility.isVisible && auth.connection.value.isConnected) refresh()
@@ -224,10 +229,14 @@ class YtMusicLibraryManager @Inject constructor(
             if (!resolvedArt.isNullOrBlank()) {
                 knownArtworkByRemoteId[summary.id] = resolvedArt
             }
+            val resolvedCountText = summary.trackCountText?.takeIf { parseTrackCount(it) != null }
+                ?: previousSummary?.trackCountText
+            if (previousSummary != null && resolvedCountText != previousSummary.trackCountText) {
+                details.remove(localId)
+            }
             summary.copy(
                 artworkUrl = resolvedArt,
-                trackCountText = summary.trackCountText?.takeIf { parseTrackCount(it) != null }
-                    ?: previousSummary?.trackCountText,
+                trackCountText = resolvedCountText,
             )
         }
         val allRemote = stableAccount.map(::summaryToPlaylist)

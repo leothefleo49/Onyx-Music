@@ -94,6 +94,8 @@ fun ListeningStatsScreen(
     var showCustomDatePicker by remember { mutableStateOf(false) }
     var showWrapped by remember { mutableStateOf(false) }
     var showSyncHubSheet by remember { mutableStateOf(false) }
+    var showDriveImportDialog by remember { mutableStateOf(false) }
+    var driveLinkInput by remember { mutableStateOf("") }
 
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -905,7 +907,7 @@ fun ListeningStatsScreen(
                     onClick = {
                         showSyncHubSheet = false
                         importFileLauncher.launch(
-                            arrayOf("application/zip", "application/json", "text/html", "text/csv", "text/plain", "*/*"),
+                            arrayOf("application/zip", "application/json", "application/gzip", "text/html", "text/csv", "text/plain", "*/*"),
                         )
                     },
                     enabled = !uiState.syncProgress.isRunning,
@@ -914,6 +916,18 @@ fun ListeningStatsScreen(
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Import Lifetime Export (Spotify ZIP / Takeout HTML+JSON / CSV)")
+                }
+                androidx.compose.material3.OutlinedButton(
+                    onClick = {
+                        showSyncHubSheet = false
+                        showDriveImportDialog = true
+                    },
+                    enabled = !uiState.syncProgress.isRunning,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Import from Google Drive (No Download)")
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -965,6 +979,33 @@ fun ListeningStatsScreen(
                 }
             }
         }
+    }
+
+    if (showDriveImportDialog) {
+        com.lastwave.app.ui.settings.GoogleDriveImportDialog(
+            linkValue = driveLinkInput,
+            onLinkChange = { driveLinkInput = it },
+            onPickFromDriveApp = {
+                showDriveImportDialog = false
+                importFileLauncher.launch(
+                    arrayOf(
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "application/json",
+                        "application/gzip",
+                        "text/html",
+                        "text/csv",
+                        "*/*",
+                    ),
+                )
+            },
+            onStreamLink = { link ->
+                showDriveImportDialog = false
+                driveLinkInput = ""
+                viewModel.importHistoryFromGoogleDriveLink(link)
+            },
+            onDismiss = { showDriveImportDialog = false },
+        )
     }
 
     uiState.selectedArtistDetail?.let { artistDetail ->

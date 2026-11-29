@@ -1,0 +1,287 @@
+package com.lastwave.app.data.spotify
+
+import android.net.Uri
+import android.util.Log
+import com.lastwave.app.data.playlist.PlaylistRecencyStore
+import com.lastwave.app.data.playlist.SpotifyPlaylistImporter
+import com.lastwave.app.data.spotify.mirror.SpotifyMatchResult
+import com.lastwave.app.data.spotify.mirror.SpotifyTrackMatcher
+import com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
+import com.lastwave.app.playback.PlayableTrack
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+private const val TAG = "SpotifyPlaylistWriter"
+private const val PATHFINDER_ENDPOINT = "https://api-partner.spotify.com/pathfinder/v2/query"
+private const val DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+/**
+ * Performs live write mutations against the user's connected Spotify account:
+ * - Adding tracks from Onyx into any Spotify playlist (Pathfinder v2 GraphQL `addToPlaylist`
+ *   with automatic live-hash discovery + Spotify Web API REST fallback).
+ * - Liking / unliking tracks in Spotify Liked Songs (Pathfinder v2 `addToLibrary` /
+ *   `removeFromLibrary` + REST `/v1/me/tracks` fallback).
+ */
+@Singleton
+class SpotifyPlaylistWriter @Inject constructor(
+    okHttpClient: OkHttpClient,
+    private val spotifyAuthRepository: SpotifyAuthRepository,
+    private val spotifyTrackMatcher: SpotifyTrackMatcher,
+    private val spotifyPlaylistImporter: SpotifyPlaylistImporter,
+    private val playlistRecencyStore: PlaylistRecencyStore,
+) {
+    private val client = okHttpClient.newBuilder()
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+    private val json = Json { ignoreUnknownKeys = true }
+
+    data class AddResult(
+        val success: Boolean,
+        val spotifyTrackUri: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    /**
+     * Resolves [track] to a Spotify track URI and appends it to [playlistId].
+     */
+    suspend fun addTrackToPlaylist(
+        playlistId: String,
+        track: PlayableTrack,
+        playlistTitle: String? = null,
+    ): AddResult = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = playlistId
+            .removePrefix("sp_")
+            .removePrefix("sp:")
+            .removePrefix("spotify:playlist:")
+            .trim()
+        if (cleanPlaylistId.isBlank()) {
+            return@withContext AddResult(false, errorMessage = "Invalid Spotify playlist ID")
+        }
+
+        val token = spotifyAuthRepository.getPersonalToken()
+            ?: return@withContext AddResult(false, errorMessage = "Connect Spotify to add tracks to Spotify playlists")
+        val clientToken = spotifyAuthRepository.getClientToken()
+
+        val trackUri = resolveSpotifyTrackUri(track)
+            ?: return@withContext AddResult(false, errorMessage = "Couldn't match '${track.title}' on Spotify")
+
+        val playlistUri = "spotify:playlist:$cleanPlaylistId"
+
+        // 1. Primary path: Spotify Web Player Pathfinder v2 GraphQL mutation
+        val pathfinderOk = executeAddToPlaylistPathfinder(
+            playlistUri = playlistUri,
+            trackUri = trackUri,
+            token = token,
+            clientToken = clientToken,
+        )
+
+        // 2. Fallback path: Official Spotify Web API REST POST /v1/playlists/{id}/tracks
+        val added = pathfinderOk || executeAddToPlaylistRest(
+            playlistId = cleanPlaylistId,
+            trackUri = trackUri,
+            token = token,
+        )
+
+        if (added) {
+            spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+            playlistRecencyStore.markModified(
+                key = PlaylistRecencyStore.spotifyKey(cleanPlaylistId),
+                title = playlistTitle,
+            )
+            Log.i(TAG, "Added $trackUri to Spotify playlist $cleanPlaylistId (via ${if (pathfinderOk) "pathfinder" else "rest"})")
+            AddResult(success = true, spotifyTrackUri = trackUri)
+        } else {
+            AddResult(false, spotifyTrackUri = trackUri, errorMessage = "Spotify rejected adding to this playlist")
+        }
+    }
+
+    /**
+     * Resolves a track to its `spotify:track:<id>` URI using direct metadata first,
+     * falling back to [SpotifyTrackMatcher] (ISRC + catalog fuzzy match).
+     */
+    suspend fun resolveSpotifyTrackUri(track: PlayableTrack): String? = withContext(Dispatchers.IO) {
+        SpotifyTrackNormalizer.extractSpotifyUri(track)?.let { return@withContext it }
+        try {
+            when (val match = spotifyTrackMatcher.resolveTrack(track)) {
+                is SpotifyMatchResult.Matched -> {
+                    SpotifyTrackNormalizer.extractSpotifyUri(match.entity.spotifyUri)
+                }
+                is SpotifyMatchResult.LocalOnly -> null
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed resolving Spotify URI for '${track.title}': ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Two-way Spotify Liked Songs mutation: tries Pathfinder `addToLibrary` / `removeFromLibrary`
+     * first (works with web-player session tokens), then falls back to REST `/v1/me/tracks`.
+     */
+    suspend fun setTrackLiked(spotifyTrackIdOrUri: String, liked: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val trackUri = SpotifyTrackNormalizer.extractSpotifyUri(spotifyTrackIdOrUri) ?: return@withContext false
+        val cleanId = trackUri.removePrefix("spotify:track:")
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext false
+        val clientToken = spotifyAuthRepository.getClientToken()
+
+        val operation = if (liked) {
+            SpotifyWebPlayer.ADD_TO_LIBRARY_OPERATION
+        } else {
+            SpotifyWebPlayer.REMOVE_FROM_LIBRARY_OPERATION
+        }
+        val hash = resolveOperationHash(operation, SpotifyWebPlayer.LIBRARY_MUTATION_FALLBACK_HASH)
+        val payload = buildJsonObject {
+            put("operationName", operation)
+            putJsonObject("variables") {
+                put(
+                    "libraryItemUris",
+                    buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(trackUri)) },
+                )
+            }
+            putJsonObject("extensions") {
+                putJsonObject("persistedQuery") {
+                    put("version", 1)
+                    put("sha256Hash", hash)
+                }
+            }
+        }.toString()
+
+        if (postPathfinder(payload, token, clientToken)) {
+            spotifyPlaylistImporter.invalidateCache()
+            return@withContext true
+        }
+        // Fallback to REST /v1/me/tracks
+        val restOk = spotifyPlaylistImporter.setSpotifyTrackLiked(cleanId, liked)
+        if (restOk) spotifyPlaylistImporter.invalidateCache()
+        restOk
+    }
+
+    private suspend fun executeAddToPlaylistPathfinder(
+        playlistUri: String,
+        trackUri: String,
+        token: String,
+        clientToken: String?,
+    ): Boolean {
+        val hash = resolveOperationHash(
+            SpotifyWebPlayer.ADD_TO_PLAYLIST_OPERATION,
+            SpotifyWebPlayer.ADD_TO_PLAYLIST_FALLBACK_HASH,
+        )
+        val payload = buildJsonObject {
+            put("operationName", SpotifyWebPlayer.ADD_TO_PLAYLIST_OPERATION)
+            putJsonObject("variables") {
+                put("playlistUri", playlistUri)
+                put(
+                    "playlistItemUris",
+                    buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(trackUri)) },
+                )
+                putJsonObject("newPosition") {
+                    put("moveType", "BOTTOM_OF_PLAYLIST")
+                    put("fromUid", kotlinx.serialization.json.JsonNull)
+                }
+                put("interactionId", kotlinx.serialization.json.JsonNull)
+            }
+            putJsonObject("extensions") {
+                putJsonObject("persistedQuery") {
+                    put("version", 1)
+                    put("sha256Hash", hash)
+                }
+            }
+        }.toString()
+
+        if (postPathfinder(payload, token, clientToken)) return true
+
+        // If the cached hash rotated, force-refresh Spotify's web-player bundle once and retry.
+        val refreshedScript = runCatching { SpotifyWebPlayer.script(client, forceRefresh = true) }.getOrNull()
+        val refreshedHash = refreshedScript?.let {
+            SpotifyWebPlayer.queryHash(it, SpotifyWebPlayer.ADD_TO_PLAYLIST_OPERATION)
+        }
+        if (!refreshedHash.isNullOrBlank() && refreshedHash != hash) {
+            val retryPayload = payload.replace(hash, refreshedHash)
+            return postPathfinder(retryPayload, token, clientToken)
+        }
+        return false
+    }
+
+    private fun executeAddToPlaylistRest(
+        playlistId: String,
+        trackUri: String,
+        token: String,
+    ): Boolean {
+        val payload = buildJsonObject {
+            put(
+                "uris",
+                buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(trackUri)) },
+            )
+        }.toString()
+        val request = Request.Builder()
+            .url("https://api.spotify.com/v1/playlists/${Uri.encode(playlistId)}/tracks")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return runCatching {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "REST addToPlaylist failed HTTP ${resp.code}")
+                }
+                resp.isSuccessful
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun postPathfinder(
+        payload: String,
+        token: String,
+        clientToken: String?,
+    ): Boolean {
+        val builder = Request.Builder()
+            .url(PATHFINDER_ENDPOINT)
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", DESKTOP_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+        if (!clientToken.isNullOrBlank()) {
+            builder.header("Client-Token", clientToken)
+        }
+        return runCatching {
+            client.newCall(builder.build()).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "Pathfinder mutation HTTP ${resp.code}: ${body.take(180)}")
+                    return@use false
+                }
+                if (body.contains("PersistedQueryNotFound") || body.contains("\"errors\"")) {
+                    Log.w(TAG, "Pathfinder mutation GraphQL error: ${body.take(200)}")
+                    return@use false
+                }
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun resolveOperationHash(operation: String, fallback: String): String {
+        val script = runCatching { SpotifyWebPlayer.script(client) }.getOrNull()
+        return script?.let { SpotifyWebPlayer.queryHash(it, operation) } ?: fallback
+    }
+}

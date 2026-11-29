@@ -37,17 +37,28 @@ import kotlinx.serialization.json.Json
  * a song whose id was already liked under another title (YouTube titles carry
  * "(Official Video)" etc.) showed as not liked, and liking it wrote nothing.
  */
-internal fun GeneratedTrack.likedMarkers(): List<String> =
-    if (isLocalFile()) {
+internal fun GeneratedTrack.likedMarkers(): List<String> {
+    val normKeys = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
+        .canonicalTrackKeys(name, artist)
+        .map { "norm:$it" }
+    val spMarker = spotifyId?.takeIf { it.isNotBlank() }?.let { "sp:$it" }
+    return if (isLocalFile()) {
         val normalizedUrl = url.trim().removePrefix("file://")
-        listOfNotNull(normalizedUrl.takeIf { it.isNotBlank() }?.let { "local:$it" })
+        buildList {
+            normalizedUrl.takeIf { it.isNotBlank() }?.let { add("local:$it") }
+            if (key.isNotBlank()) add(key)
+            spMarker?.let(::add)
+            addAll(normKeys)
+        }
     } else {
-        val norm = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
-            .canonicalTrackKey(name, artist)
-            .takeIf { it.isNotBlank() }
-            ?.let { "norm:$it" }
-        listOfNotNull(key, youtubeVideoIdOrNull()?.let { "vid:$it" }, norm)
+        buildList {
+            if (key.isNotBlank()) add(key)
+            youtubeVideoIdOrNull()?.let { add("vid:$it") }
+            spMarker?.let(::add)
+            addAll(normKeys)
+        }
     }
+}
 
 /** Whether this track is liked according to a heart-state set. */
 fun GeneratedTrack.isLikedIn(likedKeys: Set<String>): Boolean =

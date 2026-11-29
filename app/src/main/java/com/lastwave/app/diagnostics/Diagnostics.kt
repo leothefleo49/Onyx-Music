@@ -32,6 +32,7 @@ object Diagnostics {
             SessionMarker.markRunning(context)
 
             AppLog.install(context)
+            FlightRecorder.install(context)
             CrashHandler.install(context)
 
             AppLog.i(TAG, "Diagnostics starting (pid=${android.os.Process.myPid()})")
@@ -90,6 +91,7 @@ object Diagnostics {
     /** Writes everything queued right now. Called when the app goes to the background. */
     fun flush() {
         runCatching { AppLog.flush() }
+        runCatching { FlightRecorder.flush() }
     }
 
     private fun startAnrWatchdog() {
@@ -97,6 +99,7 @@ object Diagnostics {
         val started = AnrWatchdog { stalledMillis, mainStack ->
             runCatching {
                 AppLog.e(TAG, "Main thread stalled for ${stalledMillis}ms")
+                FlightRecorder.recordError("AnrWatchdog", "Main thread stalled for ${stalledMillis}ms")
                 CrashRecorder.record(
                     type = CrashType.ANR,
                     detail = buildString {

@@ -120,6 +120,8 @@ import androidx.compose.material.icons.filled.FilterTiltShift
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BubbleChart
@@ -360,6 +362,20 @@ enum class SettingsTab(
         title = "Data",
         subtitle = "Cache cleanup, Export & Import settings, Database tools",
         icon = Icons.Filled.Backup,
+    ),
+    PERMISSIONS(
+        titleRes = R.string.set_cat_permissions,
+        subtitleRes = R.string.set_cat_permissions_sub,
+        title = "Permissions & System Access",
+        subtitle = "Notification access, battery, mic, storage & silent updates",
+        icon = Icons.Filled.Security,
+    ),
+    DEVELOPER(
+        titleRes = R.string.set_cat_developer,
+        subtitleRes = R.string.set_cat_developer_sub,
+        title = "Developer Options",
+        subtitle = "Action recorder, auto-bug detector & debug bundle export",
+        icon = Icons.Filled.BugReport,
     ),
     ABOUT(
         titleRes = R.string.set_cat_about,
@@ -865,11 +881,11 @@ fun SettingsScreen(
                             }
                         }
 
-                        // Group 4: Storage, Backup, Modules & Help
+                        // Group 4: Storage, Permissions, Developer Options, Modules & Help
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                SectionLabel("Data, Add-ons & Help")
-                                SettingsGroup(rowCount = 3) { index, position ->
+                                SectionLabel("Data, Permissions & Developer")
+                                SettingsGroup(rowCount = 5) { index, position ->
                                     when (index) {
                                         0 -> SettingsActionCard(
                                             icon = Icons.Filled.Backup,
@@ -881,6 +897,26 @@ fun SettingsScreen(
                                             position = position,
                                         )
                                         1 -> SettingsActionCard(
+                                            icon = Icons.Filled.Security,
+                                            iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            title = "Permissions & System Access",
+                                            subtitle = "Notification access, battery, mic, contacts & silent updates",
+                                            onClick = { activeTab = SettingsTab.PERMISSIONS },
+                                            position = position,
+                                            isHighlighted = (highlightedSettingId?.startsWith("permissions.") == true),
+                                        )
+                                        2 -> SettingsActionCard(
+                                            icon = Icons.Filled.BugReport,
+                                            iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            title = "Developer Options",
+                                            subtitle = "Action recorder, auto-bug detector & .zip debug export",
+                                            onClick = { activeTab = SettingsTab.DEVELOPER },
+                                            position = position,
+                                            isHighlighted = (highlightedSettingId?.startsWith("developer.") == true),
+                                        )
+                                        3 -> SettingsActionCard(
                                             icon = Icons.Filled.Extension,
                                             iconContainer = MaterialTheme.colorScheme.secondaryContainer,
                                             iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -943,7 +979,14 @@ fun SettingsScreen(
                                     else -> "Hi-Res (24-bit / 192 kHz FLAC)"
                                 }
 
-                                val isIgnored = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+                                var batteryCheckTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+                                androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+                                    batteryCheckTick++
+                                    onPauseOrDispose { }
+                                }
+                                val isIgnored = remember(batteryCheckTick) {
+                                    BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+                                }
                                 val hfSettings by viewModel.autoMixSettings.collectAsStateWithLifecycle()
                                 val audioRows = buildList<@Composable (GroupPosition) -> Unit> {
                                     add { position ->
@@ -2578,6 +2621,21 @@ fun SettingsScreen(
                         }
                     }
 
+                    SettingsTab.PERMISSIONS -> {
+                        item {
+                            SettingsPermissionsContent(
+                                updateInfo = updateInfo,
+                                onClaimSilentUpdates = { ctx -> viewModel.claimSilentUpdateOwnership(ctx) },
+                            )
+                        }
+                    }
+
+                    SettingsTab.DEVELOPER -> {
+                        item {
+                            DeveloperOptionsContent()
+                        }
+                    }
+
                     SettingsTab.ABOUT -> {
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2737,6 +2795,7 @@ fun SettingsScreen(
                     AboutCard(
                         versionName = appVersionName(context),
                         appIcon = theme?.appIcon ?: AppIcon.DEFAULT,
+                        onOpenDeveloperOptions = { activeTab = SettingsTab.DEVELOPER },
                     )
 
                     var showCustomFeedDialog by rememberSaveable { mutableStateOf(false) }
@@ -2744,9 +2803,13 @@ fun SettingsScreen(
                         mutableStateOf(updateInfo.customReleaseApiUrl)
                     }
 
-                    SettingsGroup(rowCount = 4) { index, position ->
-                        when (index) {
-                            0 -> SettingsActionCard(
+                    val zeroTapNeedsAction = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                        updateInfo.autoInstallUpdates &&
+                        !(updateInfo.canInstallUnknownApps && updateInfo.isSelfOwnedInstaller)
+
+                    val updateAboutRows = buildList<@Composable (GroupPosition) -> Unit> {
+                        add { position ->
+                            SettingsActionCard(
                                 icon = Icons.Filled.CloudDownload,
                                 iconContainer = if (updateInfo.isUpdateAvailable || updateInfo.isStagedReady) {
                                     MaterialTheme.colorScheme.primaryContainer
@@ -2783,7 +2846,9 @@ fun SettingsScreen(
                                 position = position,
                                 isHighlighted = (highlightedSettingId == "about.check_updates"),
                             )
-                            1 -> SettingsToggleCard(
+                        }
+                        add { position ->
+                            SettingsToggleCard(
                                 icon = Icons.Filled.AutoAwesome,
                                 iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -2797,59 +2862,49 @@ fun SettingsScreen(
                                 onCheckedChange = viewModel::setAutoInstallUpdates,
                                 position = position,
                             )
-                            2 -> {
-                                val zeroTapActive = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
-                                    updateInfo.canInstallUnknownApps && updateInfo.isSelfOwnedInstaller
-                                val setupTitle = when {
-                                    zeroTapActive -> "Zero-Tap Auto-Updates Active"
-                                    android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ->
-                                        "Custom Update Feed"
-                                    !updateInfo.canInstallUnknownApps ->
-                                        "Activate Zero-Tap Updates (Step 1 of 2)"
-                                    else ->
-                                        "Claim Silent Update Ownership (Step 2 of 2)"
+                        }
+                        // Only show inline setup redirect while permission/ownership is still needed;
+                        // once enabled, stay clean here (24/7 details live in Settings -> Permissions).
+                        if (zeroTapNeedsAction) {
+                            add { position ->
+                                val setupTitle = if (!updateInfo.canInstallUnknownApps) {
+                                    "Activate Zero-Tap Updates (Step 1 of 2)"
+                                } else {
+                                    "Claim Silent Update Ownership (Step 2 of 2)"
                                 }
-                                val setupSubtitle = when {
-                                    zeroTapActive -> {
-                                        val feedNote = updateInfo.customReleaseApiUrl
-                                            .takeIf { it.isNotBlank() }
-                                            ?.let { " • Custom feed active" }
-                                            .orEmpty()
-                                        "Onyx owns its own updates — future releases install silently with zero taps$feedNote. Tap to edit feed."
-                                    }
-                                    android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ->
-                                        "Android 12+ required for silent installs • Tap to configure custom GitHub release feed"
-                                    !updateInfo.canInstallUnknownApps ->
-                                        "Tap to allow Onyx Music to install unknown apps, then press Back"
-                                    else ->
-                                        "Instant 1-tap offline confirmation transfers update ownership from Chrome/Files to Onyx forever"
+                                val setupSubtitle = if (!updateInfo.canInstallUnknownApps) {
+                                    "Tap to allow Onyx Music to install unknown apps, then press Back"
+                                } else {
+                                    "Instant 1-tap offline confirmation transfers update ownership to Onyx forever"
                                 }
                                 SettingsActionCard(
-                                    icon = if (zeroTapActive) Icons.Filled.Check else Icons.Filled.Bolt,
-                                    iconContainer = if (zeroTapActive) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.tertiaryContainer
-                                    },
-                                    iconTint = if (zeroTapActive) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onTertiaryContainer
-                                    },
+                                    icon = Icons.Filled.Bolt,
+                                    iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
+                                    iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
                                     title = setupTitle,
                                     subtitle = setupSubtitle,
-                                    onClick = {
-                                        if (zeroTapActive || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
-                                            customFeedDraft = updateInfo.customReleaseApiUrl
-                                            showCustomFeedDialog = true
-                                        } else {
-                                            viewModel.claimSilentUpdateOwnership(context)
-                                        }
-                                    },
+                                    onClick = { viewModel.claimSilentUpdateOwnership(context) },
                                     position = position,
                                 )
                             }
-                            else -> SettingsActionCard(
+                        }
+                        add { position ->
+                            SettingsActionCard(
+                                icon = Icons.Filled.Tune,
+                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                title = "Custom Update Feed",
+                                subtitle = updateInfo.customReleaseApiUrl.takeIf { it.isNotBlank() }
+                                    ?: "Using official Onyx Music GitHub releases",
+                                onClick = {
+                                    customFeedDraft = updateInfo.customReleaseApiUrl
+                                    showCustomFeedDialog = true
+                                },
+                                position = position,
+                            )
+                        }
+                        add { position ->
+                            SettingsActionCard(
                                 icon = Icons.Filled.Code,
                                 iconContainer = MaterialTheme.colorScheme.secondaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -2865,6 +2920,10 @@ fun SettingsScreen(
                                 isHighlighted = (highlightedSettingId == "about.source_code" || highlightedSettingId == "about.desktop_app"),
                             )
                         }
+                    }
+
+                    SettingsGroup(rowCount = updateAboutRows.size) { index, position ->
+                        updateAboutRows[index](position)
                     }
 
                     if (showCustomFeedDialog) {

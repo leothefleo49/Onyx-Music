@@ -118,10 +118,27 @@ object NetworkModule {
             val started = SystemClock.elapsedRealtime()
             try {
                 val response = chain.proceed(request)
-                log(request, SystemClock.elapsedRealtime() - started, response.code)
+                val elapsed = SystemClock.elapsedRealtime() - started
+                log(request, elapsed, response.code)
+                com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
+                    method = request.method,
+                    host = request.url.host,
+                    path = request.url.encodedPath,
+                    code = response.code,
+                    durationMs = elapsed,
+                )
                 return response
             } catch (error: Exception) {
-                log(request, SystemClock.elapsedRealtime() - started, 0)
+                val elapsed = SystemClock.elapsedRealtime() - started
+                log(request, elapsed, 0)
+                com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
+                    method = request.method,
+                    host = request.url.host,
+                    path = request.url.encodedPath,
+                    code = null,
+                    durationMs = elapsed,
+                    error = "${error.javaClass.simpleName}: ${error.message}",
+                )
                 throw error
             }
         }

@@ -16,10 +16,14 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.nio.channels.SeekableByteChannel
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
-import java.util.zip.ZipInputStream
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipFile
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 
 /**
  * Pure Kotlin serializer & universal multi-platform importer for Onyx scrobble history.
@@ -111,14 +115,19 @@ object ScrobbleImportExport {
     }
 
     /**
-     * Reads either a raw `.zip` archive (Spotify / Google Takeout / Pano / stats.fm exports)
-     * or a single `.json` / `.jsonl` / `.html` / `.csv` stream and auto-detects the source format.
-     * Streams ZIP entries directly without loading the entire archive into RAM (prevents OOM on
-     * multi-year Google Takeout or Spotify Extended History archives).
+     * Reads either a raw `.zip` / `.tgz` / `.tar.gz` / `.gz` archive (Spotify / Google Takeout /
+     * Pano / stats.fm exports) or a single `.json` / `.jsonl` / `.html` / `.csv` stream and
+     * auto-detects the source format. Uses Apache Commons Compress so ZIP64, General Purpose
+     * Bit 3 Streaming Data Descriptors, and huge multi-year Takeout archives never trigger
+     * Android zlib's `"invalid block lengths"` error or OOM.
      */
-    fun importFromStream(input: InputStream, fileNameHint: String? = null): ImportResult {
+    fun importFromStream(
+        input: InputStream,
+        fileNameHint: String? = null,
+        onProgress: ((String) -> Unit)? = null,
+    ): ImportResult {
         val buffered = java.io.BufferedInputStream(input, 64 * 1024)
-        buffered.mark(8)
+        buffered.mark(16)
         val header = ByteArray(4)
         val read = buffered.read(header)
         buffered.reset()
@@ -126,14 +135,20 @@ object ScrobbleImportExport {
         val isZipHeader = read >= 4 &&
             header[0] == 0x50.toByte() &&
             header[1] == 0x4B.toByte() &&
-            (header[2] == 0x03.toByte() || header[2] == 0x05.toByte())
-        val isZip = isZipHeader || fileNameHint?.endsWith(".zip", ignoreCase = true) == true
-        if (isZip) {
-            return importFromZipStream(buffered)
+            (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
+        val isGzipHeader = read >= 2 &&
+            header[0] == 0x1F.toByte() &&
+            header[1] == 0x8B.toByte()
+        val lowerHint = fileNameHint.orEmpty().lowercase(Locale.ROOT)
+        if (isZipHeader || lowerHint.endsWith(".zip")) {
+            return importFromZipStream(buffered, onProgress = onProgress)
+        }
+        if (isGzipHeader || lowerHint.endsWith(".tgz") || lowerHint.endsWith(".tar.gz") || lowerHint.endsWith(".gz")) {
+            return importFromGzipStream(buffered, fileNameHint = lowerHint, onProgress = onProgress)
         }
         val text = buffered.bufferedReader(Charsets.UTF_8).readText()
-        if (fileNameHint?.endsWith(".html", ignoreCase = true) == true ||
-            fileNameHint?.endsWith(".htm", ignoreCase = true) == true ||
+        if (lowerHint.endsWith(".html") ||
+            lowerHint.endsWith(".htm") ||
             text.trimStart().startsWith("<!DOCTYPE html", ignoreCase = true) ||
             text.trimStart().startsWith("<html", ignoreCase = true)
         ) {
@@ -142,10 +157,166 @@ object ScrobbleImportExport {
         return importFromText(text)
     }
 
+    /**
+     * Random-access ZIP reader backed by Apache Commons Compress [ZipFile].
+     * Reads the Central Directory at EOF so multi-GB Takeout/Spotify archives skip
+     * irrelevant videos, photos, and technical logs in 0 ms without inflating them,
+     * and handles ZIP64 + Data Descriptors reliably.
+     */
+    fun importFromZipChannel(
+        channel: SeekableByteChannel,
+        onProgress: ((String) -> Unit)? = null,
+    ): ImportResult {
+        val acc = ArchiveAccumulator()
+        ZipFile.Builder()
+            .setSeekableByteChannel(channel)
+            .setUseUnicodeExtraFields(true)
+            .get()
+            .use { zipFile ->
+                val entries = zipFile.entries
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val name = entry.name.replace('\\', '/')
+                    val lower = name.lowercase(Locale.ROOT)
+                    val baseName = lower.substringAfterLast('/')
+                    if (!entry.isDirectory && baseName.endsWith(".zip") && !lower.contains("__macosx")) {
+                        runCatching {
+                            onProgress?.invoke("Scanning nested archive $baseName…")
+                            zipFile.getInputStream(entry).use { nested ->
+                                acc.mergeNested(importFromZipStream(nested, onProgress = onProgress))
+                            }
+                        }
+                        continue
+                    }
+                    val entryKind = classifyZipEntry(entry.isDirectory, lower, baseName)
+                    if (entryKind == ZipEntryKind.SKIP) continue
+                    runCatching {
+                        onProgress?.invoke("Reading $baseName…")
+                        zipFile.getInputStream(entry).use { entryStream ->
+                            val parsed = parseArchiveEntryStream(entryKind, entryStream)
+                            if (parsed != null && parsed.events.isNotEmpty()) {
+                                acc.add(entryKind, parsed)
+                            }
+                        }
+                    }
+                }
+            }
+        return acc.build("ZIP")
+    }
+
     fun importFromZipBytes(bytes: ByteArray): ImportResult =
         importFromZipStream(ByteArrayInputStream(bytes))
 
-    fun importFromZipStream(stream: InputStream): ImportResult {
+    fun importFromZipStream(
+        stream: InputStream,
+        onProgress: ((String) -> Unit)? = null,
+        depth: Int = 0,
+    ): ImportResult {
+        val acc = ArchiveAccumulator()
+        // allowStoredEntriesWithDataDescriptor = true & skipSplitSig = true fixes
+        // Android zlib "invalid block lengths" on official Spotify & Google Takeout ZIPs!
+        ZipArchiveInputStream(stream, "UTF-8", true, true, true).use { zis ->
+            while (true) {
+                val entry = try {
+                    zis.nextEntry ?: break
+                } catch (_: Exception) {
+                    // If trailing garbage or a damaged descriptor appears after we already
+                    // parsed history entries, preserve everything recovered so far.
+                    break
+                }
+                val name = entry.name.replace('\\', '/')
+                val lower = name.lowercase(Locale.ROOT)
+                val baseName = lower.substringAfterLast('/')
+                if (!entry.isDirectory && baseName.endsWith(".zip") && depth < 2 && !lower.contains("__macosx")) {
+                    runCatching {
+                        val nestedBytes = readBoundedEntry(zis, MAX_NESTED_ZIP_BYTES)
+                        if (nestedBytes != null && nestedBytes.isNotEmpty()) {
+                            onProgress?.invoke("Scanning nested archive $baseName…")
+                            acc.mergeNested(
+                                importFromZipStream(
+                                    ByteArrayInputStream(nestedBytes),
+                                    onProgress = onProgress,
+                                    depth = depth + 1,
+                                ),
+                            )
+                        }
+                    }
+                    continue
+                }
+                val entryKind = classifyZipEntry(entry.isDirectory, lower, baseName)
+                if (entryKind == ZipEntryKind.SKIP) continue
+                runCatching {
+                    onProgress?.invoke("Reading $baseName…")
+                    val parsed = parseArchiveEntryStream(entryKind, zis)
+                    if (parsed != null && parsed.events.isNotEmpty()) {
+                        acc.add(entryKind, parsed)
+                    }
+                }
+            }
+        }
+        return acc.build("ZIP")
+    }
+
+    private fun importFromGzipStream(
+        stream: InputStream,
+        fileNameHint: String,
+        onProgress: ((String) -> Unit)? = null,
+    ): ImportResult {
+        GzipCompressorInputStream(stream, true).use { gz ->
+            val buffered = java.io.BufferedInputStream(gz, 64 * 1024)
+            val isTar = fileNameHint.endsWith(".tgz") || fileNameHint.endsWith(".tar.gz") || looksLikeTar(buffered)
+            if (isTar) {
+                val acc = ArchiveAccumulator()
+                TarArchiveInputStream(buffered).use { tis ->
+                    while (true) {
+                        val entry = try {
+                            tis.nextEntry ?: break
+                        } catch (_: Exception) {
+                            break
+                        }
+                        val name = entry.name.replace('\\', '/')
+                        val lower = name.lowercase(Locale.ROOT)
+                        val baseName = lower.substringAfterLast('/')
+                        val entryKind = classifyZipEntry(entry.isDirectory, lower, baseName)
+                        if (entryKind == ZipEntryKind.SKIP) continue
+                        runCatching {
+                            onProgress?.invoke("Reading $baseName…")
+                            val parsed = parseArchiveEntryStream(entryKind, tis)
+                            if (parsed != null && parsed.events.isNotEmpty()) {
+                                acc.add(entryKind, parsed)
+                            }
+                        }
+                    }
+                }
+                return acc.build("TGZ")
+            }
+            val innerHint = fileNameHint.removeSuffix(".gz")
+            return importFromStream(buffered, fileNameHint = innerHint, onProgress = onProgress)
+        }
+    }
+
+    private fun looksLikeTar(buffered: java.io.BufferedInputStream): Boolean {
+        buffered.mark(512)
+        val header = ByteArray(265)
+        val n = buffered.read(header)
+        buffered.reset()
+        if (n < 263) return false
+        val magic = String(header, 257, 5, Charsets.US_ASCII)
+        return magic == "ustar"
+    }
+
+    private fun parseArchiveEntryStream(entryKind: ZipEntryKind, entryStream: InputStream): ImportResult? =
+        when (entryKind) {
+            ZipEntryKind.YOUTUBE_HTML -> parseYouTubeTakeoutHtmlStream(entryStream)
+            else -> {
+                val entryBytes = readBoundedEntry(entryStream, MAX_ZIP_ENTRY_BYTES)
+                if (entryBytes != null && entryBytes.isNotEmpty()) {
+                    importFromText(entryBytes.toString(Charsets.UTF_8))
+                } else null
+            }
+        }
+
+    private class ArchiveAccumulator {
         val extendedSpotifyEvents = mutableListOf<ScrobbleEventEntity>()
         val accountSpotifyEvents = mutableListOf<ScrobbleEventEntity>()
         val otherEvents = mutableListOf<ScrobbleEventEntity>()
@@ -153,69 +324,60 @@ object ScrobbleImportExport {
         var totalSkipped = 0
         var hasExtendedSpotify = false
 
-        ZipInputStream(stream).use { zis ->
-            while (true) {
-                val entry = zis.nextEntry ?: break
-                val name = entry.name.replace('\\', '/')
-                val lower = name.lowercase(Locale.ROOT)
-                val baseName = lower.substringAfterLast('/')
-                val entryKind = classifyZipEntry(entry.isDirectory, lower, baseName)
-
-                if (entryKind != ZipEntryKind.SKIP) {
-                    val parsed = when (entryKind) {
-                        ZipEntryKind.YOUTUBE_HTML -> parseYouTubeTakeoutHtmlStream(zis)
-                        else -> {
-                            val entryBytes = readBoundedEntry(zis, MAX_ZIP_ENTRY_BYTES)
-                            if (entryBytes != null && entryBytes.isNotEmpty()) {
-                                importFromText(entryBytes.toString(Charsets.UTF_8))
-                            } else null
-                        }
-                    }
-                    if (parsed != null && parsed.events.isNotEmpty()) {
-                        totalSkipped += parsed.skippedCount
-                        when (entryKind) {
-                            ZipEntryKind.SPOTIFY_EXTENDED -> {
-                                hasExtendedSpotify = true
-                                extendedSpotifyEvents += parsed.events
-                                formats += parsed.formatDetected
-                            }
-                            ZipEntryKind.SPOTIFY_ACCOUNT -> {
-                                accountSpotifyEvents += parsed.events
-                                if (!hasExtendedSpotify) formats += parsed.formatDetected
-                            }
-                            else -> {
-                                otherEvents += parsed.events
-                                formats += parsed.formatDetected
-                            }
-                        }
-                    }
+        fun add(entryKind: ZipEntryKind, parsed: ImportResult) {
+            totalSkipped += parsed.skippedCount
+            when (entryKind) {
+                ZipEntryKind.SPOTIFY_EXTENDED -> {
+                    hasExtendedSpotify = true
+                    extendedSpotifyEvents += parsed.events
+                    formats += parsed.formatDetected
                 }
-                zis.closeEntry()
+                ZipEntryKind.SPOTIFY_ACCOUNT -> {
+                    accountSpotifyEvents += parsed.events
+                    if (!hasExtendedSpotify) formats += parsed.formatDetected
+                }
+                else -> {
+                    otherEvents += parsed.events
+                    formats += parsed.formatDetected
+                }
             }
         }
 
-        // Full Spotify exports often include BOTH Extended Streaming History AND Account Data
-        // StreamingHistory_music_*.json (which overlaps the last 12 months). Prefer Extended
-        // whenever present so the user's past year is never double-imported!
-        val allEvents = ArrayList<ScrobbleEventEntity>(
-            extendedSpotifyEvents.size + otherEvents.size + if (hasExtendedSpotify) 0 else accountSpotifyEvents.size,
-        )
-        allEvents += extendedSpotifyEvents
-        if (!hasExtendedSpotify) {
-            allEvents += accountSpotifyEvents
-        } else if (accountSpotifyEvents.isNotEmpty()) {
-            // Keep any podcast rows from Account History if Extended had none, drop music overlap
-            allEvents += accountSpotifyEvents.filter { it.mediaCategory == ScrobbleMediaCategory.PODCAST }
-            formats.remove("Spotify Streaming History")
+        fun mergeNested(nested: ImportResult) {
+            if (nested.events.isEmpty()) return
+            totalSkipped += nested.skippedCount
+            if (nested.formatDetected.contains("Extended", ignoreCase = true)) {
+                hasExtendedSpotify = true
+                extendedSpotifyEvents += nested.events
+            } else {
+                otherEvents += nested.events
+            }
+            formats += nested.formatDetected.removeSuffix(" (ZIP)")
         }
-        allEvents += otherEvents
 
-        val label = when {
-            formats.isEmpty() -> "ZIP Archive (no history found)"
-            formats.size == 1 -> "${formats.first()} (ZIP)"
-            else -> "${formats.take(2).joinToString(" + ")} (ZIP)"
+        fun build(containerLabel: String): ImportResult {
+            // Full Spotify exports often include BOTH Extended Streaming History AND Account Data
+            // StreamingHistory_music_*.json (which overlaps the last 12 months). Prefer Extended
+            // whenever present so the user's past year is never double-imported!
+            val allEvents = ArrayList<ScrobbleEventEntity>(
+                extendedSpotifyEvents.size + otherEvents.size + if (hasExtendedSpotify) 0 else accountSpotifyEvents.size,
+            )
+            allEvents += extendedSpotifyEvents
+            if (!hasExtendedSpotify) {
+                allEvents += accountSpotifyEvents
+            } else if (accountSpotifyEvents.isNotEmpty()) {
+                allEvents += accountSpotifyEvents.filter { it.mediaCategory == ScrobbleMediaCategory.PODCAST }
+                formats.remove("Spotify Streaming History")
+            }
+            allEvents += otherEvents
+
+            val label = when {
+                formats.isEmpty() -> "$containerLabel Archive (no history found)"
+                formats.size == 1 -> "${formats.first()} ($containerLabel)"
+                else -> "${formats.take(2).joinToString(" + ")} ($containerLabel)"
+            }
+            return ImportResult(allEvents, label, totalSkipped)
         }
-        return ImportResult(allEvents, label, totalSkipped)
     }
 
     private enum class ZipEntryKind {
@@ -1111,6 +1273,7 @@ object ScrobbleImportExport {
     }
 
     private const val MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024
+    private const val MAX_NESTED_ZIP_BYTES = 160 * 1024 * 1024
 
     private val NON_HISTORY_SPOTIFY_FILES = setOf(
         "yourlibrary.json", "inferences.json", "identity.json", "userdata.json",

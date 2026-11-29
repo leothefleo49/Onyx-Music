@@ -67,6 +67,9 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
     @Inject
     lateinit var appUpdateManager: dagger.Lazy<com.lastwave.app.data.update.AppUpdateManager>
 
+    @Inject
+    lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
+
     private val audioPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
         if (isGranted) {
             lifecycleScope.launch(Dispatchers.IO) {
@@ -250,6 +253,11 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
                     val navController = rememberNavController()
                     val backStackEntry by navController.currentBackStackEntryAsState()
                     val currentRoute = backStackEntry?.destination?.route
+                    androidx.compose.runtime.LaunchedEffect(currentRoute) {
+                        currentRoute?.takeIf { it.isNotBlank() }?.let {
+                            com.lastwave.app.diagnostics.FlightRecorder.setCurrentScreen(it)
+                        }
+                    }
                     val hasBottomNavigation = currentRoute == Screen.MainShell.route && !themeState.hideNavTabs
                     val isJamScreen = currentRoute == Screen.Jam.route || currentRoute?.startsWith("jam") == true
 
@@ -312,6 +320,7 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
         super.onStop()
         runCatching { musicPlayer.get().persistPlaybackSessionNow() }
         com.lastwave.app.diagnostics.AppLog.flush()
+        com.lastwave.app.diagnostics.FlightRecorder.flush()
     }
 
     /**
@@ -364,6 +373,27 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     private fun handlePlaybackIntent(intent: Intent?) {
+        if (intent?.action == com.lastwave.app.data.recognition.ScreenAudioRecognitionService.ACTION_PLAY_RECOGNIZED_SONG) {
+            val title = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_TITLE).orEmpty()
+            val artist = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ARTIST).orEmpty()
+            val album = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ALBUM)
+            val artwork = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ARTWORK)
+            if (title.isNotBlank()) {
+                runCatching {
+                    musicPlayer.get().play(
+                        track = com.lastwave.app.playback.PlayableTrack(
+                            title = title,
+                            artist = artist,
+                            album = album,
+                            artworkUrl = artwork,
+                        ),
+                        sourceLabel = "Screen Audio",
+                    )
+                    com.lastwave.app.widget.wave.WaveWidgetNavigation.requestOpen()
+                }
+            }
+            return
+        }
         if (intent?.action == android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) {
             val playbackIntent = Intent(this, com.lastwave.app.playback.MusicPlaybackService::class.java)
                 .setAction(intent.action)
@@ -374,6 +404,13 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
         val uri = intent?.data
         val scheme = uri?.scheme.orEmpty().lowercase()
         val host = uri?.host.orEmpty().lowercase()
+
+        // 0. Incoming history export file (Spotify Extended History ZIP / Google Takeout ZIP/TGZ/HTML/JSON)
+        //    or shared Google Drive link -> stream directly into UniversalHistorySyncManager!
+        if (handleHistoryExportIntent(intent)) {
+            return
+        }
+
         val isSupportedMusicLink = intent?.action == Intent.ACTION_VIEW &&
             (scheme == "http" || scheme == "https") &&
             (host == "youtube.com" || host == "www.youtube.com" ||
@@ -386,6 +423,69 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
         if (hasPlaybackTarget) {
             runCatching { linkPlaybackResolver.get().handleIntent(intent) }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleHistoryExportIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val action = intent.action
+        val mime = intent.type.orEmpty().lowercase()
+        val dataUri = intent.data
+
+        // Shared or opened Google Drive link -> zero-download cloud streaming import
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        val driveCandidate = when {
+            action == Intent.ACTION_VIEW && dataUri != null &&
+                com.lastwave.app.data.scrobble.GoogleDriveStreamImporter.isGoogleDriveUrl(dataUri.toString()) -> dataUri.toString()
+            action == Intent.ACTION_SEND && !sharedText.isNullOrBlank() &&
+                com.lastwave.app.data.scrobble.GoogleDriveStreamImporter.isGoogleDriveUrl(sharedText) -> {
+                Regex("""https?://[^\s]+""").find(sharedText)?.value ?: sharedText
+            }
+            else -> null
+        }
+        if (!driveCandidate.isNullOrBlank()) {
+            universalHistorySyncManager.get().importFromGoogleDriveLink(driveCandidate)
+            android.widget.Toast.makeText(this, "Streaming history from Google Drive…", android.widget.Toast.LENGTH_LONG).show()
+            return true
+        }
+
+        // Shared archive/JSON/HTML/CSV via ACTION_SEND EXTRA_STREAM
+        val streamUri: android.net.Uri? = if (action == Intent.ACTION_SEND) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+        } else if (action == Intent.ACTION_VIEW && (dataUri?.scheme == "content" || dataUri?.scheme == "file")) {
+            dataUri
+        } else {
+            null
+        }
+        if (streamUri == null) return false
+
+        val pathLower = streamUri.toString().lowercase()
+        val isAudioMime = mime.startsWith("audio/") || mime.contains("ogg") || mime.contains("flac")
+        val isExportMime = !isAudioMime && (
+            mime.contains("zip") ||
+                mime.contains("gzip") ||
+                mime.contains("json") ||
+                mime.contains("csv") ||
+                mime.contains("html") ||
+                mime == "application/octet-stream" ||
+                pathLower.endsWith(".zip") ||
+                pathLower.endsWith(".tgz") ||
+                pathLower.endsWith(".tar.gz") ||
+                pathLower.endsWith(".gz") ||
+                pathLower.endsWith(".json") ||
+                pathLower.endsWith(".jsonl") ||
+                pathLower.endsWith(".csv") ||
+                pathLower.endsWith(".html")
+            )
+        if (!isExportMime) return false
+
+        universalHistorySyncManager.get().importFromUri(streamUri, streamUri.lastPathSegment)
+        android.widget.Toast.makeText(this, "Importing listening history export…", android.widget.Toast.LENGTH_LONG).show()
+        return true
     }
 
     private fun handleNavigationIntent(intent: Intent?) {
@@ -452,8 +552,99 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
+    private var gestureDownX = 0f
+    private var gestureDownY = 0f
+    private var gestureDownTimeMs = 0L
+    private var gestureDownTarget = ""
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
+            runCatching {
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        gestureDownX = ev.rawX
+                        gestureDownY = ev.rawY
+                        gestureDownTimeMs = android.os.SystemClock.elapsedRealtime()
+                        gestureDownTarget = resolveTouchTargetLabel(ev.rawX, ev.rawY)
+                    }
+                    android.view.MotionEvent.ACTION_UP -> {
+                        val dxPx = ev.rawX - gestureDownX
+                        val dyPx = ev.rawY - gestureDownY
+                        val distPx = kotlin.math.hypot(dxPx.toDouble(), dyPx.toDouble())
+                        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                        val durMs = (android.os.SystemClock.elapsedRealtime() - gestureDownTimeMs).coerceAtLeast(0L)
+                        val xDp = (ev.rawX / density).toInt()
+                        val yDp = (ev.rawY / density).toInt()
+                        if (distPx < slop) {
+                            com.lastwave.app.diagnostics.FlightRecorder.recordTap(
+                                xDp = xDp,
+                                yDp = yDp,
+                                target = gestureDownTarget,
+                                durationMs = durMs,
+                            )
+                        } else {
+                            val dir = if (kotlin.math.abs(dxPx) > kotlin.math.abs(dyPx)) {
+                                if (dxPx > 0f) "right" else "left"
+                            } else {
+                                if (dyPx > 0f) "down" else "up"
+                            }
+                            com.lastwave.app.diagnostics.FlightRecorder.recordSwipe(
+                                direction = dir,
+                                startXDp = (gestureDownX / density).toInt(),
+                                startYDp = (gestureDownY / density).toInt(),
+                                dxDp = (dxPx / density).toInt(),
+                                dyDp = (dyPx / density).toInt(),
+                                durationMs = durMs,
+                                target = gestureDownTarget,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun resolveTouchTargetLabel(rawX: Float, rawY: Float): String {
+        val decor = window?.decorView ?: return ""
+        val hit = findDeepestTouchedView(decor, rawX, rawY) ?: return ""
+        val cd = hit.contentDescription?.toString()?.trim().orEmpty()
+        if (cd.isNotBlank()) return cd.take(80)
+        if (hit is android.widget.TextView) {
+            val txt = hit.text?.toString()?.trim().orEmpty()
+            if (txt.isNotBlank()) return txt.take(80)
+        }
+        val idName = if (hit.id != android.view.View.NO_ID) {
+            runCatching { resources.getResourceEntryName(hit.id) }.getOrNull()
+        } else {
+            null
+        }
+        return idName ?: hit.javaClass.simpleName
+    }
+
+    private fun findDeepestTouchedView(view: android.view.View, rawX: Float, rawY: Float): android.view.View? {
+        if (view.visibility != android.view.View.VISIBLE) return null
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        val inside = rawX >= loc[0] && rawX <= loc[0] + view.width &&
+            rawY >= loc[1] && rawY <= loc[1] + view.height
+        if (!inside) return null
+        if (view is android.view.ViewGroup) {
+            for (i in view.childCount - 1 downTo 0) {
+                val child = findDeepestTouchedView(view.getChildAt(i), rawX, rawY)
+                if (child != null) return child
+            }
+        }
+        return view
+    }
+
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+            com.lastwave.app.diagnostics.FlightRecorder.recordKey(
+                keyName = android.view.KeyEvent.keyCodeToString(event.keyCode),
+                actionName = "key_down",
+            )
             val player = runCatching { musicPlayer.get() }.getOrNull()
             if (player != null && player.state.value.isCasting) {
                 when (event.keyCode) {

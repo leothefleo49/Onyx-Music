@@ -10,6 +10,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BubbleChart
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Code
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.SwitchAccount
@@ -1657,6 +1659,34 @@ object SettingsSearchIndex {
                     section = "Experimental & Features",
                     type = EntryType.ACTION,
                 )
+            )
+            add(
+                SettingsEntry(
+                    id = "permissions.overview",
+                    title = "Permissions & System Access",
+                    subtitle = "Notification access, battery optimization, microphone, contacts & silent updates",
+                    keywords = listOf("permissions", "notification access", "battery", "unknown apps", "mic", "contacts", "storage", "access"),
+                    icon = Icons.Filled.Security,
+                    iconContainer = { MaterialTheme.colorScheme.primaryContainer },
+                    iconTint = { MaterialTheme.colorScheme.onPrimaryContainer },
+                    parentTab = SettingsTab.PERMISSIONS,
+                    section = "Permissions",
+                    type = EntryType.ACTION,
+                ),
+            )
+            add(
+                SettingsEntry(
+                    id = "developer.options",
+                    title = "Developer Options & Auto-Bug Detector",
+                    subtitle = "Export all clicks, swipes, responses, background logs & auto-detected bugs",
+                    keywords = listOf("developer", "debug", "logs", "bug", "detector", "export", "flight recorder", "clicks", "swipes", "crash"),
+                    icon = Icons.Filled.BugReport,
+                    iconContainer = { MaterialTheme.colorScheme.tertiaryContainer },
+                    iconTint = { MaterialTheme.colorScheme.onTertiaryContainer },
+                    parentTab = SettingsTab.DEVELOPER,
+                    section = "Developer",
+                    type = EntryType.ACTION,
+                ),
             )
         }
     }

@@ -22,6 +22,11 @@ data class ExternalTrackRow(
     val title: String,
     val artist: String,
     val album: String? = null,
+    val artworkUrl: String? = null,
+    val durationMs: Long? = null,
+    val isrc: String? = null,
+    val spotifyId: String? = null,
+    val previewUrl: String? = null,
 )
 
 /** A parsed provider playlist — the preview payload shown before importing. */

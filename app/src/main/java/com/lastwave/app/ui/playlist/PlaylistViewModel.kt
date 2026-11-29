@@ -70,6 +70,8 @@ data class PlaylistUiState(
     val renamePlaylistId: Long? = null,
     val detailPlaylist: SavedPlaylist? = null,
     val isDetailLoading: Boolean = false,
+    val lastPlayedByKey: Map<String, Long> = emptyMap(),
+    val activePlaylistKey: String? = null,
 )
 
 /**
@@ -101,6 +103,8 @@ class PlaylistViewModel @Inject constructor(
     private val spotifyLikedSongsSync: com.lastwave.app.data.spotify.SpotifyLikedSongsSync,
     private val ytLikedSongsSync: com.lastwave.app.data.ytmusic.YtLikedSongsSync,
     private val settingsPreferences: SettingsPreferences,
+    private val playlistRecencyStore: com.lastwave.app.data.playlist.PlaylistRecencyStore,
+    private val localOfflineRepository: com.lastwave.app.data.localmusic.LocalOfflineRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlaylistUiState())
@@ -171,19 +175,50 @@ class PlaylistViewModel @Inject constructor(
             combine(
                 spotifyLikedSongsSync.livePlaylists,
                 spotifyLikedSongsSync.likedCount,
-            ) { livePlaylists, likedCount ->
+                spotifyLikedSongsSync.likedTracks,
+                localOfflineRepository.likedUrls,
+            ) { livePlaylists, likedCount, _, _ ->
                 livePlaylists to likedCount
             }.collect { (livePlaylists, likedCount) ->
-                if (!_uiState.value.isSpotifySyncEnabled) return@collect
-                if (livePlaylists.isEmpty() && likedCount <= 0) return@collect
-                val likedSummary = SpotifyUserPlaylist(
-                    id = "liked",
-                    name = "Liked Songs",
-                    description = "Your Spotify likes",
-                    artworkUrl = null,
-                    trackCount = likedCount.takeIf { it > 0 } ?: _uiState.value.spotifyPlaylists.firstOrNull { it.id == "liked" }?.trackCount,
-                )
-                _uiState.update { it.copy(spotifyPlaylists = listOf(likedSummary) + livePlaylists, isSpotifyLoading = false) }
+                if (_uiState.value.isSpotifySyncEnabled && (livePlaylists.isNotEmpty() || likedCount > 0)) {
+                    val likedSummary = SpotifyUserPlaylist(
+                        id = "liked",
+                        name = "Liked Songs",
+                        description = "Your Spotify likes",
+                        artworkUrl = null,
+                        trackCount = likedCount.takeIf { it > 0 } ?: _uiState.value.spotifyPlaylists.firstOrNull { it.id == "liked" }?.trackCount,
+                    )
+                    _uiState.update { cur ->
+                        val nextSp = listOf(likedSummary) + livePlaylists
+                        cur.copy(
+                            spotifyPlaylists = nextSp,
+                            isSpotifyLoading = false,
+                            playlists = enrichAndDedupLibraryPlaylists(cur.playlists, nextSp, cur.isSpotifySyncEnabled, cur.sortMode),
+                            detailPlaylist = cur.detailPlaylist?.let(::enrichUnifiedLikedSongsIfNeeded),
+                        )
+                    }
+                } else {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            playlists = enrichAndDedupLibraryPlaylists(cur.playlists, cur.spotifyPlaylists, cur.isSpotifySyncEnabled, cur.sortMode),
+                            detailPlaylist = cur.detailPlaylist?.let(::enrichUnifiedLikedSongsIfNeeded),
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                playlistRecencyStore.lastPlayedByKey,
+                playlistRecencyStore.activePlaylistKey,
+            ) { recencyMap, activeKey -> recencyMap to activeKey }.collect { (recencyMap, activeKey) ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        lastPlayedByKey = recencyMap,
+                        activePlaylistKey = activeKey,
+                        playlists = sortPlaylists(cur.playlists, cur.sortMode, recencyMap),
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -220,7 +255,16 @@ class PlaylistViewModel @Inject constructor(
                     current.copy(playlists = mergeAndDeduplicatePlaylists(local, remote, current.sortMode))
                 }
                 if (openRemoteId != null && remote.any { it.id == openRemoteId }) {
-                    ytMusicLibraryManager.loadDetail(openRemoteId)?.let { refreshed ->
+                    ytMusicLibraryManager.loadDetail(openRemoteId) { updated ->
+                        _uiState.update { current ->
+                            current.copy(
+                                detailPlaylist = updated,
+                                playlists = current.playlists.map { playlist ->
+                                    if (playlist.id == updated.id) updated else playlist
+                                },
+                            )
+                        }
+                    }?.let { refreshed ->
                         _uiState.update { current ->
                             current.copy(
                                 detailPlaylist = refreshed,
@@ -235,6 +279,23 @@ class PlaylistViewModel @Inject constructor(
         }
     }
 
+    /** Records playlist playback so Library immediately bumps it to top of Recent. */
+    fun markPlaylistPlayed(playlist: SavedPlaylist) {
+        val key = if (playlist.remotePlaylistId != null) {
+            com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(playlist.remotePlaylistId)
+        } else {
+            com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(playlist.id)
+        }
+        playlistRecencyStore.markPlayed(key, playlist.title)
+    }
+
+    fun markSpotifyPlaylistPlayed(spotifyPlaylistId: String, title: String) {
+        playlistRecencyStore.markPlayed(
+            com.lastwave.app.data.playlist.PlaylistRecencyStore.spotifyKey(spotifyPlaylistId),
+            title,
+        )
+    }
+
     /** Re-reads from Room. Called on first composition and again whenever
      *  the Playlist tab regains visibility (e.g. right after Generate
      *  saves a new playlist) — see PlaylistScreen's LaunchedEffect. */
@@ -242,6 +303,8 @@ class PlaylistViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
+                com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel.invalidateCache()
+                spotifyPlaylistImporter.invalidateCache()
                 ytLikedSongsSync.requestSync()
                 runCatching { ytMusicLibraryManager.refresh() }
                 if (_uiState.value.isSpotifySyncEnabled) {
@@ -399,7 +462,7 @@ class PlaylistViewModel @Inject constructor(
                     }
                 }
             } else {
-                playlistRepository.getById(playlistId)
+                playlistRepository.getById(playlistId)?.let(::enrichUnifiedLikedSongsIfNeeded)
             }
             _uiState.update {
                 if (keepDraggedOrder(playlistId, readVersions)) return@update it.copy(isDetailLoading = false)
@@ -427,17 +490,32 @@ class PlaylistViewModel @Inject constructor(
 
     fun setSortMode(mode: PlaylistSortMode) {
         _uiState.update { s ->
-            val sorted = sortPlaylists(s.playlists, mode)
+            val sorted = sortPlaylists(s.playlists, mode, s.lastPlayedByKey)
             s.copy(sortMode = mode, playlists = sorted)
         }
     }
 
-    private fun sortPlaylists(playlists: List<SavedPlaylist>, mode: PlaylistSortMode): List<SavedPlaylist> =
+    private fun recencyTimestampFor(playlist: SavedPlaylist, recencyMap: Map<String, Long>): Long {
+        val key = if (playlist.remotePlaylistId != null) {
+            com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(playlist.remotePlaylistId)
+        } else {
+            com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(playlist.id)
+        }
+        val byKey = recencyMap[key] ?: 0L
+        val byTitle = recencyMap[com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(playlist.title)] ?: 0L
+        return maxOf(byKey, byTitle, playlist.createdAtMillis)
+    }
+
+    private fun sortPlaylists(
+        playlists: List<SavedPlaylist>,
+        mode: PlaylistSortMode,
+        recencyMap: Map<String, Long> = _uiState.value.lastPlayedByKey,
+    ): List<SavedPlaylist> =
         playlists.sortedWith(
             when (mode) {
                 PlaylistSortMode.DATE_DESC -> compareByDescending<SavedPlaylist> { it.mode == LIKED_SONGS_MODE && it.isPinned }
                     .thenByDescending { it.isPinned }
-                    .thenByDescending { it.createdAtMillis }
+                    .thenByDescending { recencyTimestampFor(it, recencyMap) }
                 PlaylistSortMode.DATE_ASC -> compareByDescending<SavedPlaylist> { it.mode == LIKED_SONGS_MODE && it.isPinned }
                     .thenByDescending { it.isPinned }
                     .thenBy { it.createdAtMillis }
@@ -450,6 +528,73 @@ class PlaylistViewModel @Inject constructor(
             },
         )
 
+    /**
+     * Merges Room/YTM Liked Songs + Spotify Liked Songs + locally hearted device tracks
+     * into Onyx's unified Liked Songs playlist, deduplicated cleanly across services.
+     */
+    private fun enrichUnifiedLikedSongsIfNeeded(playlist: SavedPlaylist): SavedPlaylist {
+        if (playlist.mode != LIKED_SONGS_MODE) return playlist
+        val spotifyLiked = spotifyLikedSongsSync.likedTracks.value
+        val localLikedUrls = localOfflineRepository.likedUrls.value
+        val localLikedTracks = if (localLikedUrls.isNotEmpty()) {
+            _uiState.value.playlists
+                .firstOrNull { it.mode == com.lastwave.app.data.playlist.LOCAL_SONGS_MODE }
+                ?.tracks
+                ?.filter { t ->
+                    val norm = t.url.trim().removePrefix("file://")
+                    norm in localLikedUrls || t.url in localLikedUrls
+                }
+                .orEmpty()
+        } else {
+            emptyList()
+        }
+        if (spotifyLiked.isEmpty() && localLikedTracks.isEmpty()) return playlist
+
+        val seenKeys = HashSet<String>((playlist.tracks.size + spotifyLiked.size + localLikedTracks.size) * 2)
+        val merged = ArrayList<GeneratedTrack>(playlist.tracks.size + spotifyLiked.size + localLikedTracks.size)
+        fun appendUnique(track: GeneratedTrack) {
+            val norm = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
+                .canonicalTrackKey(track.name, track.artist)
+            val dedupKey = norm.ifBlank { track.key }.ifBlank { track.url }
+            if (dedupKey.isNotBlank() && seenKeys.add(dedupKey)) {
+                merged += track
+            }
+        }
+        playlist.tracks.forEach(::appendUnique)
+        spotifyLiked.forEach(::appendUnique)
+        localLikedTracks.forEach(::appendUnique)
+        return playlist.copy(tracks = merged, remoteTrackCount = null)
+    }
+
+    /**
+     * Deduplicates stale local imported/custom Spotify snapshots against live Spotify
+     * playlists (e.g. a 25-song static import vs the live 70+ song Spotify playlist)
+     * and enriches the unified Liked Songs playlist.
+     */
+    private fun enrichAndDedupLibraryPlaylists(
+        playlists: List<SavedPlaylist>,
+        liveSpotify: List<SpotifyUserPlaylist>,
+        isSpotifySyncEnabled: Boolean,
+        mode: PlaylistSortMode,
+    ): List<SavedPlaylist> {
+        val liveSpByTitle = if (isSpotifySyncEnabled) {
+            liveSpotify.filter { it.id != "liked" }
+                .associateBy { it.name.trim().lowercase() }
+        } else {
+            emptyMap()
+        }
+        val filtered = playlists.filterNot { pl ->
+            if (pl.mode == LIKED_SONGS_MODE || pl.mode == com.lastwave.app.data.playlist.LOCAL_SONGS_MODE || pl.isYouTubeOnly) {
+                false
+            } else {
+                val liveMatch = liveSpByTitle[pl.title.trim().lowercase()]
+                liveMatch != null && (pl.mode == "imported" || pl.subtitle.contains("Spotify", ignoreCase = true) ||
+                    (liveMatch.trackCount ?: 0) >= pl.tracks.size)
+            }
+        }.map(::enrichUnifiedLikedSongsIfNeeded)
+        return sortPlaylists(filtered, mode)
+    }
+
     private fun mergeAndDeduplicatePlaylists(
         local: List<SavedPlaylist>,
         remote: List<SavedPlaylist>,
@@ -461,7 +606,13 @@ class PlaylistViewModel @Inject constructor(
                 l.title.equals(r.title, ignoreCase = true)
             }
         }
-        return sortPlaylists(local + dedupedRemote, mode).distinctBy { it.id }
+        val combined = (local + dedupedRemote).distinctBy { it.id }
+        return enrichAndDedupLibraryPlaylists(
+            playlists = combined,
+            liveSpotify = _uiState.value.spotifyPlaylists,
+            isSpotifySyncEnabled = _uiState.value.isSpotifySyncEnabled,
+            mode = mode,
+        )
     }
 
     fun regenerateLatest() {

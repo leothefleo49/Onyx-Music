@@ -136,32 +136,23 @@ private fun AppUpdateDialog(
                     }
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val statusText = when {
-                        info.isSelfOwnedInstaller && info.canInstallUnknownApps ->
-                            "Zero-tap silent auto-updates active"
-                        !info.canInstallUnknownApps ->
-                            "Allow 'Install unknown apps' once to enable silent auto-updates"
-                        else ->
-                            "Confirm this update once so all future updates install silently"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    !(info.isSelfOwnedInstaller && info.canInstallUnknownApps)
+                ) {
+                    val statusText = if (!info.canInstallUnknownApps) {
+                        "Allow 'Install unknown apps' once to enable silent auto-updates"
+                    } else {
+                        "Confirm this update once so all future updates install silently"
                     }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = if (info.isSelfOwnedInstaller && info.canInstallUnknownApps) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                        },
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             text = statusText,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (info.isSelfOwnedInstaller && info.canInstallUnknownApps) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            },
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }

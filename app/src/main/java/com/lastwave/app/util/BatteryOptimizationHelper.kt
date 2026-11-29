@@ -15,6 +15,11 @@ object BatteryOptimizationHelper {
 
     fun requestIgnoreBatteryOptimizations(context: Context) {
         if (isIgnoringBatteryOptimizations(context)) return
+        openBatteryOptimizationSettings(context)
+    }
+
+    /** Always opens Android battery optimization settings, even when already unrestricted. */
+    fun openBatteryOptimizationSettings(context: Context) {
         runCatching {
             val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

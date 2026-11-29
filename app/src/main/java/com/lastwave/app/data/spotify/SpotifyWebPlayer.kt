@@ -124,7 +124,7 @@ object SpotifyWebPlayer {
             ?.get(2)
 
     private val OPERATION_DECLARATION =
-        Regex("""["'](\w+)["']\s*,\s*["']query["']\s*,\s*["']([0-9a-f]{64})["']""")
+        Regex("""["'](\w+)["']\s*,\s*["'](?:query|mutation)["']\s*,\s*["']([0-9a-f]{64})["']""")
 
     /**
      * The one-time-password secrets the player carries, newest first.
@@ -180,4 +180,15 @@ object SpotifyWebPlayer {
      * went from `searchTerm` to `term` with it.
      */
     const val SEARCH_OPERATION = "assistedCurationSearch"
+
+    /** Mutation operations for live Spotify playlist/library writes. */
+    const val ADD_TO_PLAYLIST_OPERATION = "addToPlaylist"
+    const val ADD_TO_LIBRARY_OPERATION = "addToLibrary"
+    const val REMOVE_FROM_LIBRARY_OPERATION = "removeFromLibrary"
+
+    /** Verified fallback hashes from Spotify web-player bundles. */
+    const val ADD_TO_PLAYLIST_FALLBACK_HASH =
+        "b907ad6b088d5bf7680fa81198996d58398c2d55dfcdf59fcc959e0be98a418a"
+    const val LIBRARY_MUTATION_FALLBACK_HASH =
+        "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
 }

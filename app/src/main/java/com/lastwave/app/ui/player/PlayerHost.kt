@@ -1099,9 +1099,9 @@ internal fun ExpandedPlayer(
             com.lastwave.app.data.local.DefaultPlayerMode.FOLLOW_GLOBAL -> Unit
         }
     }
-    // Same test Liked Songs storage uses: normalized title|artist OR YouTube id.
+    // Same unified cross-service check (Onyx + Spotify + YT Music + Local).
     val isLiked = currentTrack != null &&
-        currentTrack.toGeneratedTrack().isLikedIn(likedTrackKeys)
+        viewModel.isTrackLiked(currentTrack, likedTrackKeys)
     val youTubeLiked by viewModel.youTubeLiked.collectAsStateWithLifecycle()
     val lyricsOffsetMs by viewModel.liveLyricsOffsetMs.collectAsStateWithLifecycle()
     // Theme fallbacks captured outside remember{}: its calculation is not composable.

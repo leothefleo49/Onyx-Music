@@ -7,6 +7,9 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Process-wide "is any LastWave screen on display" flag.
@@ -21,6 +24,10 @@ object AppVisibility {
     private val startedActivities = AtomicInteger(0)
     private val installed = AtomicBoolean(false)
     private val resumedActivityRef = AtomicReference<WeakReference<Activity>?>(null)
+    private val _visibilityFlow = MutableStateFlow(false)
+
+    /** Reactive foreground visibility flow for instant resume-triggered live sync. */
+    val visibilityFlow: StateFlow<Boolean> = _visibilityFlow.asStateFlow()
 
     /** True while at least one activity is started (visible to the user). */
     val isVisible: Boolean
@@ -35,6 +42,7 @@ object AppVisibility {
         application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
                 startedActivities.incrementAndGet()
+                _visibilityFlow.value = true
                 com.lastwave.app.diagnostics.SessionMarker.noteActivity(application, uiVisible = true)
             }
 
@@ -42,6 +50,7 @@ object AppVisibility {
                 // Never go negative if a callback is ever missed.
                 val left = startedActivities.updateAndGet { (it - 1).coerceAtLeast(0) }
                 if (left == 0) {
+                    _visibilityFlow.value = false
                     com.lastwave.app.diagnostics.SessionMarker.noteActivity(application, uiVisible = false)
                 }
             }

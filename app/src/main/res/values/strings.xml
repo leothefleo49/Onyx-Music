@@ -1188,6 +1188,10 @@
     <string name="set_cat_lib_sub">Home layout, Playlist imports, Downloads, Exclusions</string>
     <string name="set_cat_data">Data &amp; Storage</string>
     <string name="set_cat_data_sub">Backup &amp; Restore, Cache clearing, CSV history, Reset data</string>
+    <string name="set_cat_permissions">Permissions &amp; System Access</string>
+    <string name="set_cat_permissions_sub">Notification access, battery, mic, contacts &amp; silent updates</string>
+    <string name="set_cat_developer">Developer Options</string>
+    <string name="set_cat_developer_sub">Action recorder, auto-bug detector &amp; debug bundle export</string>
     <string name="set_cat_about">About &amp; System</string>
     <string name="set_cat_about_sub">App language, Updates, Community, Diagnostics, Source code</string>
     <string name="set_dlq_suffix">Lossless &amp; YouTube</string>
