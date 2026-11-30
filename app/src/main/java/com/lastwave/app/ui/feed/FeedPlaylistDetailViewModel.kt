@@ -59,6 +59,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     private val playlistRepository: PlaylistRepository,
     private val feedRepository: FeedRepository,
     private val spotifyPlaylistImporter: SpotifyPlaylistImporter,
+    private val spotifyLikedSongsSync: com.lastwave.app.data.spotify.SpotifyLikedSongsSync,
     private val multiSourceSearch: com.lastwave.app.data.search.MultiSourceCatalogSearch,
     private val downloadManager: com.lastwave.app.data.download.TrackDownloadManager,
     private val playlistRecencyStore: PlaylistRecencyStore,
@@ -66,17 +67,17 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     private val _uiState = MutableStateFlow<FeedPlaylistDetailUiState>(FeedPlaylistDetailUiState.Loading)
     val uiState: StateFlow<FeedPlaylistDetailUiState> = _uiState.asStateFlow()
 
-    /**
-     * Authoritative Spotify metadata (spotifyId, isrc, previewUrl, durationMs) keyed by
-     * lowercase title|artist so PlayableTrack retains full beat-verification & heart info.
-     */
-    private val spotifyMetaByKey = ConcurrentHashMap<String, ExternalTrackRow>()
-
     init {
-        // Progressive pages re-emit Success; only a new opening changes what "Play" would start.
+        // Progressive pages re-emit Success; only warm opening tracks with resolved videoIds
+        // (avoids warming blank-videoId Spotify rows right before firstWave resolves them!).
         viewModelScope.launch {
             _uiState
-                .map { (it as? FeedPlaylistDetailUiState.Success)?.playlist?.tracks?.take(WARM_CANDIDATES).orEmpty() }
+                .map { state ->
+                    (state as? FeedPlaylistDetailUiState.Success)?.playlist?.tracks
+                        ?.take(WARM_CANDIDATES)
+                        ?.filter { it.videoId.isNotBlank() }
+                        .orEmpty()
+                }
                 .distinctUntilChanged { a, b -> a.map { it.videoId to it.title } == b.map { it.videoId to it.title } }
                 .collect { opening ->
                     if (opening.isNotEmpty()) musicPlayer.warmLikelyPlays(opening.map { it.toPlayableTrack() })
@@ -187,6 +188,30 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     }
                     dz
                 } else if (isSpotify) {
+                    // Frame-1 instant display for Spotify Liked Songs using already-cached likes!
+                    if (isSpotifyLiked) {
+                        val instantLiked = spotifyLikedSongsSync.likedTracks.value
+                        if (instantLiked.isNotEmpty()) {
+                            val quickTracks = instantLiked.map { gt ->
+                                YouTubeMusicTrack(
+                                    videoId = "",
+                                    title = gt.name,
+                                    artist = gt.artist,
+                                    album = gt.album,
+                                    artworkUrl = gt.artworkUrl,
+                                    durationSeconds = gt.durationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 },
+                                )
+                            }
+                            showTracks(
+                                tracks = quickTracks,
+                                displayTitle = "Liked Songs",
+                                displayAuthor = "Spotify",
+                                displayArtwork = quickTracks.firstNotNullOfOrNull { it.artworkUrl },
+                                allowShrink = false,
+                                stillLoading = force,
+                            )
+                        }
+                    }
                     val spResult = if (isSpotifyLiked) {
                         spotifyPlaylistImporter.fetchLikedSongs(forceRefresh = force)
                     } else {
@@ -509,6 +534,11 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         private const val WARM_CANDIDATES = 6
         private const val RESOLVED_CACHE_TTL_MS = 5L * 60L * 1000L
         private val resolvedPlaylistCache = ConcurrentHashMap<String, Pair<Long, YouTubePlaylistResult>>()
+        /**
+         * Shared across ViewModel instances so reopening a cached Spotify playlist retains
+         * authoritative spotifyId, isrc, previewUrl, and durationMs.
+         */
+        private val spotifyMetaByKey = ConcurrentHashMap<String, ExternalTrackRow>()
 
         private data class PlaylistMetadataHint(
             val title: String,

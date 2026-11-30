@@ -29,6 +29,7 @@ import com.lastwave.app.data.local.musicHapticsConfig
 import com.lastwave.app.data.lyrics.LyricLine
 import com.lastwave.app.data.lyrics.LyricsResult
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.withPermit
 import kotlin.coroutines.resume
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -5125,29 +5126,36 @@ class MusicPlayer @Inject constructor(
             val misc = latestPlaybackSettings
             val quality = selectedStreamingQuality(misc)
             val firstTargetKey = targets.firstOrNull()?.mediaIdKey()
-            for (track in targets) {
-                if (!canWarmPlayback(generation)) break
-                coroutineScope {
-                    if (misc.preferLosslessStreaming && quality != LosslessMusicApi.QUALITY_YOUTUBE &&
-                        track.artist.isNotBlank() && !losslessMusicApi.isCoolingDown
-                    ) launch {
-                        runCatching {
-                            losslessMusicApi.warmSearch(
-                                track.title, track.artist, track.album, effectiveLosslessQuality(misc, quality),
-                                expectedDurationSeconds = track.durationMs?.takeIf { it > 0 }?.div(1_000)?.toInt(),
-                            )
-                        }.onFailure { if (it is CancellationException) throw it }
-                    }
-                    val identity = track.playbackIdentity()
-                    if (identity == null || streamResolver.playback.requested != identity) launch youtubeWarm@{
-                        val stream = resolvePreloadYoutube(track, quality) ?: return@youtubeWarm
-                        withContext(Dispatchers.Main.immediate) {
-                            if (playRequestGeneration.get() == generation) {
-                                registerPreparedStream(stream)
+            val warmSem = kotlinx.coroutines.sync.Semaphore(3)
+            coroutineScope {
+                for (track in targets) {
+                    launch {
+                        warmSem.withPermit {
+                            if (!canWarmPlayback(generation)) return@withPermit
+                            coroutineScope {
+                                if (misc.preferLosslessStreaming && quality != LosslessMusicApi.QUALITY_YOUTUBE &&
+                                    track.artist.isNotBlank() && !losslessMusicApi.isCoolingDown
+                                ) launch {
+                                    runCatching {
+                                        losslessMusicApi.warmSearch(
+                                            track.title, track.artist, track.album, effectiveLosslessQuality(misc, quality),
+                                            expectedDurationSeconds = track.durationMs?.takeIf { it > 0 }?.div(1_000)?.toInt(),
+                                        )
+                                    }.onFailure { if (it is CancellationException) throw it }
+                                }
+                                val identity = track.playbackIdentity()
+                                if (identity == null || streamResolver.playback.requested != identity) launch youtubeWarm@{
+                                    val stream = resolvePreloadYoutube(track, quality) ?: return@youtubeWarm
+                                    withContext(Dispatchers.Main.immediate) {
+                                        if (playRequestGeneration.get() == generation) {
+                                            registerPreparedStream(stream)
+                                        }
+                                    }
+                                    if (track.mediaIdKey() == firstTargetKey) {
+                                        warmStreamPrefix(stream, generation)
+                                    }
+                                }
                             }
-                        }
-                        if (track.mediaIdKey() == firstTargetKey) {
-                            warmStreamPrefix(stream, generation)
                         }
                     }
                 }
@@ -7068,10 +7076,9 @@ class MusicPlayer @Inject constructor(
         losslessBudget: LosslessBudget = LosslessBudget.Interactive,
         claimPlayback: Boolean = true,
     ): ResolvedStream = withContext(Dispatchers.IO) {
-        // Include the active network profile in the in-flight resolver key.
-        // Without it, starting the same track again after changing Wi-Fi or
-        // cellular quality could join an older request and reuse its rendition.
-        val miscSnapshot = runCatching { settingsPreferences.settings.first() }.getOrDefault(MiscSettings())
+        // Use the live cached playback settings snapshot directly instead of suspending on
+        // DataStore .first() on every single track resolution.
+        val miscSnapshot = latestPlaybackSettings
         val requestedQuality = selectedStreamingQuality(miscSnapshot)
         val identityKey = track.playbackIdentity()?.cacheKey
             ?: track.internalTrackId?.takeIf { it.isNotBlank() }

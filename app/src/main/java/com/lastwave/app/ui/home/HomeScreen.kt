@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -631,7 +632,7 @@ internal suspend fun snapshotFlowNearEnd(listState: LazyListState, onNearEnd: ()
         val total = info.totalItemsCount
         val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
         total > 0 && lastVisible >= total - 5
-    }.collect { isNear -> if (isNear) onNearEnd() }
+    }.distinctUntilChanged().collect { isNear -> if (isNear) onNearEnd() }
 }
 
 @dagger.hilt.android.lifecycle.HiltViewModel

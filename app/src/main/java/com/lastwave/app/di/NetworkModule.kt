@@ -52,12 +52,11 @@ object NetworkModule {
             }
         }
 
-        // Keep enough parallelism for Home's batched metadata calls without
-        // allowing a slow network to retain dozens of response buffers and
-        // coroutines on low-memory devices. Artwork uses its own dispatcher.
+        // Generous concurrency so parallel playlist pages, stream resolution, and
+        // metadata enrichment never queue behind one another on a 24-slot bottleneck.
         val dispatcher = Dispatcher().apply {
-            maxRequests = 24
-            maxRequestsPerHost = 8
+            maxRequests = 64
+            maxRequestsPerHost = 16
         }
 
         val cacheDir = File(context.cacheDir, "lfm_http_cache")
@@ -66,7 +65,7 @@ object NetworkModule {
         return OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .cache(cache)
-            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .dns(com.lastwave.app.data.network.Ipv4FirstDnsResolver(context = context))
@@ -120,25 +119,29 @@ object NetworkModule {
                 val response = chain.proceed(request)
                 val elapsed = SystemClock.elapsedRealtime() - started
                 log(request, elapsed, response.code)
-                com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
-                    method = request.method,
-                    host = request.url.host,
-                    path = request.url.encodedPath,
-                    code = response.code,
-                    durationMs = elapsed,
-                )
+                if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
+                    com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
+                        method = request.method,
+                        host = request.url.host,
+                        path = request.url.encodedPath,
+                        code = response.code,
+                        durationMs = elapsed,
+                    )
+                }
                 return response
             } catch (error: Exception) {
                 val elapsed = SystemClock.elapsedRealtime() - started
                 log(request, elapsed, 0)
-                com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
-                    method = request.method,
-                    host = request.url.host,
-                    path = request.url.encodedPath,
-                    code = null,
-                    durationMs = elapsed,
-                    error = "${error.javaClass.simpleName}: ${error.message}",
-                )
+                if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
+                    com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
+                        method = request.method,
+                        host = request.url.host,
+                        path = request.url.encodedPath,
+                        code = null,
+                        durationMs = elapsed,
+                        error = "${error.javaClass.simpleName}: ${error.message}",
+                    )
+                }
                 throw error
             }
         }

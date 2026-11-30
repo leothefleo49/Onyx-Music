@@ -153,9 +153,12 @@ class SpotifyPlaylistImporter @Inject constructor(
                 ?.let { return@withContext it.second }
         }
 
-        // First attempt via authenticated Spotify API if personal token is available
-        val token = spotifyAuthRepository.getPersonalToken()
-        val clientToken = spotifyAuthRepository.getClientToken()
+        // Fetch personal token and client token in parallel instead of stacking sequentially.
+        val (token, clientToken) = coroutineScope {
+            val tokenDef = async { spotifyAuthRepository.getPersonalToken() }
+            val clientDef = async { spotifyAuthRepository.getClientToken() }
+            tokenDef.await() to clientDef.await()
+        }
         if (!token.isNullOrBlank()) {
             val apiResult = try {
                 fetchViaPathfinder(id, token, clientToken, onPageLoaded) ?: fetchPlaylistViaWebApi(id, token)
@@ -190,43 +193,14 @@ class SpotifyPlaylistImporter @Inject constructor(
         parseEmbedPage(html).also { playlistCache[id] = System.currentTimeMillis() to it }
     }
 
-    private fun fetchViaPathfinder(
+    private suspend fun fetchViaPathfinder(
         id: String,
         token: String,
         clientToken: String?,
         onPageLoaded: ((ExternalPlaylistResult) -> Unit)? = null,
     ): ExternalPlaylistResult? {
-        val rows = mutableListOf<ExternalTrackRow>()
-        var title = "Spotify Playlist"
-        var author: String? = null
-        var artworkUrl: String? = null
-        var offset = 0
-        var totalCount = Int.MAX_VALUE
-        var pages = 0
-
-        while (offset < totalCount && pages < 50) {
-            pages++
-            val variables = """{"uri":"spotify:playlist:$id","offset":$offset,"limit":100,"enableWatchFeedEntrypoint":false}"""
-            val body = pathfinderGet("fetchPlaylist", variables, HASH_FETCH_PLAYLIST, token, clientToken)
-                ?: return if (rows.isEmpty()) null else buildResult(title, author, artworkUrl, rows)
-            if (body.isBlank()) break
-
-            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: break
-            val playlist = root["data"]?.jsonObject?.get("playlistV2")?.jsonObject ?: break
-
-            if (pages == 1) {
-                title = playlist["name"]?.jsonPrimitive?.contentOrNull ?: title
-                author = playlist["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
-                artworkUrl = playlist["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull()
-                    ?.jsonObject?.get("sources")?.jsonArray?.firstOrNull()
-                    ?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
-            }
-
-            val content = playlist["content"]?.jsonObject
-            totalCount = content?.get("totalCount")?.jsonPrimitive?.intOrNull ?: 0
-            val items = content?.get("items")?.jsonArray.orEmpty()
-            if (items.isEmpty()) break
-
+        fun parseItems(items: List<JsonElement>): List<ExternalTrackRow> {
+            val out = ArrayList<ExternalTrackRow>(items.size)
             for (itemElem in items) {
                 val itemObj = itemElem as? JsonObject ?: continue
                 val trackData = itemObj["itemV2"]?.jsonObject?.get("data")?.jsonObject
@@ -252,7 +226,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val previewUrl = (trackData["preview_url"] as? JsonPrimitive)?.contentOrNull
                     ?: trackData["previews"]?.jsonObject?.get("audioPreviews")?.jsonObject?.get("items")
                         ?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
-                rows += ExternalTrackRow(
+                out += ExternalTrackRow(
                     title = name,
                     artist = artists,
                     album = album,
@@ -262,10 +236,72 @@ class SpotifyPlaylistImporter @Inject constructor(
                     previewUrl = previewUrl?.takeIf { it.isNotBlank() },
                 )
             }
+            return out
+        }
 
-            offset += items.size
-            if (onPageLoaded != null && rows.isNotEmpty()) {
-                onPageLoaded.invoke(buildResult(title, author, artworkUrl, rows.toList()))
+        // Page 1: fetch metadata + first 100 tracks and immediately deliver to UI!
+        val firstVars = """{"uri":"spotify:playlist:$id","offset":0,"limit":100,"enableWatchFeedEntrypoint":false}"""
+        val firstBody = pathfinderGet("fetchPlaylist", firstVars, HASH_FETCH_PLAYLIST, token, clientToken)
+            ?: return null
+        if (firstBody.isBlank()) return null
+        val firstRoot = runCatching { json.parseToJsonElement(firstBody).jsonObject }.getOrNull() ?: return null
+        val firstPlaylist = firstRoot["data"]?.jsonObject?.get("playlistV2")?.jsonObject ?: return null
+
+        val title = firstPlaylist["name"]?.jsonPrimitive?.contentOrNull ?: "Spotify Playlist"
+        val author = firstPlaylist["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+        val artworkUrl = firstPlaylist["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull()
+            ?.jsonObject?.get("sources")?.jsonArray?.firstOrNull()
+            ?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+        val firstContent = firstPlaylist["content"]?.jsonObject
+        val totalCount = (firstContent?.get("totalCount")?.jsonPrimitive?.intOrNull ?: 0).coerceAtMost(5_000)
+        val firstItems = firstContent?.get("items")?.jsonArray.orEmpty()
+        if (firstItems.isEmpty()) return null
+
+        val rows = ArrayList<ExternalTrackRow>(totalCount.coerceAtLeast(firstItems.size))
+        rows += parseItems(firstItems)
+        if (onPageLoaded != null && rows.isNotEmpty()) {
+            onPageLoaded.invoke(buildResult(title, author, artworkUrl, rows.toList()))
+        }
+
+        // Pages 2..N: fetch in parallel batches of 4 (up to 4x faster on large playlists!).
+        val pageSize = firstItems.size.coerceAtLeast(100)
+        if (totalCount > rows.size) {
+            val remainingOffsets = mutableListOf<Int>()
+            var nextOff = firstItems.size
+            while (nextOff < totalCount && remainingOffsets.size < 49) {
+                remainingOffsets += nextOff
+                nextOff += pageSize
+            }
+            val pageSem = Semaphore(4)
+            for (batch in remainingOffsets.chunked(4)) {
+                val batchResults = coroutineScope {
+                    batch.map { off ->
+                        async(Dispatchers.IO) {
+                            pageSem.withPermit {
+                                val vars = """{"uri":"spotify:playlist:$id","offset":$off,"limit":100,"enableWatchFeedEntrypoint":false}"""
+                                val body = runCatching {
+                                    pathfinderGet("fetchPlaylist", vars, HASH_FETCH_PLAYLIST, token, clientToken)
+                                }.getOrNull() ?: return@withPermit off to emptyList()
+                                val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                                    ?: return@withPermit off to emptyList()
+                                val items = root["data"]?.jsonObject?.get("playlistV2")?.jsonObject
+                                    ?.get("content")?.jsonObject?.get("items")?.jsonArray.orEmpty()
+                                off to parseItems(items)
+                            }
+                        }
+                    }.awaitAll()
+                }.sortedBy { it.first }
+                var addedAny = false
+                for ((_, pageRows) in batchResults) {
+                    if (pageRows.isNotEmpty()) {
+                        rows += pageRows
+                        addedAny = true
+                    }
+                }
+                if (!addedAny) break
+                if (onPageLoaded != null && rows.isNotEmpty()) {
+                    onPageLoaded.invoke(buildResult(title, author, artworkUrl, rows.toList()))
+                }
             }
         }
 
@@ -403,6 +439,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                 }
             }
 
+            // Return playlists immediately without blocking on N+1 track-count fetches!
+            // Cap missing count hydration cleanly to at most 8 uncached playlists with a 2.5s budget
+            // so opening Library never stalls or trips Spotify's 429 rate-limit.
             if (!resolveMissingCounts || playlists.none { it.trackCount == null } || isRateLimited()) {
                 if (playlists.isNotEmpty()) {
                     userPlaylistsCache = System.currentTimeMillis() to playlists
@@ -410,34 +449,37 @@ class SpotifyPlaylistImporter @Inject constructor(
                 return@withContext playlists
             }
 
+            val missingIds = playlists.filter { it.trackCount == null }.take(8).mapTo(HashSet()) { it.id }
             val semaphore = Semaphore(USER_PLAYLIST_COUNT_CONCURRENCY)
-            coroutineScope {
-                playlists.map { pl ->
-                    if (pl.trackCount != null) {
-                        async { pl }
-                    } else {
-                        async {
-                            if (isRateLimited()) {
-                                pl
-                            } else {
-                                val count = semaphore.withPermit {
-                                    fetchPlaylistTrackCount(pl.id, token, clientToken)
-                                }
-                                if (count != null) {
-                                    playlistCountCache[pl.id] = System.currentTimeMillis() to count
-                                    pl.copy(trackCount = count)
-                                } else {
+            val resolved = kotlinx.coroutines.withTimeoutOrNull(2_500L) {
+                coroutineScope {
+                    playlists.map { pl ->
+                        if (pl.trackCount != null || pl.id !in missingIds) {
+                            async { pl }
+                        } else {
+                            async {
+                                if (isRateLimited()) {
                                     pl
+                                } else {
+                                    val count = semaphore.withPermit {
+                                        fetchPlaylistTrackCount(pl.id, token, clientToken)
+                                    }
+                                    if (count != null) {
+                                        playlistCountCache[pl.id] = System.currentTimeMillis() to count
+                                        pl.copy(trackCount = count)
+                                    } else {
+                                        pl
+                                    }
                                 }
                             }
                         }
-                    }
-                }.awaitAll()
-            }.also { resolved ->
-                if (resolved.isNotEmpty()) {
-                    userPlaylistsCache = System.currentTimeMillis() to resolved
+                    }.awaitAll()
                 }
+            } ?: playlists
+            if (resolved.isNotEmpty()) {
+                userPlaylistsCache = System.currentTimeMillis() to resolved
             }
+            resolved
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Failed to fetch user Spotify playlists: ${e.message}")

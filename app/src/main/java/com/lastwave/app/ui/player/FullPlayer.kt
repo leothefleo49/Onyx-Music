@@ -392,9 +392,6 @@ internal fun FullPlayer(
     onDragStatusChange: (Boolean) -> Unit = {},
     isOpen: Boolean = true,
     isExpandSettled: Boolean = true,
-    halfAodActive: Boolean = false,
-    onToggleHalfAod: (() -> Unit)? = null,
-    onEnterFullAod: (() -> Unit)? = null,
     lyricsProviderStatuses: Map<com.lastwave.app.data.local.LyricsProvider, LyricsSyncType> = emptyMap(),
     onProbeLyricsProviders: (() -> Unit)? = null,
     onSelectLyricsProvider: ((com.lastwave.app.data.local.LyricsProvider) -> Unit)? = null,
@@ -403,6 +400,10 @@ internal fun FullPlayer(
     onPlayPreviewQueue: (com.lastwave.app.data.queue.PreviewQueue) -> Unit = {},
     onSaveRecentQueue: (com.lastwave.app.data.queue.PreviewQueue) -> Unit = {},
     onSaveCurrentQueue: () -> Unit = {},
+    externalHandoffSessions: List<com.lastwave.app.data.handoff.ExternalHandoffSession> = emptyList(),
+    continuingExternalId: String? = null,
+    onContinueExternalSession: (String) -> Unit = {},
+    onRefreshExternalSessions: () -> Unit = {},
     autoMixEnabled: Boolean = false,
     onToggleQueueTransitions: () -> Unit = {},
     onDisableBitPerfectForTransitions: () -> Unit = {},
@@ -1248,15 +1249,12 @@ internal fun FullPlayer(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                val aodClick = onToggleHalfAod ?: onEnterAod
-                                if (aodClick != null) {
+                                if (onEnterAod != null) {
                                     LiquidGlassSurface(
-                                        onClick = hapticClick { aodClick() },
+                                        onClick = hapticClick { onEnterAod() },
                                         shape = CircleShape,
-                                        color = if (halfAodActive) MaterialTheme.colorScheme.primaryContainer
-                                        else liquidGlassContainerColor(if (isThemeLight) Color.Black.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.14f)),
-                                        contentColor = if (halfAodActive) MaterialTheme.colorScheme.onPrimaryContainer
-                                        else (if (isThemeLight) Color(0xFF222226) else Color.White.copy(alpha = 0.94f)),
+                                        color = liquidGlassContainerColor(if (isThemeLight) Color.Black.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.14f)),
+                                        contentColor = if (isThemeLight) Color(0xFF222226) else Color.White.copy(alpha = 0.94f),
                                         glassModifier = Modifier.liquidGlassChrome(
                                             CircleShape,
                                             LocalLiquidGlass.current,
@@ -1266,7 +1264,7 @@ internal fun FullPlayer(
                                     ) {
                                         Icon(
                                             Icons.Filled.AutoAwesome,
-                                            contentDescription = if (halfAodActive) "Half AOD active" else "Half AOD / Vibe mode",
+                                            contentDescription = "Always-On Display",
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
@@ -1312,14 +1310,6 @@ internal fun FullPlayer(
                                     )
                                 }
                             }
-                        }
-                        if (halfAodActive && onEnterFullAod != null && onToggleHalfAod != null) {
-                            Spacer(Modifier.height(4.dp))
-                            HalfAodStatusPill(
-                                accentColor = if (edgeGlow.mode == com.lastwave.app.data.local.EdgeGlowMode.ART) ambientColor else edgeGlow.color1,
-                                onEnterFullAod = onEnterFullAod,
-                                onTurnOff = onToggleHalfAod,
-                            )
                         }
                         Spacer(Modifier.height(6.dp))
                     }
@@ -1546,6 +1536,10 @@ internal fun FullPlayer(
                                     onPlayPreviewQueue = onPlayPreviewQueue,
                                     onSaveRecentQueue = onSaveRecentQueue,
                                     onSaveCurrentQueue = onSaveCurrentQueue,
+                                    externalHandoffSessions = externalHandoffSessions,
+                                    continuingExternalId = continuingExternalId,
+                                    onContinueExternalSession = onContinueExternalSession,
+                                    onRefreshExternalSessions = onRefreshExternalSessions,
                                     autoMixEnabled = autoMixEnabled,
                                     onToggleQueueTransitions = onToggleQueueTransitions,
                                     onDisableBitPerfectForTransitions = onDisableBitPerfectForTransitions,

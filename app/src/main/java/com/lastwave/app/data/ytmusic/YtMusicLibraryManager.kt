@@ -742,6 +742,11 @@ class YtMusicLibraryManager @Inject constructor(
         }
         val artwork = summary.artworkUrl ?: knownArtworkByRemoteId[summary.id]
             ?: if (isLiked) LIKED_MUSIC_ARTWORK else null
+        // Populate in-memory details cache on first disk hit so subsequent combine/publish
+        // passes never re-read and re-decode the playlist JSON from disk.
+        val cachedTracks = details[id]?.tracks ?: readFromDiskCache(id)?.also { disk ->
+            if (disk.tracks.isNotEmpty()) details.putIfAbsent(id, disk)
+        }?.tracks ?: emptyList()
         return SavedPlaylist(
             id = id,
             // The account's liked list is shown under its own name, so it is never
@@ -749,7 +754,7 @@ class YtMusicLibraryManager @Inject constructor(
             title = if (isLiked) LIKED_YT_SONGS_TITLE else summary.title,
             subtitle = "YouTube Music • Connected account",
             mode = "youtube_remote",
-            tracks = details[id]?.tracks ?: readFromDiskCache(id)?.tracks ?: emptyList(),
+            tracks = cachedTracks,
             createdAtMillis = 0L,
             remotePlaylistId = summary.id,
             remoteArtworkUrl = artwork,

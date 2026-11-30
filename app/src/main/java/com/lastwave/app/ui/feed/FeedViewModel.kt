@@ -92,10 +92,42 @@ class FeedViewModel @Inject constructor(
     private val discoverRepository: com.lastwave.app.data.discover.DiscoverRepository,
     private val genresRepository: com.lastwave.app.data.generate.GenresRepository,
     private val previewQueueRepository: com.lastwave.app.data.queue.PreviewQueueRepository? = null,
+    private val externalPlaybackHandoffManager: com.lastwave.app.data.handoff.ExternalPlaybackHandoffManager? = null,
 ) : ViewModel() {
 
     val previewQueues: StateFlow<List<com.lastwave.app.data.queue.PreviewQueue>> =
         previewQueueRepository?.previewQueues ?: MutableStateFlow(emptyList())
+
+    val externalHandoffSessions: StateFlow<List<com.lastwave.app.data.handoff.ExternalHandoffSession>> =
+        externalPlaybackHandoffManager?.sessions ?: MutableStateFlow(emptyList())
+
+    val continuingExternalId: StateFlow<String?> =
+        externalPlaybackHandoffManager?.continuingSessionId ?: MutableStateFlow(null)
+
+    val isRefreshingExternal: StateFlow<Boolean> =
+        externalPlaybackHandoffManager?.isRefreshing ?: MutableStateFlow(false)
+
+    private val _handoffMessage = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val handoffMessage: kotlinx.coroutines.flow.SharedFlow<String> = _handoffMessage
+
+    fun refreshExternalSessions(force: Boolean = false) {
+        externalPlaybackHandoffManager?.refreshSyncedApps(force = force)
+    }
+
+    fun continueExternalSession(sessionId: String) {
+        val manager = externalPlaybackHandoffManager ?: return
+        viewModelScope.launch {
+            when (val result = manager.continueInOnyx(sessionId)) {
+                is com.lastwave.app.data.handoff.ContinueHandoffResult.Success -> {
+                    val priorPart = if (result.priorCount > 0) " \u2022 ${result.priorCount} previous in queue" else ""
+                    _handoffMessage.tryEmit("Continuing from ${result.appName}$priorPart")
+                }
+                is com.lastwave.app.data.handoff.ContinueHandoffResult.Failure -> {
+                    _handoffMessage.tryEmit(result.reason)
+                }
+            }
+        }
+    }
 
     fun playPreviewQueue(queue: com.lastwave.app.data.queue.PreviewQueue) {
         if (queue.tracks.isEmpty()) return
@@ -106,6 +138,7 @@ class FeedViewModel @Inject constructor(
             startShuffled = queue.shuffleEnabled,
             startPositionMs = queue.positionMs,
             savedShuffleOrder = queue.shuffleOrder,
+            isQueueReplay = true,
         )
     }
 
@@ -180,6 +213,7 @@ class FeedViewModel @Inject constructor(
     init {
         loadDiscovery()
         loadTopGenres()
+        externalPlaybackHandoffManager?.refreshSyncedApps(force = false)
         viewModelScope.launch {
             // The podcast shelf is part of the feed, so flipping the setting
             // has to re-run the feed: the cached copy still holds the shelf.
@@ -244,6 +278,7 @@ class FeedViewModel @Inject constructor(
     fun refresh() {
         loadDiscovery(forceRotate = true)
         loadTopGenres()
+        externalPlaybackHandoffManager?.refreshSyncedApps(force = true)
         fetchFeed(refreshing = true)
     }
 
@@ -260,6 +295,7 @@ class FeedViewModel @Inject constructor(
     }
 
     fun onVisible() {
+        externalPlaybackHandoffManager?.refreshSyncedApps(force = false)
         if (feedJob?.isActive == true || _uiState.value.isLoading) return
         // Never auto-replace a visible Home feed when returning from another screen or
         // after a timer — users lose tracks they were about to play or add. Only load

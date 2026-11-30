@@ -26,6 +26,11 @@ class AlbumRepository @Inject constructor(
     private val sessionPreferences: SessionPreferences,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val albumCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, AlbumPageData>>()
+
+    private fun cacheKey(title: String, artist: String, browseId: String?): String =
+        browseId?.takeIf { it.isNotBlank() }?.lowercase()
+            ?: "${title.lowercase()}|${artist.lowercase()}"
 
     suspend fun getAlbumDetails(
         albumTitle: String,
@@ -36,6 +41,12 @@ class AlbumRepository @Inject constructor(
         val cleanTitle = albumTitle.trim()
         val cleanArtist = artistName.trim()
         if (cleanTitle.isBlank()) throw java.io.IOException("Album title is empty.")
+
+        val key = cacheKey(cleanTitle, cleanArtist, browseId)
+        albumCache[key]?.takeIf { System.currentTimeMillis() - it.first < ALBUM_CACHE_TTL_MS }?.second?.let { cached ->
+            onLoaded(cached)
+            return@withContext cached
+        }
 
         // The whole resolve + load runs under one timeout so a stalled
         // lookup can never leave the screen on its spinner forever — a
@@ -178,7 +189,19 @@ class AlbumRepository @Inject constructor(
             }
         } ?: throw java.io.IOException("Couldn't load \"$cleanTitle\". Check your connection and try again.")
 
+        if (loaded.tracks.isNotEmpty()) {
+            if (albumCache.size >= 40) albumCache.clear()
+            val now = System.currentTimeMillis()
+            albumCache[key] = now to loaded
+            if (loaded.browseId.isNotBlank()) {
+                albumCache[loaded.browseId.lowercase()] = now to loaded
+            }
+        }
         loaded
+    }
+
+    companion object {
+        private const val ALBUM_CACHE_TTL_MS = 10L * 60L * 1000L
     }
 
     private data class LastFmAlbumMeta(

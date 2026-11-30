@@ -1,6 +1,11 @@
 package com.lastwave.app.ui.update
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,13 +13,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -95,19 +106,30 @@ private fun AppUpdateDialog(
     onClose: (skipThisVersion: Boolean) -> Unit,
 ) {
     var skipThisVersion by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
     Dialog(
         onDismissRequest = { onClose(skipThisVersion) },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true,
+        ),
     ) {
+        // Explicit BackHandler guarantees system Back / predictive back gesture ALWAYS exits the
+        // update popup cleanly on Samsung/Android 14-17 even when errors or downloads occur.
+        BackHandler(enabled = true) {
+            onClose(skipThisVersion)
+        }
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .widthIn(max = 560.dp),
+                .padding(horizontal = 20.dp, vertical = 24.dp)
+                .widthIn(max = 560.dp)
+                .heightIn(max = 680.dp),
         ) {
-            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OnyxBrandLogo(size = 42.dp, shape = RoundedCornerShape(12.dp))
                     Spacer(Modifier.width(12.dp))
@@ -134,87 +156,98 @@ private fun AppUpdateDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    IconButton(onClick = { onClose(skipThisVersion) }) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close update dialog",
+                        )
+                    }
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !info.canInstallUnknownApps) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !info.canInstallUnknownApps) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Tap Update now to allow 'Install unknown apps' once — install resumes automatically when you press Back.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !info.isSelfOwnedInstaller) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Installing this update from inside Onyx keeps all your data and enables silent background updates for future releases.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    if (info.releaseTitle.isNotBlank() && !info.releaseTitle.contains(info.latestVersion)) {
+                        Text(info.releaseTitle, style = MaterialTheme.typography.titleSmall)
+                    }
+
+                    if (info.isUpdateAvailable) {
+                        val linkColor = MaterialTheme.colorScheme.primary
+                        val notes = remember(info.releaseNotes, linkColor) {
+                            releaseNotesText(
+                                info.releaseNotes.ifBlank { "No release notes were published for this version." },
+                                linkColor,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                notes,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+
+                    info.downloadFileName?.let { name ->
                         Text(
-                            text = "Tap Update now to allow 'Install unknown apps' once — install resumes automatically when you press Back.",
+                            if (info.downloadSizeBytes > 0) "$name  •  ${formatBytes(info.downloadSizeBytes)}" else name,
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !info.isSelfOwnedInstaller) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = "Installing this update from inside Onyx keeps all your data and enables silent background updates for future releases.",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        )
-                    }
-                }
 
-                if (info.releaseTitle.isNotBlank() && !info.releaseTitle.contains(info.latestVersion)) {
-                    Text(info.releaseTitle, style = MaterialTheme.typography.titleSmall)
-                }
-
-                if (info.isUpdateAvailable) {
-                    val linkColor = MaterialTheme.colorScheme.primary
-                    val notes = remember(info.releaseNotes, linkColor) {
-                        releaseNotesText(
-                            info.releaseNotes.ifBlank { "No release notes were published for this version." },
-                            linkColor,
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            notes,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier
-                                .heightIn(max = 300.dp)
-                                .verticalScroll(rememberScrollState())
-                                .padding(16.dp),
-                        )
-                    }
-                }
-
-                info.downloadFileName?.let { name ->
-                    Text(
-                        if (info.downloadSizeBytes > 0) "$name  •  ${formatBytes(info.downloadSizeBytes)}" else name,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = info.autoInstallUpdates,
-                        onCheckedChange = onToggleAutoInstall,
-                    )
-                    Text(
-                        "Auto-update automatically in the background (even when not using Onyx)",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-
-                if (info.isUpdateAvailable && !info.hasPendingConfirmation) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = skipThisVersion, onCheckedChange = { skipThisVersion = it })
-                        Text("Don't show again for this version", style = MaterialTheme.typography.bodyMedium)
+                        Checkbox(
+                            checked = info.autoInstallUpdates,
+                            onCheckedChange = onToggleAutoInstall,
+                        )
+                        Text(
+                            "Auto-update automatically in the background (even when not using Onyx)",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    if (info.isUpdateAvailable && !info.hasPendingConfirmation) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = skipThisVersion, onCheckedChange = { skipThisVersion = it })
+                            Text("Don't show again for this version", style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
 
@@ -231,11 +264,34 @@ private fun AppUpdateDialog(
                 } else if (info.installMessage != null) {
                     val isError = info.installMessage.contains("failed", ignoreCase = true) ||
                         info.installMessage.startsWith("Enable ", ignoreCase = true)
-                    Text(
-                        info.installMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            info.installMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isError) {
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Onyx Update Error", info.installMessage))
+                                    Toast.makeText(context, "Error copied", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ContentCopy,
+                                    contentDescription = "Copy error message",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Row(
@@ -246,7 +302,7 @@ private fun AppUpdateDialog(
                     if (info.isUpdateAvailable) {
                         TextButton(onClick = onOpenGitHub) { Text("GitHub") }
                     }
-                    TextButton(onClick = { onClose(skipThisVersion) }) { Text("Later") }
+                    TextButton(onClick = { onClose(skipThisVersion) }) { Text("Close") }
                     val primaryLabel = when {
                         info.isInstalling -> "Downloading…"
                         info.hasPendingConfirmation -> "Confirm"

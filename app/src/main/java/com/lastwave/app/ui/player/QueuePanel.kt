@@ -340,6 +340,10 @@ internal fun QueuePanel(
     onPlayPreviewQueue: (com.lastwave.app.data.queue.PreviewQueue) -> Unit = {},
     onSaveRecentQueue: (com.lastwave.app.data.queue.PreviewQueue) -> Unit = {},
     onSaveCurrentQueue: () -> Unit = {},
+    externalHandoffSessions: List<com.lastwave.app.data.handoff.ExternalHandoffSession> = emptyList(),
+    continuingExternalId: String? = null,
+    onContinueExternalSession: (String) -> Unit = {},
+    onRefreshExternalSessions: () -> Unit = {},
     autoMixEnabled: Boolean = false,
     onToggleQueueTransitions: () -> Unit = {},
     onDisableBitPerfectForTransitions: () -> Unit = {},
@@ -437,7 +441,13 @@ internal fun QueuePanel(
     LaunchedEffect(state.currentIndex, state.queue.size) {
         if (draggingKey != null || state.queue.isEmpty()) return@LaunchedEffect
         if (System.currentTimeMillis() < userScrollHoldUntil) return@LaunchedEffect
-        val target = state.currentIndex.coerceIn(0, state.queue.size - 1)
+        // When prior songs exist above the current track, peek 1 track above Now Playing
+        // so previously played queue history is immediately visible (and reachable via Back/scroll).
+        val target = if (state.currentIndex > 0 && !state.shuffleEnabled) {
+            (state.currentIndex - 1).coerceIn(0, state.queue.size - 1)
+        } else {
+            state.currentIndex.coerceIn(0, state.queue.size - 1)
+        }
         runCatching { listState.animateScrollToItem(target) }
     }
     // True upcoming play order (shuffle/repeat aware). Under shuffle the list
@@ -474,6 +484,40 @@ internal fun QueuePanel(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (state.currentIndex > 0 && !state.shuffleEnabled) {
+                        val viewingPrior by remember(listState, state.currentIndex) {
+                            derivedStateOf { listState.firstVisibleItemIndex == 0 && state.currentIndex > 1 }
+                        }
+                        Surface(
+                            onClick = {
+                                scope.launch {
+                                    userScrollHoldUntil = System.currentTimeMillis() + 4_000L
+                                    val dest = if (viewingPrior) state.currentIndex else 0
+                                    runCatching { listState.animateScrollToItem(dest.coerceIn(0, (state.queue.size - 1).coerceAtLeast(0))) }
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.White.copy(alpha = 0.14f),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.History,
+                                    contentDescription = "View previously played tracks",
+                                    tint = Color.White.copy(alpha = 0.90f),
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    if (viewingPrior) "Now playing" else "${state.currentIndex} played",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                )
+                            }
+                        }
+                    }
                     if (isQueueLocked) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -678,6 +722,17 @@ internal fun QueuePanel(
             ) { index, item ->
                 val currentIndex by rememberUpdatedState(index)
                 val isCurrent = index == state.currentIndex
+                val isPrevious = !state.shuffleEnabled && state.currentIndex > 0 && index < state.currentIndex
+                val sectionHeaderLabel: String? = if (!state.shuffleEnabled && state.currentIndex > 0) {
+                    when (index) {
+                        0 -> "Previously played (${state.currentIndex})"
+                        state.currentIndex -> "Now playing"
+                        state.currentIndex + 1 -> "Up next (${state.queue.size - index})"
+                        else -> null
+                    }
+                } else {
+                    null
+                }
                 val stableKey = queueKeys.getOrNull(index) ?: index.toString()
                 val isDragging = stableKey == draggingKey
                 val dragTranslationY by remember(stableKey) {
@@ -726,7 +781,7 @@ internal fun QueuePanel(
                     }
                 )
 
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .zIndex(if (isDragging || rowOffsetY.value != 0f) 10f else 0f)
@@ -739,9 +794,43 @@ internal fun QueuePanel(
                             // Compensate the new layout origin immediately, without an animation frame of lag.
                             translationY = if (isDragging) dragTranslationY else rowOffsetY.value
                             shadowElevation = if (isDragging) 18f else 0f
-                            alpha = if (isDragging) 0.96f else 1f
+                            alpha = when {
+                                isDragging -> 0.96f
+                                isPrevious -> 0.72f
+                                else -> 1f
+                            }
                         },
                 ) {
+                    if (sectionHeaderLabel != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = 8.dp,
+                                    end = 8.dp,
+                                    top = if (index == 0) 2.dp else 10.dp,
+                                    bottom = 4.dp,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (index == 0) {
+                                Icon(
+                                    imageVector = Icons.Filled.History,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.62f),
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                            Text(
+                                text = sectionHeaderLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isCurrent) MaterialTheme.colorScheme.primary
+                                else Color.White.copy(alpha = 0.64f),
+                            )
+                        }
+                    }
                     androidx.compose.material3.SwipeToDismissBox(
                         state = dismissState,
                         enableDismissFromStartToEnd = false,
@@ -1169,6 +1258,7 @@ internal fun QueuePanel(
                 Surface(
                     onClick = {
                         showQueueOptionsSheet = false
+                        onRefreshExternalSessions()
                         showRecentQueuesSheet = true
                     },
                     shape = RoundedCornerShape(16.dp),
@@ -1182,8 +1272,13 @@ internal fun QueuePanel(
                     ) {
                         Icon(Icons.Filled.History, contentDescription = null, modifier = Modifier.size(22.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("Recent queues (${previewQueues.size})", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                            Text("Replay past queues from your exact spot or save them as playlists", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val totalLabel = if (externalHandoffSessions.isNotEmpty()) {
+                                "Recent queues (${previewQueues.size}) \u2022 ${externalHandoffSessions.size} synced"
+                            } else {
+                                "Recent queues (${previewQueues.size})"
+                            }
+                            Text(totalLabel, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            Text("Continue from Spotify/YT Music or replay past Onyx queues", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -1296,11 +1391,89 @@ internal fun QueuePanel(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    "Tap any queue to pick up right where you left off, or save it as a playlist.",
+                    "Tap any queue to pick up right where you left off, or continue from a synced app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
+                if (externalHandoffSessions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Continue from synced apps",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onRefreshExternalSessions) {
+                            Text("Refresh")
+                        }
+                    }
+                    externalHandoffSessions.forEach { session ->
+                        val isBusy = continuingExternalId == session.id
+                        Surface(
+                            onClick = {
+                                if (continuingExternalId == null) {
+                                    showRecentQueuesSheet = false
+                                    onContinueExternalSession(session.id)
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (session.isPlaying) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "${session.appName}: ${session.currentTrack.title}",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val summary = com.lastwave.app.ui.feed.formatHandoffQueueSummary(session)
+                                    Text(
+                                        "${session.currentTrack.artist} \u2022 $summary",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Onyx queue history",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (previewQueues.isEmpty()) {
                     Text(
                         "No recent queues saved yet. Play any playlist or album and it will show up here.",

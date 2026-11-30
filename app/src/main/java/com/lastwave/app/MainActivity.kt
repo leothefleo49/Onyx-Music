@@ -156,23 +156,7 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
                 ),
             )
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching {
-                val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    display
-                } else {
-                    @Suppress("DEPRECATION")
-                    windowManager.defaultDisplay
-                }
-                val modes = currentDisplay?.supportedModes
-                val maxRefreshMode = modes?.maxByOrNull { it.refreshRate }
-                if (maxRefreshMode != null && maxRefreshMode.refreshRate > 60f) {
-                    val params = window.attributes
-                    params.preferredDisplayModeId = maxRefreshMode.modeId
-                    window.attributes = params
-                }
-            }
-        }
+        requestHighestSupportedRefreshRate()
         if (savedInstanceState == null) {
             val needsNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -670,10 +654,12 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (event.action == android.view.KeyEvent.ACTION_DOWN) {
-            com.lastwave.app.diagnostics.FlightRecorder.recordKey(
-                keyName = android.view.KeyEvent.keyCodeToString(event.keyCode),
-                actionName = "key_down",
-            )
+            if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
+                com.lastwave.app.diagnostics.FlightRecorder.recordKey(
+                    keyName = android.view.KeyEvent.keyCodeToString(event.keyCode),
+                    actionName = "key_down",
+                )
+            }
             val player = runCatching { musicPlayer.get() }.getOrNull()
             if (player != null && player.state.value.isCasting) {
                 when (event.keyCode) {

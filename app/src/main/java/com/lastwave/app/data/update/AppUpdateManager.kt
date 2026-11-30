@@ -124,6 +124,7 @@ class AppUpdateManager @Inject constructor(
     @Volatile private var pendingManualInstallAfterPermission = false
     @Volatile private var stagedVersion: String? = null
     @Volatile private var manualSessionAwaitingCallback = false
+    @Volatile private var dialogDismissedByUser = false
     private var deferredCommitWatcher: Job? = null
     private var manualFallbackJob: Job? = null
 
@@ -646,9 +647,24 @@ class AppUpdateManager @Inject constructor(
     /** Settings' "Update Ready" and the banner open the in-app dialog, not the browser. */
     fun openUpdate(context: Context) = showDialog()
 
-    fun showDialog() = _updateInfo.update { it.copy(showDialog = true) }
+    fun showDialog() {
+        dialogDismissedByUser = false
+        _updateInfo.update { it.copy(showDialog = true) }
+    }
 
-    fun hideDialog() = _updateInfo.update { it.copy(showDialog = false) }
+    fun hideDialog() {
+        dialogDismissedByUser = true
+        pendingConfirmationIntent = null
+        pendingConfirmationAutoLaunched = false
+        manualSessionAwaitingCallback = false
+        manualFallbackJob?.cancel()
+        _updateInfo.update {
+            it.copy(
+                showDialog = false,
+                hasPendingConfirmation = false,
+            )
+        }
+    }
 
     /** Opens the GitHub release page in the browser. */
     fun openReleasePage(context: Context) {
@@ -903,12 +919,20 @@ class AppUpdateManager @Inject constructor(
             }
 
             val finalStaged = stagedApkFile(targetVersion)
-            cleanupOldStagedApks(keepName = finalStaged.name)
             if (finalStaged.exists()) finalStaged.delete()
+            if (!tempFile.isFile) {
+                error("Downloaded temporary APK disappeared before staging")
+            }
             if (!tempFile.renameTo(finalStaged)) {
                 tempFile.copyTo(finalStaged, overwrite = true)
-                tempFile.delete()
+                runCatching { tempFile.delete() }
             }
+            if (!finalStaged.isFile || finalStaged.length() < MIN_APK_BYTES) {
+                error("Failed to stage verified update APK")
+            }
+            // Clean up older staged/temp APKs ONLY AFTER tempFile has been moved to finalStaged!
+            // (Calling cleanup before renameTo previously matched onyx_dl_tmp_* and deleted tempFile!)
+            cleanupOldStagedApks(keepNames = setOf(finalStaged.name))
             finalStaged
         } catch (error: Exception) {
             runCatching { tempFile.delete() }
@@ -917,7 +941,7 @@ class AppUpdateManager @Inject constructor(
                 it.copy(
                     isInstalling = false,
                     installProgress = -1f,
-                    showDialog = !silentBackground || it.showDialog,
+                    showDialog = it.showDialog && !dialogDismissedByUser,
                     installMessage = "Update download failed: ${error.message ?: "unknown error"}",
                 )
             }
@@ -1173,7 +1197,7 @@ class AppUpdateManager @Inject constructor(
                 it.copy(
                     isInstalling = false,
                     installProgress = -1f,
-                    showDialog = !silentBackground || it.showDialog,
+                    showDialog = it.showDialog && !dialogDismissedByUser,
                     installMessage = "Install session failed: ${error.message ?: "unknown error"}",
                 )
             }
@@ -1224,10 +1248,12 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
-    private fun cleanupOldStagedApks(keepName: String? = null) {
+    private fun cleanupOldStagedApks(keepNames: Set<String> = emptySet()) {
         runCatching {
             updatesDirectory().listFiles { f ->
-                f.isFile && (f.name.startsWith(STAGED_APK_PREFIX) || f.name.startsWith("onyx_dl_tmp_")) && f.name != keepName
+                f.isFile &&
+                    (f.name.startsWith(STAGED_APK_PREFIX) || f.name.startsWith("onyx_dl_tmp_")) &&
+                    f.name !in keepNames
             }?.forEach { runCatching { it.delete() } }
             context.cacheDir.listFiles { f ->
                 f.isFile && (f.name.startsWith(STAGED_APK_PREFIX) || f.name.startsWith("onyx_update_tmp_"))
@@ -1276,7 +1302,7 @@ class AppUpdateManager @Inject constructor(
             it.copy(
                 isInstalling = false,
                 hasPendingConfirmation = confirmIntent != null,
-                showDialog = AppVisibility.isVisible || it.showDialog,
+                showDialog = (AppVisibility.isVisible && !dialogDismissedByUser) || it.showDialog,
                 installMessage = "Tap Confirm to install update (also enables silent future updates).",
             )
         }
@@ -1540,7 +1566,9 @@ class AppUpdateManager @Inject constructor(
             isVivoOrigin: Boolean = false,
         ): ReleaseAsset? {
             val apkAssets = assets.filter {
-                it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.isNotBlank() &&
+                val lower = it.name.lowercase()
+                lower.endsWith(".apk") && it.downloadUrl.isNotBlank() &&
+                    !lower.contains("quest") && !lower.contains("vr") &&
                     (classifyAsset(it.name) == ApkVariant.VIVO_ORIGIN) == isVivoOrigin
             }
             if (apkAssets.isEmpty()) return null
@@ -1557,7 +1585,11 @@ class AppUpdateManager @Inject constructor(
                 return matches.maxByOrNull { asset ->
                     val lower = asset.name.lowercase()
                     when (target) {
-                        ApkVariant.UNIVERSAL -> if (lower.contains("universal")) 2 else 1
+                        ApkVariant.UNIVERSAL -> when {
+                            lower.contains("universal") -> 3
+                            lower.contains("arm64") || lower.contains("armeabi") || lower.contains("x86") -> 1
+                            else -> 2
+                        }
                         ApkVariant.UNCOMPRESSED -> if (lower.contains("universal")) 2 else 1
                         ApkVariant.ANDROID7 -> if (lower.contains("android7")) 2 else 1
                         ApkVariant.VIVO_ORIGIN -> 1

@@ -241,8 +241,16 @@ fun FeedScreen(
     val podcastsEnabled by viewModel.podcastsEnabled.collectAsStateWithLifecycle()
     val topGenres by viewModel.topGenres.collectAsStateWithLifecycle()
     val previewQueues by viewModel.previewQueues.collectAsStateWithLifecycle()
+    val externalHandoffSessions by viewModel.externalHandoffSessions.collectAsStateWithLifecycle()
+    val continuingExternalId by viewModel.continuingExternalId.collectAsStateWithLifecycle()
+    val isRefreshingExternal by viewModel.isRefreshingExternal.collectAsStateWithLifecycle()
     fun isSectionVisible(section: HomeSection) = section.id !in hiddenSections
     val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) {
+        viewModel.handoffMessage.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
     val hasFeedContent = state.isChipActive || state.feedData.hasContent
     val showSynthetic = !state.isChipActive
     val listState = rememberLazyListState()
@@ -369,6 +377,8 @@ fun FeedScreen(
         val feedCornerInsetPx = with(feedCornerDensity) { 8.dp.toPx() }
         val feedCornerRadiusPx = with(feedCornerDensity) { 28.dp.toPx() }
         val feedCornerTopPx = with(feedCornerDensity) { listTopInset.toPx() }
+        val topLeftMaskPath = remember { Path() }
+        val topRightMaskPath = remember { Path() }
         val pullState = androidx.compose.material3.pulltorefresh.rememberPullToRefreshState()
 
         Box(
@@ -771,7 +781,8 @@ fun FeedScreen(
                             drawRect(mask, Offset.Zero, Size(left, top + radius))
                             // No band above `top`: the content there is what the glass
                             // header refracts. Masking it left the glass a flat bar.
-                            val topLeft = Path().apply {
+                            topLeftMaskPath.reset()
+                            topLeftMaskPath.apply {
                                 moveTo(left, top)
                                 lineTo(left, top + radius)
                                 arcTo(
@@ -782,11 +793,12 @@ fun FeedScreen(
                                 )
                                 close()
                             }
-                            drawPath(topLeft, mask)
+                            drawPath(topLeftMaskPath, mask)
                             // Right gutter and corner as ONE path. As a rect plus a
                             // corner path they met along x = right, and the two
                             // antialiased edges left a hairline of feed showing through.
-                            val topRight = Path().apply {
+                            topRightMaskPath.reset()
+                            topRightMaskPath.apply {
                                 moveTo(right, 0f)
                                 lineTo(size.width, 0f)
                                 lineTo(size.width, top + radius)
@@ -800,7 +812,7 @@ fun FeedScreen(
                                 lineTo(right, top)
                                 close()
                             }
-                            drawPath(topRight, mask)
+                            drawPath(topRightMaskPath, mask)
                         },
                     contentPadding = PaddingValues(
                         bottom = FloatingNavDefaults.contentBottomPadding(),
@@ -967,6 +979,22 @@ fun FeedScreen(
                             }
                         }
 
+                        if (!state.isChipActive && externalHandoffSessions.isNotEmpty()) {
+                            feedSectionItem(key = "continue_from_synced_apps", contentType = "external_handoff") {
+                                HomeContainerSection(
+                                    shape = RoundedCornerShape(26.dp),
+                                ) {
+                                    ContinueFromAppsSection(
+                                        sessions = externalHandoffSessions,
+                                        continuingSessionId = continuingExternalId,
+                                        isRefreshing = isRefreshingExternal,
+                                        onContinue = viewModel::continueExternalSession,
+                                        onRefresh = { viewModel.refreshExternalSessions(force = true) },
+                                    )
+                                }
+                            }
+                        }
+
                         for (sectionKey in allContainerKeys) {
                             when {
                                 sectionKey.startsWith("paged_shelf_") -> {
@@ -1026,7 +1054,11 @@ fun FeedScreen(
                                                 }
                                             } else FeedMediaRow(
                                                 content = {
-                                                    itemsIndexed(discoveryTracks) { index, track ->
+                                                    itemsIndexed(
+                                                        items = discoveryTracks,
+                                                        key = { idx, track -> "disc_${track.key}_$idx" },
+                                                        contentType = { _, _ -> "discover_track" },
+                                                    ) { index, track ->
                                                         val playable = track.toPlayableTrack()
                                                         FeedMediaCard(
                                                             title = track.name,

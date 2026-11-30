@@ -225,10 +225,12 @@ fun PlaylistScreen(
         coverPickerPlaylistId = null
     }
 
-    // Re-reads from Room whenever this tab regains visibility — this is how
-    // a playlist just saved by Generate shows up here without polling.
+    // PlaylistViewModel already observes Room changes, Spotify live sync, and YT library
+    // reactively; only trigger a throttled background sync if playlists haven't loaded yet.
     LifecycleResumeEffect(Unit) {
-        viewModel.load()
+        if (state.playlists.isEmpty() && !state.isLoading) {
+            viewModel.load()
+        }
         onPauseOrDispose { }
     }
 
@@ -659,6 +661,12 @@ fun PlaylistScreen(
                                             isActivePlaylist = isActiveSp,
                                             onClick = {
                                                 val routeId = if (pl.id == "liked") "sp_liked" else "sp_${pl.id}"
+                                                com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel.primeMetadataHint(
+                                                    playlistId = routeId,
+                                                    title = pl.name,
+                                                    author = "Spotify",
+                                                    artworkUrl = pl.artworkUrl,
+                                                )
                                                 onOpenFeedPlaylist(routeId)
                                             },
                                         )

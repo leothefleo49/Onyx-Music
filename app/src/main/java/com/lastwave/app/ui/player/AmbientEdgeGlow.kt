@@ -1,5 +1,11 @@
 package com.lastwave.app.ui.player
 
+import android.graphics.Path as AndroidPath
+import android.graphics.PathMeasure as AndroidPathMeasure
+import android.graphics.RectF
+import android.os.Build
+import android.view.RoundedCorner
+import android.view.View
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -10,15 +16,19 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import com.lastwave.app.data.local.EdgeGlowEdgeMask
 import com.lastwave.app.data.local.EdgeGlowMode
@@ -27,9 +37,112 @@ import com.lastwave.app.playback.rhythm.FluidRhythmEngine
 import com.lastwave.app.ui.common.LocalAmbientAnimationsActive
 import kotlinx.coroutines.isActive
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
+
+/** Exact per-corner physical display radii in pixels (from Android 12+ WindowInsets.getRoundedCorner). */
+internal data class DisplayCornerRadii(
+    val topLeft: Float = 0f,
+    val topRight: Float = 0f,
+    val bottomRight: Float = 0f,
+    val bottomLeft: Float = 0f,
+) {
+    fun clampedFor(width: Float, height: Float): DisplayCornerRadii {
+        val cap = (min(width, height) * 0.45f).coerceAtLeast(0f)
+        return DisplayCornerRadii(
+            topLeft = topLeft.coerceIn(0f, cap),
+            topRight = topRight.coerceIn(0f, cap),
+            bottomRight = bottomRight.coerceIn(0f, cap),
+            bottomLeft = bottomLeft.coerceIn(0f, cap),
+        )
+    }
+
+    fun insetBy(insetPx: Float): DisplayCornerRadii = DisplayCornerRadii(
+        topLeft = (topLeft - insetPx).coerceAtLeast(0f),
+        topRight = (topRight - insetPx).coerceAtLeast(0f),
+        bottomRight = (bottomRight - insetPx).coerceAtLeast(0f),
+        bottomLeft = (bottomLeft - insetPx).coerceAtLeast(0f),
+    )
+
+    companion object {
+        fun uniform(radiusPx: Float): DisplayCornerRadii =
+            DisplayCornerRadii(radiusPx, radiusPx, radiusPx, radiusPx)
+    }
+}
+
+/**
+ * Pure geometry helper: given a perimeter point `(px, py)`, unit tangent `(tx, ty)`, and
+ * screen center `(cx, cy)`, returns a guaranteed inward-pointing unit normal `(nx, ny)`.
+ */
+internal fun computeInwardNormal(
+    px: Float,
+    py: Float,
+    tx: Float,
+    ty: Float,
+    cx: Float,
+    cy: Float,
+): Pair<Float, Float> {
+    var nx = -ty
+    var ny = tx
+    val len = hypot(nx.toDouble(), ny.toDouble()).toFloat()
+    if (len > 1e-5f) {
+        nx /= len
+        ny /= len
+    }
+    val toCenterX = cx - px
+    val toCenterY = cy - py
+    if (nx * toCenterX + ny * toCenterY < 0f) {
+        nx = -nx
+        ny = -ny
+    }
+    return nx to ny
+}
+
+/**
+ * Pure geometry helper: caps inward bar length when consecutive perimeter bars curve
+ * around a tight corner so converging inner tips never cross or overlap each other.
+ */
+internal fun nonOverlappingBarLength(
+    desiredLen: Float,
+    spacingPx: Float,
+    normalDotWithNeighbor: Float,
+    minBarLen: Float,
+): Float {
+    val clampedDot = normalDotWithNeighbor.coerceIn(-1f, 1f)
+    // Angle between adjacent inward normals: sin(theta/2) = sqrt((1 - dot)/2).
+    // Two bars spaced by `spacingPx` meet at distance R = spacingPx / (2 * sin(theta/2)).
+    val halfSin = kotlin.math.sqrt(((1f - clampedDot) * 0.5f).coerceAtLeast(0f))
+    if (halfSin < 0.02f) return desiredLen
+    val safeRadius = (spacingPx / (2f * halfSin)) * 0.68f
+    return min(desiredLen, max(minBarLen, safeRadius))
+}
+
+/** Reads physical display corner radii on Android 12+ (API 31+), falling back cleanly on older OS versions. */
+internal fun resolveHardwareCornerRadii(view: View?, fallbackPx: Float): DisplayCornerRadii {
+    if (view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val insets = view.rootWindowInsets
+        if (insets != null) {
+            val tl = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius?.toFloat()
+            val tr = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius?.toFloat()
+            val br = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius?.toFloat()
+            val bl = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius?.toFloat()
+            if (tl != null || tr != null || br != null || bl != null) {
+                return DisplayCornerRadii(
+                    topLeft = tl ?: 0f,
+                    topRight = tr ?: 0f,
+                    bottomRight = br ?: 0f,
+                    bottomLeft = bl ?: 0f,
+                )
+            }
+        }
+    }
+    return DisplayCornerRadii.uniform(fallbackPx.coerceAtLeast(0f))
+}
 
 /** Everything the Lumn-style ambient edge glow & visualizers need, resolved from settings + artwork. */
 internal data class EdgeGlowConfig(
@@ -59,20 +172,205 @@ internal fun vibeStyleLabel(style: String): String = when (style) {
     else -> "Off"
 }
 
+/** Precomputed continuous hardware-matched rounded-rectangle perimeter cache (rebuilt only on resize). */
+private class PerimeterGeometryCache {
+    private var cachedW = -1f
+    private var cachedH = -1f
+    private var cachedInset = -1f
+    private var cachedRadii: DisplayCornerRadii? = null
+
+    val outerClipPath = Path()
+    val strokePath = Path()
+    val ribbonPath = Path()
+    val crestPath = Path()
+
+    private val androidPerimeter = AndroidPath()
+    private val pathMeasure = AndroidPathMeasure()
+    var perimeterLength: Float = 0f
+        private set
+
+    // Pre-sampled perimeter points for zero-allocation per-frame rendering
+    var sampleCount: Int = 0
+        private set
+    var xs = FloatArray(0)
+        private set
+    var ys = FloatArray(0)
+        private set
+    var nxs = FloatArray(0)
+        private set
+    var nys = FloatArray(0)
+        private set
+    var normalDots = FloatArray(0)
+        private set
+
+    private val posBuf = FloatArray(2)
+    private val tanBuf = FloatArray(2)
+
+    fun ensureBuilt(width: Float, height: Float, insetPx: Float, rawRadii: DisplayCornerRadii, desiredSamples: Int) {
+        val radii = rawRadii.clampedFor(width, height)
+        if (width == cachedW && height == cachedH && insetPx == cachedInset &&
+            radii == cachedRadii && sampleCount == desiredSamples
+        ) {
+            return
+        }
+        cachedW = width
+        cachedH = height
+        cachedInset = insetPx
+        cachedRadii = radii
+
+        outerClipPath.reset()
+        outerClipPath.addRoundRect(
+            RoundRect(
+                left = 0f,
+                top = 0f,
+                right = width,
+                bottom = height,
+                topLeftCornerRadius = CornerRadius(radii.topLeft, radii.topLeft),
+                topRightCornerRadius = CornerRadius(radii.topRight, radii.topRight),
+                bottomRightCornerRadius = CornerRadius(radii.bottomRight, radii.bottomRight),
+                bottomLeftCornerRadius = CornerRadius(radii.bottomLeft, radii.bottomLeft),
+            ),
+        )
+
+        val innerRadii = radii.insetBy(insetPx)
+        val left = insetPx
+        val top = insetPx
+        val right = (width - insetPx).coerceAtLeast(left + 1f)
+        val bottom = (height - insetPx).coerceAtLeast(top + 1f)
+
+        androidPerimeter.reset()
+        androidPerimeter.addRoundRect(
+            RectF(left, top, right, bottom),
+            floatArrayOf(
+                innerRadii.topLeft, innerRadii.topLeft,
+                innerRadii.topRight, innerRadii.topRight,
+                innerRadii.bottomRight, innerRadii.bottomRight,
+                innerRadii.bottomLeft, innerRadii.bottomLeft,
+            ),
+            AndroidPath.Direction.CW,
+        )
+        pathMeasure.setPath(androidPerimeter, true)
+        perimeterLength = pathMeasure.length.coerceAtLeast(1f)
+
+        sampleCount = desiredSamples.coerceAtLeast(16)
+        if (xs.size != sampleCount) {
+            xs = FloatArray(sampleCount)
+            ys = FloatArray(sampleCount)
+            nxs = FloatArray(sampleCount)
+            nys = FloatArray(sampleCount)
+            normalDots = FloatArray(sampleCount)
+        }
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        for (i in 0 until sampleCount) {
+            val dist = (i.toFloat() / sampleCount) * perimeterLength
+            pathMeasure.getPosTan(dist, posBuf, tanBuf)
+            val px = posBuf[0]
+            val py = posBuf[1]
+            val (nx, ny) = computeInwardNormal(px, py, tanBuf[0], tanBuf[1], cx, cy)
+            xs[i] = px
+            ys[i] = py
+            nxs[i] = nx
+            nys[i] = ny
+        }
+        for (i in 0 until sampleCount) {
+            val prev = (i - 1 + sampleCount) % sampleCount
+            val next = (i + 1) % sampleCount
+            val dotPrev = nxs[i] * nxs[prev] + nys[i] * nys[prev]
+            val dotNext = nxs[i] * nxs[next] + nys[i] * nys[next]
+            normalDots[i] = min(dotPrev, dotNext)
+        }
+    }
+
+    fun sampleAtFraction(frac: Float, outPos: FloatArray) {
+        val wrapped = ((frac % 1f) + 1f) % 1f
+        pathMeasure.getPosTan(wrapped * perimeterLength, outPos, tanBuf)
+    }
+
+    fun buildRingPath(width: Float, height: Float, insetPx: Float, radii: DisplayCornerRadii): Path {
+        val r = radii.clampedFor(width, height).insetBy(insetPx)
+        val left = insetPx
+        val top = insetPx
+        val right = (width - insetPx).coerceAtLeast(left + 1f)
+        val bottom = (height - insetPx).coerceAtLeast(top + 1f)
+        strokePath.reset()
+        strokePath.addRoundRect(
+            RoundRect(
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                topLeftCornerRadius = CornerRadius(r.topLeft, r.topLeft),
+                topRightCornerRadius = CornerRadius(r.topRight, r.topRight),
+                bottomRightCornerRadius = CornerRadius(r.bottomRight, r.bottomRight),
+                bottomLeftCornerRadius = CornerRadius(r.bottomLeft, r.bottomLeft),
+            ),
+        )
+        return strokePath
+    }
+}
+
 /**
- * Lumn-faithful ambient screen-border lighting & audio-reactive bezel visualizer.
+ * Computes `[0f..1f]` visibility weight for a perimeter point `(x, y)` based on which
+ * edges are selected in [edges]. When all 4 edges are enabled returns `1f` everywhere.
+ */
+private fun edgeVisibilityWeight(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    radii: DisplayCornerRadii,
+    edges: Int,
+): Float {
+    if ((edges and EdgeGlowEdgeMask.ALL) == EdgeGlowEdgeMask.ALL) return 1f
+    val topZone = max(radii.topLeft, radii.topRight) + 12f
+    val bottomZone = max(radii.bottomLeft, radii.bottomRight) + 12f
+    val leftZone = max(radii.topLeft, radii.bottomLeft) + 12f
+    val rightZone = max(radii.topRight, radii.bottomRight) + 12f
+
+    val nearTop = y <= topZone
+    val nearBottom = y >= h - bottomZone
+    val nearLeft = x <= leftZone
+    val nearRight = x >= w - rightZone
+
+    var active = 0f
+    var total = 0f
+    if (nearTop) {
+        total += 1f
+        if ((edges and EdgeGlowEdgeMask.TOP) != 0) active += 1f
+    }
+    if (nearBottom) {
+        total += 1f
+        if ((edges and EdgeGlowEdgeMask.BOTTOM) != 0) active += 1f
+    }
+    if (nearLeft) {
+        total += 1f
+        if ((edges and EdgeGlowEdgeMask.LEFT) != 0) active += 1f
+    }
+    if (nearRight) {
+        total += 1f
+        if ((edges and EdgeGlowEdgeMask.RIGHT) != 0) active += 1f
+    }
+    return if (total <= 0f) 0f else (active / total).coerceIn(0f, 1f)
+}
+
+/**
+ * Hardware-matched ambient screen-border lighting & audio-reactive bezel visualizer.
  *
- * Wraps every selected physical screen edge (Top / Bottom / Left / Right) in
- * velvety exponential-falloff multi-color light that orbits organically around
- * the bezel and reacts in real time to the 8-band PCM spectrum from
- * [FluidRhythmEngine]. All frame reads happen strictly inside the [Canvas] draw
- * phase so the surrounding Compose tree never recomposes per frame.
+ * Uses Android 12+ physical [RoundedCorner] radii (`WindowInsets.getRoundedCorner`) and a
+ * single continuous rounded-rectangle perimeter (`PathMeasure`) so:
+ *  - Every glow, wave, aurora, and beat-bar pattern follows your exact screen glass curve
+ *    with zero visible seam or mismatched corner radius.
+ *  - Corners never double-blend or collide (`EvenOdd` continuous silk ribbon, concentric
+ *    parallel-offset glow rings, and curved normal-projected beat bars with convergence cap).
+ *  - All frame reads happen strictly inside the [Canvas] draw phase (zero Compose recomposition).
  */
 @Composable
 internal fun AmbientEdgeGlow(
     config: EdgeGlowConfig,
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
+    cornerRadiiOverride: DisplayCornerRadii? = null,
 ) {
     if (!config.enabled || config.mode == EdgeGlowMode.OFF || config.style == "off") return
     val animActive = LocalAmbientAnimationsActive.current && rememberPlayerWindowActive()
@@ -88,9 +386,11 @@ internal fun AmbientEdgeGlow(
         onDispose { if (needsLiveAudio) FluidRhythmEngine.release() }
     }
 
-    // Read only inside Canvas draw lambda — zero per-frame composable recomposition.
+    val view = LocalView.current
     val frameClockNanos = remember { mutableLongStateOf(0L) }
     val phaseState = remember { FloatArray(2) } // [fastPhase, slowPhase]
+    val geomCache = remember { PerimeterGeometryCache() }
+    val orbPosBuf = remember { FloatArray(2) }
 
     LaunchedEffect(needsFrameLoop, needsLiveAudio, isPlaying, config.motion) {
         if (!needsFrameLoop) return@LaunchedEffect
@@ -113,12 +413,15 @@ internal fun AmbientEdgeGlow(
         }
     }
 
-    // Reusable paths so drawing allocates zero objects per frame.
-    val reusablePaths = remember { List(4) { Path() } }
-
     Canvas(modifier = modifier) {
         @Suppress("UNUSED_VARIABLE")
         val tick = frameClockNanos.longValue
+        val w = size.width
+        val h = size.height
+        if (w <= 1f || h <= 1f) return@Canvas
+
+        val radii = (cornerRadiiOverride ?: resolveHardwareCornerRadii(view, fallbackPx = 28.dp.toPx()))
+            .clampedFor(w, h)
         val beat = if (needsLiveAudio && isPlaying) FluidRhythmEngine.currentRhythmValue else 0f
         val spectrum = FluidRhythmEngine.currentSpectrum
         val phase = phaseState[0]
@@ -136,69 +439,102 @@ internal fun AmbientEdgeGlow(
         val c3 = if (config.mode == EdgeGlowMode.CUSTOM) lerp(c1, c2, 0.5f) else config.color3
         val edges = if (config.edgeMask and EdgeGlowEdgeMask.ALL == 0) EdgeGlowEdgeMask.ALL else config.edgeMask
 
-        when (config.style) {
-            "wave" -> drawLumnSmoothCurve(
-                c1 = c1, c2 = c2, c3 = c3,
-                edges = edges,
-                intensity = config.intensity,
-                thickness = config.thickness,
-                pulse = pulse,
-                beat = beat,
-                spectrum = spectrum,
-                isPlaying = isPlaying,
-                phase = phase,
-                slowPhase = slowPhase,
-                paths = reusablePaths,
-            )
-            "bars" -> drawLumnEdgeBars(
-                c1 = c1, c2 = c2, c3 = c3,
-                edges = edges,
-                intensity = config.intensity,
-                thickness = config.thickness,
-                pulse = pulse,
-                spectrum = spectrum,
-                isPlaying = isPlaying,
-                phase = phase,
-                slowPhase = slowPhase,
-            )
-            "aurora" -> drawLumnAuroraSilk(
-                c1 = c1, c2 = c2, c3 = c3,
-                edges = edges,
-                intensity = config.intensity,
-                thickness = config.thickness,
-                pulse = pulse,
-                beat = beat,
-                phase = phase,
-                slowPhase = slowPhase,
-            )
-            else -> drawLumnAmbientBorder(
-                c1 = c1, c2 = c2, c3 = c3,
-                edges = edges,
-                intensity = config.intensity,
-                thickness = config.thickness,
-                pulse = pulse,
-                beat = beat,
-                spectrum = spectrum,
-                phase = phase,
-                slowPhase = slowPhase,
-            )
+        val desiredSamples = when (config.style) {
+            "bars" -> (((2f * (w + h)) / 13.dp.toPx()).roundToInt()).coerceIn(56, 112)
+            "wave" -> 128
+            else -> 96
+        }
+        val perimeterInset = if (config.style == "bars") 2.5.dp.toPx() else 0f
+        geomCache.ensureBuilt(w, h, perimeterInset, radii, desiredSamples)
+
+        // Clip strictly to the exact physical rounded-rectangle display boundary so glow/waves
+        // never paint an artificial inner corner seam or bleed outside rounded corners.
+        clipPath(geomCache.outerClipPath) {
+            when (config.style) {
+                "wave" -> drawSeamlessSmoothCurve(
+                    c1 = c1, c2 = c2, c3 = c3,
+                    edges = edges,
+                    radii = radii,
+                    geom = geomCache,
+                    orbPosBuf = orbPosBuf,
+                    intensity = config.intensity,
+                    thickness = config.thickness,
+                    pulse = pulse,
+                    beat = beat,
+                    spectrum = spectrum,
+                    isPlaying = isPlaying,
+                    phase = phase,
+                    slowPhase = slowPhase,
+                )
+                "bars" -> drawCurvedPerimeterBars(
+                    c1 = c1, c2 = c2, c3 = c3,
+                    edges = edges,
+                    radii = radii,
+                    geom = geomCache,
+                    orbPosBuf = orbPosBuf,
+                    intensity = config.intensity,
+                    thickness = config.thickness,
+                    pulse = pulse,
+                    spectrum = spectrum,
+                    isPlaying = isPlaying,
+                    phase = phase,
+                    slowPhase = slowPhase,
+                )
+                "aurora" -> drawSeamlessAuroraSilk(
+                    c1 = c1, c2 = c2, c3 = c3,
+                    edges = edges,
+                    radii = radii,
+                    geom = geomCache,
+                    orbPosBuf = orbPosBuf,
+                    intensity = config.intensity,
+                    thickness = config.thickness,
+                    pulse = pulse,
+                    beat = beat,
+                    phase = phase,
+                    slowPhase = slowPhase,
+                )
+                else -> drawSeamlessAmbientBorder(
+                    c1 = c1, c2 = c2, c3 = c3,
+                    edges = edges,
+                    radii = radii,
+                    geom = geomCache,
+                    orbPosBuf = orbPosBuf,
+                    intensity = config.intensity,
+                    thickness = config.thickness,
+                    pulse = pulse,
+                    beat = beat,
+                    spectrum = spectrum,
+                    phase = phase,
+                    slowPhase = slowPhase,
+                )
+            }
         }
     }
 }
 
+private fun blendPerimeterColor(c1: Color, c2: Color, c3: Color, frac: Float, slowPhase: Float): Color {
+    val shifted = ((frac + slowPhase / (2f * PI.toFloat())) % 1f + 1f) % 1f
+    return when {
+        shifted < 1f / 3f -> lerp(c1, c2, shifted * 3f)
+        shifted < 2f / 3f -> lerp(c2, c3, (shifted - 1f / 3f) * 3f)
+        else -> lerp(c3, c1, (shifted - 2f / 3f) * 3f)
+    }
+}
+
 /**
- * Signature Lumn (`trylumn.xyz`) ambient screen-border glow:
- *  1. Soft exponential-falloff multi-stop bezel bands along every enabled edge
- *     (covers tall 20:9 side bezels seamlessly, never pooling only in corners).
- *  2. Six orbiting additive light plumes hugging the physical screen perimeter
- *     that blend album-art colors organically and breathe with live bass/mids.
- *  3. Delicate luminous outer bezel rim following the display edges.
+ * Seamless Lumn Ambient Border:
+ *  - Draws concentric parallel-offset rounded-rectangle strokes following the EXACT hardware
+ *    [DisplayCornerRadii] (zero corner double-blending, zero mismatched corner edge line!).
+ *  - Glides 6 luminous additive plumes smoothly along the true rounded perimeter path.
  */
-internal fun DrawScope.drawLumnAmbientBorder(
+private fun DrawScope.drawSeamlessAmbientBorder(
     c1: Color,
     c2: Color,
     c3: Color,
     edges: Int,
+    radii: DisplayCornerRadii,
+    geom: PerimeterGeometryCache,
+    orbPosBuf: FloatArray,
     intensity: Float,
     thickness: Float,
     pulse: Float,
@@ -213,174 +549,142 @@ internal fun DrawScope.drawLumnAmbientBorder(
 
     val safeInt = intensity.coerceIn(0.2f, 2.2f)
     val safeThick = thickness.coerceIn(0.05f, 1f)
-    val minDim = size.minDimension
+    val baseDepth = size.minDimension * (0.065f + safeThick * 0.175f) * (0.90f + beat * 0.24f)
+    val peakAlpha = (0.44f * safeInt * pulse).coerceIn(0.08f, 0.80f)
 
-    val baseDepth = minDim * (0.09f + safeThick * 0.24f) * (0.90f + beat * 0.26f)
-    val washPeakAlpha = (0.48f * safeInt * pulse).coerceIn(0.08f, 0.86f)
-
-    // Smoothly shift color pairings over time so the border flows like liquid light.
     val mixA = 0.5f + 0.5f * sin(slowPhase)
     val mixB = 0.5f + 0.5f * cos(slowPhase * 0.85f + 1.2f)
     val topColor = lerp(c1, c2, mixA)
-    val bottomColor = lerp(c2, c3, mixB)
-    val leftColor = lerp(c3, c1, 1f - mixA)
-    val rightColor = lerp(c1, c3, mixB)
+    val rightColor = lerp(c2, c3, mixB)
+    val bottomColor = lerp(c3, c1, 1f - mixA)
+    val leftColor = lerp(c1, c3, mixB)
 
-    // 1. Exponential-falloff ambient bands per enabled edge (zero hard inner line).
-    if ((edges and EdgeGlowEdgeMask.TOP) != 0) {
-        drawRect(
-            brush = Brush.verticalGradient(
+    if (edges == EdgeGlowEdgeMask.ALL) {
+        // 1. Concentric exponential-falloff rings following the exact hardware corner radii.
+        // Because each ring is a single closed rounded-rect stroke, corners never overlap or
+        // form bright square intersections.
+        val ringCount = 10
+        val stepDepth = baseDepth / ringCount
+        val center = Offset(w * 0.5f, h * 0.5f)
+        for (i in 0 until ringCount) {
+            val t = i.toFloat() / ringCount
+            val falloff = kotlin.math.exp(-t * 3.1f)
+            val ringAlpha = (peakAlpha * falloff * 0.42f).coerceIn(0.008f, 0.55f)
+            val inset = (i + 0.5f) * stepDepth
+            val ringStroke = (stepDepth * 1.45f).coerceAtLeast(2.dp.toPx())
+            val ringBrush = Brush.sweepGradient(
                 colorStops = arrayOf(
-                    0.00f to topColor.copy(alpha = washPeakAlpha),
-                    0.20f to topColor.copy(alpha = washPeakAlpha * 0.56f),
-                    0.50f to topColor.copy(alpha = washPeakAlpha * 0.19f),
-                    0.82f to topColor.copy(alpha = washPeakAlpha * 0.04f),
+                    0.00f to rightColor.copy(alpha = ringAlpha),
+                    0.25f to bottomColor.copy(alpha = ringAlpha),
+                    0.50f to leftColor.copy(alpha = ringAlpha),
+                    0.75f to topColor.copy(alpha = ringAlpha),
+                    1.00f to rightColor.copy(alpha = ringAlpha),
+                ),
+                center = center,
+            )
+            val path = geom.buildRingPath(w, h, inset, radii)
+            drawPath(
+                path = path,
+                brush = ringBrush,
+                style = Stroke(width = ringStroke, join = StrokeJoin.Round),
+                blendMode = BlendMode.Screen,
+            )
+        }
+    } else {
+        // Subset of edges: draw soft non-overlapping plumes strictly along the selected edges.
+        val count = 28
+        val r = (baseDepth * 1.15f).coerceAtLeast(18f)
+        for (i in 0 until count) {
+            val frac = i.toFloat() / count
+            geom.sampleAtFraction(frac, orbPosBuf)
+            val ox = orbPosBuf[0]
+            val oy = orbPosBuf[1]
+            val weight = edgeVisibilityWeight(ox, oy, w, h, radii, edges)
+            if (weight <= 0.02f) continue
+            val col = blendPerimeterColor(c1, c2, c3, frac, slowPhase)
+            val a = (peakAlpha * 0.45f * weight).coerceIn(0.02f, 0.58f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0.00f to col.copy(alpha = a),
+                    0.45f to col.copy(alpha = a * 0.35f),
                     1.00f to Color.Transparent,
+                    center = Offset(ox, oy),
+                    radius = r,
                 ),
-                startY = 0f,
-                endY = baseDepth,
-            ),
-            topLeft = Offset.Zero,
-            size = Size(w, baseDepth),
-            blendMode = BlendMode.Screen,
-        )
-    }
-    if ((edges and EdgeGlowEdgeMask.BOTTOM) != 0) {
-        drawRect(
-            brush = Brush.verticalGradient(
-                colorStops = arrayOf(
-                    0.00f to Color.Transparent,
-                    0.18f to bottomColor.copy(alpha = washPeakAlpha * 0.04f),
-                    0.50f to bottomColor.copy(alpha = washPeakAlpha * 0.19f),
-                    0.80f to bottomColor.copy(alpha = washPeakAlpha * 0.56f),
-                    1.00f to bottomColor.copy(alpha = washPeakAlpha),
-                ),
-                startY = h - baseDepth,
-                endY = h,
-            ),
-            topLeft = Offset(0f, h - baseDepth),
-            size = Size(w, baseDepth),
-            blendMode = BlendMode.Screen,
-        )
-    }
-    if ((edges and EdgeGlowEdgeMask.LEFT) != 0) {
-        val sideDepth = baseDepth * 0.88f
-        drawRect(
-            brush = Brush.horizontalGradient(
-                colorStops = arrayOf(
-                    0.00f to leftColor.copy(alpha = washPeakAlpha * 0.94f),
-                    0.22f to leftColor.copy(alpha = washPeakAlpha * 0.52f),
-                    0.52f to leftColor.copy(alpha = washPeakAlpha * 0.17f),
-                    0.82f to leftColor.copy(alpha = washPeakAlpha * 0.03f),
-                    1.00f to Color.Transparent,
-                ),
-                startX = 0f,
-                endX = sideDepth,
-            ),
-            topLeft = Offset.Zero,
-            size = Size(sideDepth, h),
-            blendMode = BlendMode.Screen,
-        )
-    }
-    if ((edges and EdgeGlowEdgeMask.RIGHT) != 0) {
-        val sideDepth = baseDepth * 0.88f
-        drawRect(
-            brush = Brush.horizontalGradient(
-                colorStops = arrayOf(
-                    0.00f to Color.Transparent,
-                    0.18f to rightColor.copy(alpha = washPeakAlpha * 0.03f),
-                    0.48f to rightColor.copy(alpha = washPeakAlpha * 0.17f),
-                    0.78f to rightColor.copy(alpha = washPeakAlpha * 0.52f),
-                    1.00f to rightColor.copy(alpha = washPeakAlpha * 0.94f),
-                ),
-                startX = w - sideDepth,
-                endX = w,
-            ),
-            topLeft = Offset(w - sideDepth, 0f),
-            size = Size(sideDepth, h),
-            blendMode = BlendMode.Screen,
-        )
+                radius = r,
+                center = Offset(ox, oy),
+                blendMode = BlendMode.Screen,
+            )
+        }
     }
 
-    // 2. Orbiting luminous bezel plumes that glide along the enabled edges (Lumn's living glow).
+    // 2. Six orbiting luminous bezel plumes gliding smoothly along the true rounded perimeter.
     val orbColors = arrayOf(c1, c2, c3, lerp(c1, c2, 0.5f), lerp(c2, c3, 0.5f), lerp(c3, c1, 0.5f))
-    val orbRadiusBase = baseDepth * 1.45f
-    val orbAlphaBase = (0.42f * safeInt * pulse).coerceIn(0.08f, 0.78f)
-    val perimeter = 2f * (w + h)
-
+    val orbRadiusBase = baseDepth * 1.40f
+    val orbAlphaBase = (0.38f * safeInt * pulse).coerceIn(0.06f, 0.72f)
     for (i in 0 until 6) {
         val bandEnergy = if (spectrum.size >= 8) spectrum[(i * 7) % 8] else beat
-        val progress = ((slowPhase / (2f * PI.toFloat())) + i / 6f) % 1f
-        val d = progress * perimeter
-        val (ox, oy, edgeFlag) = when {
-            d < w -> Triple(d, 0f, EdgeGlowEdgeMask.TOP)
-            d < w + h -> Triple(w, d - w, EdgeGlowEdgeMask.RIGHT)
-            d < 2f * w + h -> Triple(w - (d - w - h), h, EdgeGlowEdgeMask.BOTTOM)
-            else -> Triple(0f, h - (d - 2f * w - h), EdgeGlowEdgeMask.LEFT)
-        }
-        if ((edges and edgeFlag) == 0) continue
-        val radius = orbRadiusBase * (0.85f + 0.45f * bandEnergy + 0.15f * sin(phase + i * 1.1f))
+        val frac = ((slowPhase / (2f * PI.toFloat())) + i / 6f) % 1f
+        geom.sampleAtFraction(frac, orbPosBuf)
+        val ox = orbPosBuf[0]
+        val oy = orbPosBuf[1]
+        val weight = edgeVisibilityWeight(ox, oy, w, h, radii, edges)
+        if (weight <= 0.02f) continue
+        val radius = (orbRadiusBase * (0.85f + 0.45f * bandEnergy + 0.14f * sin(phase + i * 1.1f))).coerceAtLeast(18f)
+        val alpha = (orbAlphaBase * weight * (0.72f + 0.42f * bandEnergy)).coerceIn(0.04f, 0.76f)
         val orbColor = orbColors[i]
-        val alpha = (orbAlphaBase * (0.72f + 0.42f * bandEnergy)).coerceIn(0.06f, 0.82f)
         drawCircle(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to orbColor.copy(alpha = alpha),
-                    0.35f to orbColor.copy(alpha = alpha * 0.44f),
-                    0.70f to orbColor.copy(alpha = alpha * 0.11f),
+                    0.35f to orbColor.copy(alpha = alpha * 0.42f),
+                    0.70f to orbColor.copy(alpha = alpha * 0.10f),
                     1.00f to Color.Transparent,
                 ),
                 center = Offset(ox, oy),
-                radius = radius.coerceAtLeast(16f),
+                radius = radius,
             ),
-            radius = radius.coerceAtLeast(16f),
+            radius = radius,
             center = Offset(ox, oy),
             blendMode = BlendMode.Screen,
         )
     }
 
-    // 3. Soft bezel edge rim light (subtle crisp halo right at the glass edge).
-    val rimAlpha = (0.36f * safeInt * pulse).coerceIn(0.08f, 0.75f)
-    val rimWidth = (1.6f + safeThick * 3.0f).dp.toPx()
+    // 3. Hardware-matched crisp bezel rim sitting flush on the physical rounded glass edge.
     if (edges == EdgeGlowEdgeMask.ALL) {
-        val cornerPx = 28.dp.toPx()
-        drawRoundRect(
+        val rimAlpha = (0.34f * safeInt * pulse).coerceIn(0.08f, 0.70f)
+        val rimWidth = (1.5f + safeThick * 2.4f).dp.toPx()
+        val rimPath = geom.buildRingPath(w, h, rimWidth * 0.5f, radii)
+        drawPath(
+            path = rimPath,
             brush = Brush.sweepGradient(
                 colorStops = arrayOf(
-                    0.00f to topColor.copy(alpha = rimAlpha),
-                    0.25f to rightColor.copy(alpha = rimAlpha),
-                    0.50f to bottomColor.copy(alpha = rimAlpha),
-                    0.75f to leftColor.copy(alpha = rimAlpha),
-                    1.00f to topColor.copy(alpha = rimAlpha),
+                    0.00f to rightColor.copy(alpha = rimAlpha),
+                    0.25f to bottomColor.copy(alpha = rimAlpha),
+                    0.50f to leftColor.copy(alpha = rimAlpha),
+                    0.75f to topColor.copy(alpha = rimAlpha),
+                    1.00f to rightColor.copy(alpha = rimAlpha),
                 ),
-                center = Offset(w / 2f, h / 2f),
+                center = Offset(w * 0.5f, h * 0.5f),
             ),
-            topLeft = Offset(rimWidth * 0.5f, rimWidth * 0.5f),
-            size = Size((w - rimWidth).coerceAtLeast(1f), (h - rimWidth).coerceAtLeast(1f)),
-            cornerRadius = CornerRadius(cornerPx, cornerPx),
-            style = Stroke(width = rimWidth),
+            style = Stroke(width = rimWidth, join = StrokeJoin.Round),
             blendMode = BlendMode.Screen,
         )
-    } else {
-        val rimBrushH = Brush.horizontalGradient(listOf(c1.copy(alpha = rimAlpha), c2.copy(alpha = rimAlpha), c3.copy(alpha = rimAlpha)))
-        val rimBrushV = Brush.verticalGradient(listOf(c1.copy(alpha = rimAlpha), c2.copy(alpha = rimAlpha), c3.copy(alpha = rimAlpha)))
-        if ((edges and EdgeGlowEdgeMask.TOP) != 0) drawLine(rimBrushH, Offset(0f, rimWidth * 0.5f), Offset(w, rimWidth * 0.5f), rimWidth, blendMode = BlendMode.Screen)
-        if ((edges and EdgeGlowEdgeMask.BOTTOM) != 0) drawLine(rimBrushH, Offset(0f, h - rimWidth * 0.5f), Offset(w, h - rimWidth * 0.5f), rimWidth, blendMode = BlendMode.Screen)
-        if ((edges and EdgeGlowEdgeMask.LEFT) != 0) drawLine(rimBrushV, Offset(rimWidth * 0.5f, 0f), Offset(rimWidth * 0.5f, h), rimWidth, blendMode = BlendMode.Screen)
-        if ((edges and EdgeGlowEdgeMask.RIGHT) != 0) drawLine(rimBrushV, Offset(w - rimWidth * 0.5f, 0f), Offset(w - rimWidth * 0.5f, h), rimWidth, blendMode = BlendMode.Screen)
     }
 }
 
 /**
- * Smooth Edge Curve: continuous soft liquid-glow wave anchored flush to every
- * enabled bezel edge, sculpted in real time by the 8-band audio spectrum.
- * Uses filled translucent layers + subtle luminous crest instead of hard inset wireframes.
+ * Smooth Edge Curve: ONE continuous closed liquid-glow ribbon wrapping all 4 edges AND
+ * smoothly curving through every rounded hardware corner with ZERO corner overlap!
  */
-private fun DrawScope.drawLumnSmoothCurve(
+private fun DrawScope.drawSeamlessSmoothCurve(
     c1: Color,
     c2: Color,
     c3: Color,
     edges: Int,
+    radii: DisplayCornerRadii,
+    geom: PerimeterGeometryCache,
+    orbPosBuf: FloatArray,
     intensity: Float,
     thickness: Float,
     pulse: Float,
@@ -389,18 +693,21 @@ private fun DrawScope.drawLumnSmoothCurve(
     isPlaying: Boolean,
     phase: Float,
     slowPhase: Float,
-    paths: List<Path>,
 ) {
     val w = size.width
     val h = size.height
-    if (w <= 0f || h <= 0f) return
+    val count = geom.sampleCount
+    if (w <= 0f || h <= 0f || count < 16) return
 
-    // Subtle Lumn base wash first so the bezel feels softly backlit.
-    drawLumnAmbientBorder(
+    // Soft backlit hardware-matched border underneath.
+    drawSeamlessAmbientBorder(
         c1 = c1, c2 = c2, c3 = c3,
         edges = edges,
-        intensity = intensity * 0.55f,
-        thickness = thickness * 0.8f,
+        radii = radii,
+        geom = geom,
+        orbPosBuf = orbPosBuf,
+        intensity = intensity * 0.48f,
+        thickness = thickness * 0.72f,
         pulse = pulse,
         beat = beat,
         spectrum = spectrum,
@@ -410,138 +717,133 @@ private fun DrawScope.drawLumnSmoothCurve(
 
     val safeInt = intensity.coerceIn(0.2f, 2.2f)
     val safeThick = thickness.coerceIn(0.05f, 1f)
-    val maxReach = size.minDimension * (0.055f + safeThick * 0.135f) * (0.75f + pulse * 0.55f)
-    val baseReach = 6.dp.toPx() + maxReach * 0.22f
-    val steps = 40
+    val maxReach = size.minDimension * (0.048f + safeThick * 0.115f) * (0.78f + pulse * 0.48f)
+    val baseReach = 5.dp.toPx() + maxReach * 0.18f
+    val spacingPx = geom.perimeterLength / count
 
-    fun sampleEnergy(t: Float, harmonicOffset: Float): Float {
-        // Mirror spectrum symmetrically from center outward (bass in center, treble toward ends).
-        val sym = kotlin.math.abs(t - 0.5f) * 2f
-        val live = if (isPlaying && spectrum.size >= 8) {
-            FluidRhythmEngine.sampleBand(sym)
-        } else {
-            0.22f
+    val xs = geom.xs
+    val ys = geom.ys
+    val nxs = geom.nxs
+    val nys = geom.nys
+    val dots = geom.normalDots
+
+    val fillAlpha = (0.34f * safeInt * pulse).coerceIn(0.10f, 0.65f)
+    val crestAlpha = (0.72f * safeInt * pulse).coerceIn(0.22f, 0.94f)
+    val center = Offset(w * 0.5f, h * 0.5f)
+
+    for (layer in 0..1) {
+        val reachScale = if (layer == 0) 1.0f else 0.64f
+        val hShift = layer * 2.15f
+        val ribbon = geom.ribbonPath
+        val crest = geom.crestPath
+        ribbon.reset()
+        crest.reset()
+        ribbon.fillType = PathFillType.EvenOdd
+
+        // Outer contour = exact hardware display rounded rect
+        ribbon.addPath(geom.outerClipPath)
+
+        // Inner contour = smooth closed quadratic-smoothed wave displaced along inward normals
+        val innerX = FloatArray(count)
+        val innerY = FloatArray(count)
+        for (i in 0 until count) {
+            val frac = i.toFloat() / count
+            val weight = edgeVisibilityWeight(xs[i], ys[i], w, h, radii, edges)
+            // 4 symmetric audio cycles around the perimeter so each edge feels balanced & alive
+            val cycleFrac = (frac * 4f) % 1f
+            val bandPos = abs(cycleFrac - 0.5f) * 2f
+            val live = if (isPlaying && spectrum.size >= 8) {
+                FluidRhythmEngine.sampleBand(bandPos)
+            } else {
+                0.20f
+            }
+            val organic = 0.5f + 0.5f * sin(frac * 2f * PI.toFloat() * 6f + phase + hShift) *
+                cos(frac * 2f * PI.toFloat() * 4f - slowPhase)
+            val energy = (live * 0.72f + organic * 0.28f).coerceIn(0f, 1.15f)
+            val rawDist = (baseReach + energy * maxReach) * reachScale * weight
+            // Cap penetration in tight corners so the inner wave never self-intersects!
+            val safeDist = nonOverlappingBarLength(
+                desiredLen = rawDist,
+                spacingPx = spacingPx,
+                normalDotWithNeighbor = dots[i],
+                minBarLen = 2.dp.toPx() * weight,
+            )
+            innerX[i] = xs[i] + nxs[i] * safeDist
+            innerY[i] = ys[i] + nys[i] * safeDist
         }
-        val organic = 0.5f + 0.5f * sin(t * 2f * PI.toFloat() * 1.5f + phase + harmonicOffset) *
-            cos(t * PI.toFloat() * 2f - slowPhase)
-        val envelope = sin(t * PI.toFloat()).coerceIn(0.08f, 1f)
-        return ((live * 0.72f + organic * 0.28f) * envelope).coerceIn(0f, 1.15f)
-    }
 
-    fun drawEdgeCurve(edgeIndex: Int, edgeFlag: Int, colorA: Color, colorB: Color) {
-        if ((edges and edgeFlag) == 0) return
-        val fillAlpha = (0.34f * safeInt * pulse).coerceIn(0.10f, 0.68f)
-        val crestAlpha = (0.68f * safeInt * pulse).coerceIn(0.22f, 0.92f)
+        val startMidX = (innerX[count - 1] + innerX[0]) * 0.5f
+        val startMidY = (innerY[count - 1] + innerY[0]) * 0.5f
+        ribbon.moveTo(startMidX, startMidY)
+        crest.moveTo(startMidX, startMidY)
+        for (i in 0 until count) {
+            val next = (i + 1) % count
+            val midX = (innerX[i] + innerX[next]) * 0.5f
+            val midY = (innerY[i] + innerY[next]) * 0.5f
+            ribbon.quadraticTo(innerX[i], innerY[i], midX, midY)
+            crest.quadraticTo(innerX[i], innerY[i], midX, midY)
+        }
+        ribbon.close()
+        crest.close()
 
-        // Two overlapping soft filled silk waves per edge (back layer wider, front layer crisper).
-        for (layer in 0..1) {
-            val path = paths[layer]
-            val crest = paths[layer + 2]
-            path.reset()
-            crest.reset()
-            val reachScale = if (layer == 0) 1.0f else 0.66f
-            val hShift = edgeIndex * 1.15f + layer * 2.3f
+        val layerColorA = if (layer == 0) c1 else c2
+        val layerColorB = if (layer == 0) c2 else c3
+        val layerColorC = if (layer == 0) c3 else c1
+        val ribbonBrush = Brush.sweepGradient(
+            colorStops = arrayOf(
+                0.00f to layerColorA.copy(alpha = fillAlpha),
+                0.33f to layerColorB.copy(alpha = fillAlpha),
+                0.66f to layerColorC.copy(alpha = fillAlpha),
+                1.00f to layerColorA.copy(alpha = fillAlpha),
+            ),
+            center = center,
+        )
+        drawPath(ribbon, brush = ribbonBrush, blendMode = BlendMode.Screen)
 
-            when (edgeIndex) {
-                0 -> path.moveTo(0f, 0f)
-                1 -> path.moveTo(0f, h)
-                2 -> path.moveTo(0f, 0f)
-                else -> path.moveTo(w, 0f)
-            }
-
-            var prevX = 0f
-            var prevY = 0f
-            for (i in 0..steps) {
-                val t = i / steps.toFloat()
-                val e = sampleEnergy(t, hShift)
-                val dist = (baseReach * reachScale + e * maxReach * reachScale)
-                val x: Float
-                val y: Float
-                when (edgeIndex) {
-                    0 -> { x = t * w; y = dist.coerceAtMost(h * 0.28f) }
-                    1 -> { x = t * w; y = (h - dist).coerceAtLeast(h * 0.72f) }
-                    2 -> { x = dist.coerceAtMost(w * 0.30f); y = t * h }
-                    else -> { x = (w - dist).coerceAtLeast(w * 0.70f); y = t * h }
-                }
-                if (i == 0) {
-                    path.lineTo(x, y)
-                    crest.moveTo(x, y)
-                } else {
-                    val midX = (prevX + x) * 0.5f
-                    val midY = (prevY + y) * 0.5f
-                    path.quadraticTo(prevX, prevY, midX, midY)
-                    crest.quadraticTo(prevX, prevY, midX, midY)
-                }
-                prevX = x
-                prevY = y
-            }
-            path.lineTo(prevX, prevY)
-            crest.lineTo(prevX, prevY)
-            when (edgeIndex) {
-                0 -> path.lineTo(w, 0f)
-                1 -> path.lineTo(w, h)
-                2 -> path.lineTo(0f, h)
-                else -> path.lineTo(w, h)
-            }
-            path.close()
-
-            val layerColor = if (layer == 0) colorA else colorB
-            val maxDist = baseReach + maxReach
-            val fillBrush = when (edgeIndex) {
-                0 -> Brush.verticalGradient(
-                    0f to layerColor.copy(alpha = fillAlpha),
-                    0.7f to layerColor.copy(alpha = fillAlpha * 0.42f),
-                    1f to Color.Transparent,
-                    startY = 0f, endY = maxDist,
-                )
-                1 -> Brush.verticalGradient(
-                    0f to Color.Transparent,
-                    0.3f to layerColor.copy(alpha = fillAlpha * 0.42f),
-                    1f to layerColor.copy(alpha = fillAlpha),
-                    startY = h - maxDist, endY = h,
-                )
-                2 -> Brush.horizontalGradient(
-                    0f to layerColor.copy(alpha = fillAlpha),
-                    0.7f to layerColor.copy(alpha = fillAlpha * 0.42f),
-                    1f to Color.Transparent,
-                    startX = 0f, endX = maxDist,
-                )
-                else -> Brush.horizontalGradient(
-                    0f to Color.Transparent,
-                    0.3f to layerColor.copy(alpha = fillAlpha * 0.42f),
-                    1f to layerColor.copy(alpha = fillAlpha),
-                    startX = w - maxDist, endX = w,
-                )
-            }
-            drawPath(path, brush = fillBrush, blendMode = BlendMode.Screen)
-            if (layer == 1) {
-                val crestColor = lerp(colorA, Color.White, 0.36f)
-                val crestBrush = if (edgeIndex == 0 || edgeIndex == 1) {
-                    Brush.horizontalGradient(listOf(colorA.copy(alpha = crestAlpha), crestColor.copy(alpha = crestAlpha), colorB.copy(alpha = crestAlpha)))
-                } else {
-                    Brush.verticalGradient(listOf(colorA.copy(alpha = crestAlpha), crestColor.copy(alpha = crestAlpha), colorB.copy(alpha = crestAlpha)))
-                }
-                drawPath(crest, brush = crestBrush, style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round), alpha = 0.32f, blendMode = BlendMode.Screen)
-                drawPath(crest, brush = crestBrush, style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round), alpha = 0.85f, blendMode = BlendMode.Screen)
-            }
+        if (layer == 1) {
+            val highlight = lerp(c1, Color.White, 0.36f)
+            val crestBrush = Brush.sweepGradient(
+                colorStops = arrayOf(
+                    0.00f to c1.copy(alpha = crestAlpha),
+                    0.25f to highlight.copy(alpha = crestAlpha),
+                    0.50f to c2.copy(alpha = crestAlpha),
+                    0.75f to c3.copy(alpha = crestAlpha),
+                    1.00f to c1.copy(alpha = crestAlpha),
+                ),
+                center = center,
+            )
+            drawPath(
+                crest,
+                brush = crestBrush,
+                style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                alpha = 0.30f,
+                blendMode = BlendMode.Screen,
+            )
+            drawPath(
+                crest,
+                brush = crestBrush,
+                style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                alpha = 0.88f,
+                blendMode = BlendMode.Screen,
+            )
         }
     }
-
-    drawEdgeCurve(0, EdgeGlowEdgeMask.TOP, c1, c2)
-    drawEdgeCurve(1, EdgeGlowEdgeMask.BOTTOM, c2, c3)
-    drawEdgeCurve(2, EdgeGlowEdgeMask.LEFT, c3, c1)
-    drawEdgeCurve(3, EdgeGlowEdgeMask.RIGHT, c1, c3)
 }
 
 /**
- * Edge EQ Bars: smooth glowing frequency-spectrum bars hugging every enabled
- * bezel edge, driven by the real 8-band PCM analyser in [FluidRhythmEngine].
+ * Curved Perimeter Beat Bars (Edge EQ):
+ * Distributes evenly spaced glowing EQ bars continuously around ALL 4 sides AND smoothly
+ * curving through all 4 hardware rounded corners along the exact inward surface normal,
+ * automatically preventing corner bar collision or overlap!
  */
-private fun DrawScope.drawLumnEdgeBars(
+private fun DrawScope.drawCurvedPerimeterBars(
     c1: Color,
     c2: Color,
     c3: Color,
     edges: Int,
+    radii: DisplayCornerRadii,
+    geom: PerimeterGeometryCache,
+    orbPosBuf: FloatArray,
     intensity: Float,
     thickness: Float,
     pulse: Float,
@@ -552,14 +854,18 @@ private fun DrawScope.drawLumnEdgeBars(
 ) {
     val w = size.width
     val h = size.height
-    if (w <= 0f || h <= 0f) return
+    val count = geom.sampleCount
+    if (w <= 0f || h <= 0f || count < 16) return
 
-    // Subtle backlit bezel glow behind the EQ bars.
-    drawLumnAmbientBorder(
+    // Soft backlit hardware-matched bezel glow underneath the bars.
+    drawSeamlessAmbientBorder(
         c1 = c1, c2 = c2, c3 = c3,
         edges = edges,
-        intensity = intensity * 0.42f,
-        thickness = thickness * 0.65f,
+        radii = radii,
+        geom = geom,
+        orbPosBuf = orbPosBuf,
+        intensity = intensity * 0.38f,
+        thickness = thickness * 0.60f,
         pulse = pulse,
         beat = if (spectrum.isNotEmpty()) spectrum[0] else 0f,
         spectrum = spectrum,
@@ -569,85 +875,79 @@ private fun DrawScope.drawLumnEdgeBars(
 
     val safeInt = intensity.coerceIn(0.2f, 2.2f)
     val safeThick = thickness.coerceIn(0.05f, 1f)
-    val maxBarLen = size.minDimension * (0.055f + safeThick * 0.11f) * safeInt.coerceAtMost(1.55f)
-    val minBarLen = 3.5.dp.toPx()
-    val coreWidth = 3.4.dp.toPx()
-    val haloWidth = 10.dp.toPx()
-    val margin = 4.dp.toPx()
+    val maxBarLen = size.minDimension * (0.050f + safeThick * 0.105f) * safeInt.coerceAtMost(1.50f)
+    val minBarLen = 3.2.dp.toPx()
+    val coreWidth = 3.2.dp.toPx()
+    val haloWidth = 9.dp.toPx()
+    val spacingPx = geom.perimeterLength / count
 
-    fun barLevel(frac: Float, edgeOffset: Float): Float {
-        // Symmetric spectrum: rich bass in center of edge, crisp highs toward corners.
-        val bandPos = kotlin.math.abs(frac - 0.5f) * 2f
+    val xs = geom.xs
+    val ys = geom.ys
+    val nxs = geom.nxs
+    val nys = geom.nys
+    val dots = geom.normalDots
+
+    for (i in 0 until count) {
+        val px = xs[i]
+        val py = ys[i]
+        val weight = edgeVisibilityWeight(px, py, w, h, radii, edges)
+        if (weight <= 0.05f) continue
+
+        val frac = i.toFloat() / count
+        // 4 symmetric frequency arcs around the entire rounded perimeter (continuous through corners!)
+        val cycleFrac = (frac * 4f) % 1f
+        val bandPos = abs(cycleFrac - 0.5f) * 2f
         val live = if (isPlaying && spectrum.size >= 8) {
             FluidRhythmEngine.sampleBand(bandPos)
         } else {
-            0.14f + 0.10f * (0.5f + 0.5f * sin(slowPhase + frac * 5f + edgeOffset))
+            0.14f + 0.10f * (0.5f + 0.5f * sin(slowPhase + frac * 14f))
         }
-        // Subtle shimmer so adjacent bars feel fluid without losing real spectrum shape.
-        val shimmer = 0.88f + 0.12f * sin(phase * 1.4f + frac * 9f + edgeOffset)
-        val cornerTaper = sin(frac * PI.toFloat()).coerceIn(0.25f, 1f)
-        return (live * shimmer * cornerTaper).coerceIn(0.06f, 1.1f)
-    }
+        val shimmer = 0.88f + 0.12f * sin(phase * 1.4f + frac * 24f)
+        val lvl = (live * shimmer).coerceIn(0.06f, 1.1f)
 
-    fun barColor(frac: Float): Color =
-        if (frac < 0.5f) lerp(c1, c2, frac * 2f) else lerp(c2, c3, (frac - 0.5f) * 2f)
+        val desiredLen = (minBarLen + maxBarLen * lvl) * weight
+        val len = nonOverlappingBarLength(
+            desiredLen = desiredLen,
+            spacingPx = spacingPx,
+            normalDotWithNeighbor = dots[i],
+            minBarLen = minBarLen * weight,
+        )
+        val start = Offset(px, py)
+        val end = Offset(px + nxs[i] * len, py + nys[i] * len)
+        val color = blendPerimeterColor(c1, c2, c3, frac, slowPhase)
+        val alpha = ((0.44f + 0.50f * lvl * safeInt.coerceAtMost(1.2f)) * weight).coerceIn(0.18f, 0.96f)
 
-    fun drawBar(start: Offset, end: Offset, color: Color, alpha: Float) {
-        drawLine(color.copy(alpha = alpha * 0.30f), start, end, haloWidth, cap = StrokeCap.Round, blendMode = BlendMode.Screen)
-        drawLine(lerp(color, Color.White, 0.25f).copy(alpha = alpha), start, end, coreWidth, cap = StrokeCap.Round, blendMode = BlendMode.Screen)
-    }
-
-    val hCount = 24
-    val vCount = 34
-    if ((edges and (EdgeGlowEdgeMask.TOP or EdgeGlowEdgeMask.BOTTOM)) != 0) {
-        for (i in 0 until hCount) {
-            val frac = (i + 0.5f) / hCount
-            val x = w * frac
-            val color = barColor(frac)
-            if ((edges and EdgeGlowEdgeMask.TOP) != 0) {
-                val lvl = barLevel(frac, 0f)
-                val len = (minBarLen + maxBarLen * lvl).coerceAtLeast(minBarLen)
-                val alpha = (0.45f + 0.50f * lvl * safeInt.coerceAtMost(1.2f)).coerceIn(0.22f, 0.95f)
-                drawBar(Offset(x, margin), Offset(x, margin + len), color, alpha)
-            }
-            if ((edges and EdgeGlowEdgeMask.BOTTOM) != 0) {
-                val lvl = barLevel(frac, 1.6f)
-                val len = (minBarLen + maxBarLen * lvl).coerceAtLeast(minBarLen)
-                val alpha = (0.45f + 0.50f * lvl * safeInt.coerceAtMost(1.2f)).coerceIn(0.22f, 0.95f)
-                drawBar(Offset(x, h - margin), Offset(x, h - margin - len), barColor(1f - frac), alpha)
-            }
-        }
-    }
-    if ((edges and (EdgeGlowEdgeMask.LEFT or EdgeGlowEdgeMask.RIGHT)) != 0) {
-        for (i in 0 until vCount) {
-            val frac = (i + 0.5f) / vCount
-            val y = h * frac
-            val color = barColor(frac)
-            if ((edges and EdgeGlowEdgeMask.LEFT) != 0) {
-                val lvl = barLevel(frac, 2.7f)
-                val len = (minBarLen + maxBarLen * 0.85f * lvl).coerceAtLeast(minBarLen)
-                val alpha = (0.42f + 0.48f * lvl * safeInt.coerceAtMost(1.2f)).coerceIn(0.20f, 0.92f)
-                drawBar(Offset(margin, y), Offset(margin + len, y), color, alpha)
-            }
-            if ((edges and EdgeGlowEdgeMask.RIGHT) != 0) {
-                val lvl = barLevel(frac, 4.1f)
-                val len = (minBarLen + maxBarLen * 0.85f * lvl).coerceAtLeast(minBarLen)
-                val alpha = (0.42f + 0.48f * lvl * safeInt.coerceAtMost(1.2f)).coerceIn(0.20f, 0.92f)
-                drawBar(Offset(w - margin, y), Offset(w - margin - len, y), barColor(1f - frac), alpha)
-            }
-        }
+        drawLine(
+            color = color.copy(alpha = alpha * 0.28f),
+            start = start,
+            end = end,
+            strokeWidth = haloWidth,
+            cap = StrokeCap.Round,
+            blendMode = BlendMode.Screen,
+        )
+        drawLine(
+            color = lerp(color, Color.White, 0.24f).copy(alpha = alpha),
+            start = start,
+            end = end,
+            strokeWidth = coreWidth,
+            cap = StrokeCap.Round,
+            blendMode = BlendMode.Screen,
+        )
     }
 }
 
 /**
- * Aurora Silk: lush overlapping northern-lights curtains confined cleanly to the
- * enabled screen perimeter so center clock/artwork/lyrics stay crisp and dark.
+ * Aurora Silk: lush orbiting northern-lights curtains gliding smoothly around the hardware
+ * rounded perimeter, clipped cleanly to the physical screen corners.
  */
-private fun DrawScope.drawLumnAuroraSilk(
+private fun DrawScope.drawSeamlessAuroraSilk(
     c1: Color,
     c2: Color,
     c3: Color,
     edges: Int,
+    radii: DisplayCornerRadii,
+    geom: PerimeterGeometryCache,
+    orbPosBuf: FloatArray,
     intensity: Float,
     thickness: Float,
     pulse: Float,
@@ -660,44 +960,40 @@ private fun DrawScope.drawLumnAuroraSilk(
     if (w <= 0f || h <= 0f) return
     val safeInt = intensity.coerceIn(0.2f, 2.2f)
     val safeThick = thickness.coerceIn(0.05f, 1f)
-    // Constrained radius so curtains hug the edges instead of washing over center content.
-    val radius = size.minDimension * (0.20f + safeThick * 0.16f) * (0.92f + beat * 0.24f)
-    val alpha = (0.50f * safeInt * pulse).coerceIn(0.12f, 0.82f)
+    val radius = size.minDimension * (0.18f + safeThick * 0.15f) * (0.92f + beat * 0.24f)
+    val baseAlpha = (0.48f * safeInt * pulse).coerceIn(0.12f, 0.80f)
 
-    fun drawPlume(cx: Float, cy: Float, color: Color, rScale: Float = 1f) {
+    val plumeCount = 8
+    for (i in 0 until plumeCount) {
+        val baseFrac = i.toFloat() / plumeCount
+        val drift = (slowPhase / (2f * PI.toFloat())) * (if (i % 2 == 0) 1f else -0.65f)
+        val wobble = 0.04f * sin(phase * 0.7f + i * 1.3f)
+        val frac = ((baseFrac + drift + wobble) % 1f + 1f) % 1f
+        geom.sampleAtFraction(frac, orbPosBuf)
+        val ox = orbPosBuf[0]
+        val oy = orbPosBuf[1]
+        val weight = edgeVisibilityWeight(ox, oy, w, h, radii, edges)
+        if (weight <= 0.02f) continue
+
+        val rScale = 0.90f + 0.25f * sin(slowPhase + i * 0.9f)
         val r = (radius * rScale).coerceAtLeast(24f)
+        val color = blendPerimeterColor(c1, c2, c3, frac, slowPhase * 0.5f)
+        val a = (baseAlpha * weight).coerceIn(0.05f, 0.82f)
         drawCircle(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
-                    0.00f to color.copy(alpha = alpha),
-                    0.42f to color.copy(alpha = alpha * 0.42f),
-                    0.78f to color.copy(alpha = alpha * 0.09f),
+                    0.00f to color.copy(alpha = a),
+                    0.42f to color.copy(alpha = a * 0.42f),
+                    0.78f to color.copy(alpha = a * 0.09f),
                     1.00f to Color.Transparent,
                 ),
-                center = Offset(cx, cy),
+                center = Offset(ox, oy),
                 radius = r,
             ),
             radius = r,
-            center = Offset(cx, cy),
+            center = Offset(ox, oy),
             blendMode = BlendMode.Screen,
         )
-    }
-
-    if ((edges and EdgeGlowEdgeMask.TOP) != 0) {
-        drawPlume(w * (0.25f + 0.18f * sin(slowPhase)), -radius * 0.15f, c1, 1.15f)
-        drawPlume(w * (0.75f + 0.18f * cos(slowPhase * 1.1f)), -radius * 0.10f, c2, 1.05f)
-    }
-    if ((edges and EdgeGlowEdgeMask.BOTTOM) != 0) {
-        drawPlume(w * (0.30f + 0.20f * cos(slowPhase * 0.9f)), h + radius * 0.12f, c2, 1.12f)
-        drawPlume(w * (0.72f + 0.18f * sin(slowPhase + 1.5f)), h + radius * 0.14f, c3, 1.15f)
-    }
-    if ((edges and EdgeGlowEdgeMask.LEFT) != 0) {
-        drawPlume(-radius * 0.15f, h * (0.32f + 0.18f * sin(phase * 0.5f)), c3, 1.0f)
-        drawPlume(-radius * 0.15f, h * (0.70f + 0.16f * cos(slowPhase + 0.8f)), c1, 0.95f)
-    }
-    if ((edges and EdgeGlowEdgeMask.RIGHT) != 0) {
-        drawPlume(w + radius * 0.15f, h * (0.30f + 0.16f * cos(phase * 0.5f + 1f)), c2, 0.95f)
-        drawPlume(w + radius * 0.15f, h * (0.68f + 0.18f * sin(slowPhase + 2.1f)), c1, 1.0f)
     }
 }
 
@@ -709,19 +1005,30 @@ internal fun DrawScope.drawEdgeGlow(
     thickness: Float,
     pulse: Float,
 ) {
-    drawLumnAmbientBorder(
-        c1 = color1,
-        c2 = color2,
-        c3 = lerp(color1, color2, 0.5f),
-        edges = EdgeGlowEdgeMask.ALL,
-        intensity = intensity,
-        thickness = thickness,
-        pulse = pulse,
-        beat = (pulse - 0.45f).coerceIn(0f, 1f),
-        spectrum = FluidRhythmEngine.currentSpectrum,
-        phase = 0f,
-        slowPhase = 0f,
-    )
+    val w = size.width
+    val h = size.height
+    if (w <= 1f || h <= 1f) return
+    val radii = DisplayCornerRadii.uniform(28.dp.toPx()).clampedFor(w, h)
+    val cache = PerimeterGeometryCache()
+    cache.ensureBuilt(w, h, 0f, radii, 64)
+    clipPath(cache.outerClipPath) {
+        drawSeamlessAmbientBorder(
+            c1 = color1,
+            c2 = color2,
+            c3 = lerp(color1, color2, 0.5f),
+            edges = EdgeGlowEdgeMask.ALL,
+            radii = radii,
+            geom = cache,
+            orbPosBuf = FloatArray(2),
+            intensity = intensity,
+            thickness = thickness,
+            pulse = pulse,
+            beat = (pulse - 0.45f).coerceIn(0f, 1f),
+            spectrum = FluidRhythmEngine.currentSpectrum,
+            phase = 0f,
+            slowPhase = 0f,
+        )
+    }
 }
 
 /** Utility so callers can keep gradients from washing out black content. */

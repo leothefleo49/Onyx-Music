@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.3.5] - 2026-11-30
+
+### ✨ Added
+* **Continue Playing from Any Synced App Directly Inside Onyx Music (`ExternalPlaybackHandoffManager`, `ContinueFromAppsSection`, `QueuePanel`):**
+  * Pick up playback seamlessly from **Spotify** (live cross-device `/v1/me/player` + `/v1/me/player/queue` + `/v1/me/player/recently-played` across Phone, Desktop, Web, Tesla, TV), **YouTube Music** (live `MediaController` + synced `FEmusic_history` + `/next` Up Next radio), **Apple Music / TIDAL / Amazon Music / SoundCloud / Plexamp / Poweramp / etc.** (live `MediaController` state + `controller.queue` + rolling session history + Room scrobble history), and **Last.fm** directly inside Onyx Music.
+  * Automatically pauses the external app on handoff, builds a full native Onyx queue (`[previously played songs…] + [current song at exact live timestamp] + [upcoming queue…]`), seeds `PlayJournal` so pressing **Back / Previous** steps straight through previously played tracks, and saves the session into Queue History.
+  * Upgraded **QueuePanel** with clear **`Previously played (N)`**, **`Now playing`**, and **`Up next (M)`** dividers (preserving 100% drag-and-drop reorder compatibility), subtle dimming on already-played rows, a 1-song prior peek on open, a 1-tap **`N played`** header toggle pill, and a **"Continue from synced apps"** section inside **Recent queues**.
+  * Fixed `FeedViewModel.playPreviewQueue` to pass `isQueueReplay = true` so replaying queues from Home also populates Back history.
+
+### 🛠️ Fixed
+* **Auto-Update `"The source file doesn't exist."` & Stuck Update Popup Fix (`AppUpdateManager`, `AppUpdateDialog`):**
+  * Fixed the critical `v1.3.3` staging bug where `cleanupOldStagedApks()` matched `onyx_dl_tmp_*` and deleted the freshly downloaded temporary APK right before `renameTo` / `copyTo` — causing Kotlin's `NoSuchFileException("The source file doesn't exist.")`. Cleanup now runs strictly **after** atomic staging verification.
+  * Fixed the stuck update dialog where overflowing content hid `"Later"` and failed downloads could re-open a dismissed popup: added an explicit top-right **Close (`X`)** button, scrollable dialog body keeping action buttons always visible, explicit `BackHandler` + `dismissOnBackPress = true`, a **Copy error** button on failures, and a `dialogDismissedByUser` guard so dismissed popups stay dismissed.
+  * Hardened `AppUpdateManager.selectBestAsset()` so phones never accidentally select Quest VR or wrong-ABI APKs when multi-platform artifacts are attached to a release.
+* **Unified Always-On Display (AOD), Hardware-Matched Curved Edge Lighting & Strict Quick Double-Tap Exit (`AmbientEdgeGlow`, `AlwaysOnDisplay`, `PlayerHost`, `FullPlayer`, `AmbienceSettings`):**
+  * Removed the Half AOD vs Full AOD split and unified everything into one crisp **Always-On Display (AOD)** accessible in 1 tap from the open music player (displaying cleanly right on top of the player).
+  * Rebuilt `AmbientEdgeGlow` using Android 12+ physical screen corner radii (`WindowInsets.getRoundedCorner`) and a continuous `PathMeasure` rounded-rectangle perimeter:
+    * **Zero corner overlap & zero misaligned corner seam** across Lumn Glow (concentric hardware-matched rings), Smooth Curve (`EvenOdd` continuous silk ribbon), Aurora Silk, and **Edge EQ Beat Bars** (bars now curve smoothly along all 4 physical rounded corners along exact inward normals with automatic corner convergence anti-overlap).
+  * Replaced the loose 3-second two-tap exit and instant Back exit with **full sticky immersive lock** (`FLAG_KEEP_SCREEN_ON`, hidden system bars, Back consumed) and a **strict quick double-tap** (`<= 250 ms` within `56 dp`) so slow taps or stray touches never exit AOD or switch apps.
+  * Polished AOD layout with a 3-line animated synced lyrics window (`previous / active / next`), subtle accent progress bar with timestamps, a quick **Lyrics On/Off** pill beside the visualizer switcher, and more generous spacing around playback controls.
+
+### ⚡ Performance & Snappiness
+* **Instant Playlist Bootup & App-Wide Snappiness:**
+  * Shared `MainShell`'s already-hydrated `PlaylistViewModel` with `PlaylistDetailScreen` (frame-1 local opens with zero reload storm), removed unconditional `LifecycleResumeEffect` reloads on Library & Feed playlist back-navigation, wired `primeMetadataHint()` from playlist cards, moved Room JSON decoding & unified likes merging off the Main thread, switched `downloadedCount` to SQL `COUNT(*)`, and filtered before sorting in `playlistTrackDisplayIndices`.
+  * Accelerated Spotify & YouTube Music playlists: frame-1 `sp_liked` display from cached `SpotifyLikedSongsSync.likedTracks`, parallel Spotify token + clientToken fetch, 4-way parallel Pathfinder pagination, capped background count hydration (eliminating 429 storms), authenticated-first YT private playlist browse, true first-hit-wins RD/Mix race, `O(N)` incremental continuation dedupe, and cached disk reads in `YtMusicLibraryManager`.
+  * Eliminated default release-build `FlightRecorder` / `AutoBugDetector` per-touch view-tree walks & 20-regex HTTP redaction overhead, staggered startup subsystems, isolated Coil's `OkHttpClient` from the main API dispatcher/cache, raised main OkHttp concurrency (`64` total / `16` per host), stopped `ArtworkImage` from double-downloading 1200px art on 52dp rows, fixed blocking Tidal calls, made `warmLikelyPlays` concurrent, added 10-minute LRU caches for Albums & Artists, moved `LocalOfflineRepository` / `LocalMusicLibrary` / `MusicPlayerSession` commits off Main, debounced `PreviewQueueRepository` disk flushes, and eliminated per-frame `Path()` allocations in `FeedScreen`.
+
+### 📦 Multi-Platform Release Matrix Restored
+* Shipped the full multi-device release matrix again: **Universal Android**, **`arm64-v8a`**, **`armeabi-v7a`**, **`x86_64`** (Windows WSA / Linux Waydroid / ChromeOS), **`x86`**, **Meta Quest 3 / Horizon OS VR (`Onyx-Quest3-1.3.5.apk`)**, **Android 7–9 Legacy (`minSdk 24`)**, **vivo OriginOS**, plus verified **`SHA256SUMS.txt`**.
+
 ## [1.3.4] - 2026-11-30
 
 ### 🛠️ Fixed

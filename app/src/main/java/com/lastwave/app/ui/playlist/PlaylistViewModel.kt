@@ -110,11 +110,12 @@ class PlaylistViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(PlaylistUiState())
     val uiState: StateFlow<PlaylistUiState> = _uiState.asStateFlow()
 
-    /** Songs saved for offline, for Library's Downloads card. */
-    val downloadedCount: StateFlow<Int> = trackDownloadManager.downloadedTrackDao.getAll()
-        .map { it.size }
+    /** Songs saved for offline, for Library's Downloads card (lightweight SQL COUNT, zero lyrics blob load). */
+    val downloadedCount: StateFlow<Int> = trackDownloadManager.downloadedTrackDao.count()
         .catch { emit(0) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
+    @Volatile private var lastRemoteSyncElapsedMs = 0L
 
     fun openDownloads() {
         routeNavigator.navigateTo(com.lastwave.app.ui.navigation.Screen.Downloads.route)
@@ -247,33 +248,19 @@ class PlaylistViewModel @Inject constructor(
         }
         viewModelScope.launch {
             ytMusicLibraryManager.playlists.collect { remote ->
-                val openRemoteId = _uiState.value.detailPlaylist
-                    ?.takeIf { it.isYouTubeOnly }
-                    ?.id
                 _uiState.update { current ->
                     val local = current.playlists.filterNot { it.isYouTubeOnly }
-                    current.copy(playlists = mergeAndDeduplicatePlaylists(local, remote, current.sortMode))
-                }
-                if (openRemoteId != null && remote.any { it.id == openRemoteId }) {
-                    ytMusicLibraryManager.loadDetail(openRemoteId) { updated ->
-                        _uiState.update { current ->
-                            current.copy(
-                                detailPlaylist = updated,
-                                playlists = current.playlists.map { playlist ->
-                                    if (playlist.id == updated.id) updated else playlist
-                                },
-                            )
-                        }
-                    }?.let { refreshed ->
-                        _uiState.update { current ->
-                            current.copy(
-                                detailPlaylist = refreshed,
-                                playlists = current.playlists.map { playlist ->
-                                    if (playlist.id == refreshed.id) refreshed else playlist
-                                },
-                            )
-                        }
+                    val merged = mergeAndDeduplicatePlaylists(local, remote, current.sortMode)
+                    // Update open detail metadata in-place without calling loadDetail() back
+                    // (which previously created a network refresh feedback loop on every art/count update!).
+                    val openDetail = current.detailPlaylist
+                    val updatedDetail = if (openDetail != null && openDetail.isYouTubeOnly) {
+                        val match = remote.firstOrNull { it.id == openDetail.id }
+                        if (match != null && match.tracks.size >= openDetail.tracks.size) match else openDetail
+                    } else {
+                        openDetail
                     }
+                    current.copy(playlists = merged, detailPlaylist = updatedDetail)
                 }
             }
         }
@@ -422,21 +409,35 @@ class PlaylistViewModel @Inject constructor(
                     }
                 }
             }
-            try {
-                ytMusicLibraryManager.refresh()
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (e: Exception) {
-                android.util.Log.e("PlaylistViewModel", "Error refreshing YT library", e)
+            // Throttle background YT library refresh + sync so opening Library / returning from
+            // a playlist doesn't re-hammer YT Music every few seconds.
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            if (justGeneratedId != null || nowElapsed - lastRemoteSyncElapsedMs >= 60_000L) {
+                lastRemoteSyncElapsedMs = nowElapsed
+                try {
+                    ytMusicLibraryManager.refresh()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (e: Exception) {
+                    android.util.Log.e("PlaylistViewModel", "Error refreshing YT library", e)
+                }
+                runCatching { ytMusicSyncManager.syncNow("playlist_open") }
             }
-            runCatching { ytMusicSyncManager.syncNow("playlist_open") }
         }
     }
 
     /** Loads a specific playlist by ID directly from Room for the detail screen. */
     fun loadDetail(playlistId: Long) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isDetailLoading = true) }
+            // Seed immediately from already-loaded library playlists so opening a playlist shows
+            // tracks on frame 1 without a loading spinner flash.
+            val existingMem = _uiState.value.playlists.firstOrNull { it.id == playlistId }
+            _uiState.update {
+                it.copy(
+                    isDetailLoading = existingMem == null || existingMem.tracks.isEmpty(),
+                    detailPlaylist = existingMem ?: it.detailPlaylist?.takeIf { d -> d.id == playlistId },
+                )
+            }
             val readVersions = trackMoveVersions.toMap()
             val pl = if (playlistId < 0L) {
                 ytMusicLibraryManager.loadDetail(playlistId) { updated ->
@@ -449,20 +450,13 @@ class PlaylistViewModel @Inject constructor(
                             },
                         )
                     }
-                    if (updated.tracks.isNotEmpty()) {
-                        viewModelScope.launch {
-                            try {
-                                artworkRepository.enrichBatch(updated.tracks.take(10).map { t -> t.name to t.artist })
-                            } catch (cancellation: CancellationException) {
-                                throw cancellation
-                            } catch (e: Exception) {
-                                android.util.Log.e("PlaylistViewModel", "Error pre-warming artwork", e)
-                            }
-                        }
-                    }
                 }
             } else {
-                playlistRepository.getById(playlistId)?.let(::enrichUnifiedLikedSongsIfNeeded)
+                playlistRepository.getById(playlistId)?.let { loaded ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        enrichUnifiedLikedSongsIfNeeded(loaded)
+                    }
+                }
             }
             _uiState.update {
                 if (keepDraggedOrder(playlistId, readVersions)) return@update it.copy(isDetailLoading = false)

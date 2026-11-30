@@ -29,6 +29,10 @@ class ArtistRepository @Inject constructor(
     private val sessionPreferences: SessionPreferences,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val artistCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ArtistPageData>>()
+
+    private fun cacheKey(name: String, browseId: String?): String =
+        browseId?.takeIf { it.isNotBlank() }?.lowercase() ?: name.lowercase()
 
     suspend fun getArtistDetails(
         artistName: String,
@@ -37,6 +41,12 @@ class ArtistRepository @Inject constructor(
     ): ArtistPageData = withContext(Dispatchers.IO) {
         val cleanName = com.lastwave.app.util.ArtistHelper.primaryArtist(artistName).trim()
         if (cleanName.isBlank()) throw java.io.IOException("Artist name is empty.")
+
+        val key = cacheKey(cleanName, browseId)
+        artistCache[key]?.takeIf { System.currentTimeMillis() - it.first < ARTIST_CACHE_TTL_MS }?.second?.let { cached ->
+            onLoaded(cached)
+            return@withContext cached
+        }
 
         // The whole resolve + load runs under one timeout so a stalled
         // lookup can never leave the screen on its spinner forever — a
@@ -148,7 +158,17 @@ class ArtistRepository @Inject constructor(
         ) {
             throw java.io.IOException("No playable tracks found for \"$cleanName\" right now.")
         }
+        if (artistCache.size >= 40) artistCache.clear()
+        val now = System.currentTimeMillis()
+        artistCache[key] = now to loaded
+        if (loaded.browseId.isNotBlank()) {
+            artistCache[loaded.browseId.lowercase()] = now to loaded
+        }
         loaded
+    }
+
+    companion object {
+        private const val ARTIST_CACHE_TTL_MS = 10L * 60L * 1000L
     }
 
     private data class LastFmArtistMeta(

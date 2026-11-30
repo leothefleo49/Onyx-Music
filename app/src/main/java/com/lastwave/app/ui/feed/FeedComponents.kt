@@ -209,6 +209,12 @@ internal fun openPlaylistOrAlbum(
     if (playlist.id.startsWith("MPRE")) {
         onOpenAlbum(playlist.title, playlist.author.orEmpty(), playlist.id)
     } else {
+        FeedPlaylistDetailViewModel.primeMetadataHint(
+            playlistId = playlist.id,
+            title = playlist.title,
+            author = playlist.author,
+            artworkUrl = playlist.artworkUrl,
+        )
         onOpenFeedPlaylist(playlist.id)
     }
 }

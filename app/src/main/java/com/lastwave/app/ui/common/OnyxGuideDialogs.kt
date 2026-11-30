@@ -428,9 +428,9 @@ private val HELP_GUIDE_ENTRIES = listOf(
     ),
     HelpGuideEntry(
         tier = HelpTier.GETTING_STARTED,
-        category = "Vibe Mode (AOD)",
-        question = "What is the ✨ Sparkle button on the player? (Half AOD vs Full AOD)",
-        answer = "Tap ✨ to open Vibe Mode with glowing beat-reactive edge lighting. By default it starts in Half AOD — keeping your screen awake while letting you switch apps or press the power button normally. Tap the top pill anytime to switch to Full AOD (immersive OLED lock).",
+        category = "Always-On Display (AOD)",
+        question = "What is the ✨ Sparkle button on the player?",
+        answer = "Tap ✨ anytime inside the music player to enter Always-On Display (AOD) — a true OLED black clock with album art, 3-line synced lyrics, playback controls, and beat-reactive lighting curved to your exact screen corners. The screen stays awake and guarded against accidental taps until you quick double-tap to exit.",
     ),
     HelpGuideEntry(
         tier = HelpTier.GETTING_STARTED,

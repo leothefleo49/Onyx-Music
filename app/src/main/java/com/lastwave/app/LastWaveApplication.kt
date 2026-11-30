@@ -96,6 +96,18 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             // playback's direct-URL fast path can attach it immediately.
             runCatching { innerTubeMusicApi.get().preWarmPlayback() }
         }
+        // Pre-load the user's storage cache limit off-main so Coil's first diskCache init never
+        // needs runBlocking(Dispatchers.IO) on the Main composition frame.
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching {
+                if (::settingsPreferences.isInitialized) {
+                    val limitMb = settingsPreferences.storageCacheLimitMb.first()
+                    CacheStoragePolicy.setLimitMb(limitMb)
+                }
+            }
+        }
+        // Stagger optional background subsystems across 2.5s -> 9.0s instead of waking all 7 at
+        // once, keeping cold start and the user's first playlist tap completely uncontended.
         applicationScope.launch(Dispatchers.IO) {
             delay(OPTIONAL_STARTUP_DELAY_MS)
             // A process kill can bypass TrackDownloadManager's finally block
@@ -103,10 +115,6 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             // files so cleanup cannot race a newly started download.
             runCatching {
                 val orphanCutoff = System.currentTimeMillis() - ORPHAN_TEMP_MAX_AGE_MS
-                // Every temp prefix the download/tag/transcode pipeline can
-                // leave behind: raw payloads, remuxes, tagged copies,
-                // rename backups and transcoder intermediates. Stranded
-                // multi-MB files otherwise accumulate with every download.
                 val orphanPrefixes = setOf(
                     "dl_raw_", "dl_remux_", "tagged_",
                     "untagged_", "trans_pcm_", "trans_flac_",
@@ -122,47 +130,28 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             runCatching { spotifyLikedSongsSync.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Spotify live sync startup disabled", it) }
         }
-        // YouTube Music playlist sync heartbeat (no-ops until an account is
-        // connected AND sync is enabled in Settings).
-        applicationScope.launch {
-            delay(OPTIONAL_STARTUP_DELAY_MS)
+        // YouTube Music playlist & playback-history sync (staggered at +5.0s).
+        applicationScope.launch(Dispatchers.IO) {
+            delay(OPTIONAL_STARTUP_DELAY_MS + 2_500L)
             runCatching { ytMusicSyncManager.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "YT sync startup disabled", it) }
-        }
-        // YouTube Music playback-history sync (no-ops until an account is
-        // connected AND history sync is enabled in Settings — on by default).
-        // Observes playback state only; it can never affect audio delivery.
-        applicationScope.launch {
-            delay(OPTIONAL_STARTUP_DELAY_MS)
             runCatching { ytMusicHistorySyncManager.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "YT history sync startup disabled", it) }
-            runCatching { universalHistorySyncManager.get().startAutoSync() }
-                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Universal history auto-sync disabled", it) }
         }
-        // Reconcile public download directory & MediaStore with local database
-        // asynchronously on startup so offline playback works immediately.
+        // Storage reconciliation & universal history auto-sync (staggered at +7.5s).
         applicationScope.launch(Dispatchers.IO) {
-            delay(OPTIONAL_STARTUP_DELAY_MS)
+            delay(OPTIONAL_STARTUP_DELAY_MS + 5_000L)
             runCatching { trackDownloadManager.get().restoreDownloadsAfterReinstall() }
             runCatching { trackDownloadManager.get().syncDownloadsFromStorage() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Download sync startup failed", it) }
+            runCatching { universalHistorySyncManager.get().startAutoSync() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Universal history auto-sync disabled", it) }
         }
-        // Discord Rich Presence (no-ops unless the switch is on AND the Discord
-        // app is installed and signed in). Observes playback state only; it can
-        // never affect audio delivery, and every failure stays contained here so
-        // a missing Discord install cannot reach startup.
-        applicationScope.launch {
-            delay(OPTIONAL_STARTUP_DELAY_MS)
+        // Discord Rich Presence & widget theme observer (staggered at +9.0s).
+        applicationScope.launch(Dispatchers.IO) {
+            delay(OPTIONAL_STARTUP_DELAY_MS + 6_500L)
             runCatching { discordPresenceManager.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Discord presence startup disabled", it) }
-        }
-        // A widget is a separate RemoteViews surface, so it needs an explicit
-        // refresh whenever LastWave's live theme changes. The widget's palette
-        // only consumes primary/onPrimary (every other role is fixed), so
-        // dedupe on those — otherwise ANY DataStore settings change (pins,
-        // toggles, font) rebuilt every placed widget.
-        applicationScope.launch(Dispatchers.IO) {
-            delay(OPTIONAL_STARTUP_DELAY_MS)
             try {
                 themeRepository.get().uiState
                     .map { it.colorScheme.primary to it.colorScheme.onPrimary }
@@ -219,26 +208,18 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
         val lowRamDevice = runCatching {
             (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
         }.getOrDefault(false)
-        val imageClient = try {
-            okHttpClient.get().newBuilder()
+        // Dedicated Coil OkHttpClient: no shared API dispatcher contention, no duplicate OkHttp
+        // HTTP disk cache (Coil already manages its own image_cache), and no FlightRecorder
+        // interceptor firing on every thumbnail fetch.
+        val imageClient = okhttp3.OkHttpClient.Builder()
             .dispatcher(okhttp3.Dispatcher().apply {
-                // Bound decode/network bursts: artwork hosts are shared by
-                // many visible rows, and 128 simultaneous responses can turn
-                // into a GC/decode storm on mobile CPUs.
-                maxRequests = if (lowRamDevice) 16 else 48
-                maxRequestsPerHost = if (lowRamDevice) 4 else 8
+                maxRequests = if (lowRamDevice) 20 else 48
+                maxRequestsPerHost = if (lowRamDevice) 6 else 12
             })
             .connectionPool(okhttp3.ConnectionPool(if (lowRamDevice) 8 else 16, 5, java.util.concurrent.TimeUnit.MINUTES))
             .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
             .build()
-        } catch (error: Exception) {
-            com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Shared artwork client unavailable; using isolated client", error)
-            okhttp3.OkHttpClient.Builder().build()
-        } catch (error: LinkageError) {
-            com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Shared artwork client unsupported; using isolated client", error)
-            okhttp3.OkHttpClient.Builder().build()
-        }
 
         val imageLoader = ImageLoader.Builder(this)
             .okHttpClient(imageClient)
@@ -248,14 +229,6 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                     .build()
             }
             .diskCache {
-                val cacheLimitMb = runCatching {
-                    if (::settingsPreferences.isInitialized) {
-                        runBlocking(Dispatchers.IO) { settingsPreferences.storageCacheLimitMb.first() }
-                    } else {
-                        CacheStoragePolicy.DEFAULT_LIMIT_MB
-                    }
-                }.getOrDefault(CacheStoragePolicy.DEFAULT_LIMIT_MB)
-                CacheStoragePolicy.setLimitMb(cacheLimitMb)
                 val imageCacheLimitBytes = CacheStoragePolicy.imageCacheBytes(lowRamDevice)
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))

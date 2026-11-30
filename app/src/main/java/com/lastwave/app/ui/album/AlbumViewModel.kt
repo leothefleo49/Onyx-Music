@@ -82,16 +82,29 @@ class AlbumViewModel @Inject constructor(
         loadJob = viewModelScope.launch {
             _uiState.value = AlbumUiState.Loading
             try {
+                var warmed = false
+                var checkedSaved = false
                 val data = repository.getAlbumDetails(albumTitle, artistName, browseId) { initialData ->
                     coroutineContext.ensureActive()
                     _uiState.value = AlbumUiState.Success(initialData)
-                    viewModelScope.launch { refreshSavedState(initialData) }
+                    // Start warming opening tracks immediately when YTM tracks arrive (don't wait for Last.fm!).
+                    if (!warmed && initialData.tracks.isNotEmpty()) {
+                        warmed = true
+                        musicPlayer.warmLikelyPlays(initialData.tracks.take(WARM_CANDIDATES))
+                    }
+                    if (!checkedSaved && initialData.tracks.isNotEmpty()) {
+                        checkedSaved = true
+                        viewModelScope.launch { refreshSavedState(initialData) }
+                    }
                 }
                 coroutineContext.ensureActive()
                 _uiState.value = AlbumUiState.Success(data)
-                // "Play" starts track 1; warm the opening tracks while the user looks.
-                musicPlayer.warmLikelyPlays(data.tracks.take(WARM_CANDIDATES))
-                refreshSavedState(data)
+                if (!warmed && data.tracks.isNotEmpty()) {
+                    musicPlayer.warmLikelyPlays(data.tracks.take(WARM_CANDIDATES))
+                }
+                if (!checkedSaved) {
+                    refreshSavedState(data)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -73,9 +73,14 @@ fun ArtworkImage(
     // Local songs: a cover extracted from the user's own file wins
     // over any online lookup, and no lookup is started for it.
     val localCover = embeddedUrl?.startsWith("file://") == true && !embeddedFailed
+    val hasValidEmbedded = !localCover && !embeddedFailed && ArtworkNormalizer.isRealImage(embeddedUrl)
+    // For compact list thumbnails (<= 256px) that already carry a real embedded CDN URL
+    // (Spotify / YouTube Music / Deezer / Apple Music), render it immediately without
+    // firing 3-4 metadata lookup HTTP calls per row or double-downloading 1200px art.
+    val skipNetworkUpgrade = localCover || (hasValidEmbedded && decodeSizePx != null && decodeSizePx <= 256)
 
-    LaunchedEffect(key, resolvedFailed, localCover) {
-        if (localCover) return@LaunchedEffect
+    LaunchedEffect(key, resolvedFailed, skipNetworkUpgrade) {
+        if (skipNetworkUpgrade) return@LaunchedEffect
         if (resolvedFailed && !refreshRequested) {
             refreshRequested = true
             artworkViewModel.refresh(name, artist)
@@ -87,14 +92,19 @@ fun ArtworkImage(
     val highResUrl = resolvedUrl?.takeIf { it.isNotBlank() }
     val useHighRes = highResUrl != null && !resolvedFailed
 
-    // High-resolution master artwork from Spotify -> Apple Music -> Tidal -> Deezer takes priority.
-    // While resolving in background, embeddedUrl (upscaled) is shown seamlessly.
+    // High-resolution master artwork from Spotify -> Apple Music -> Tidal -> Deezer takes priority
+    // when available or on full-size artwork. For compact rows with embedded URLs, cap YouTube
+    // thumbnail scaling cleanly instead of downloading 1200x1200 JPEGs for 52dp tiles.
     val displayUrl = if (localCover) {
         embeddedUrl
     } else if (useHighRes) {
         highResUrl
-    } else if (ArtworkNormalizer.isRealImage(embeddedUrl) && !embeddedFailed) {
-        ArtworkNormalizer.upscaleYoutubeArtwork(embeddedUrl)
+    } else if (hasValidEmbedded) {
+        if (decodeSizePx != null && decodeSizePx <= 256) {
+            ArtworkNormalizer.mobileDataArtwork(embeddedUrl, embeddedUrl) ?: embeddedUrl
+        } else {
+            ArtworkNormalizer.upscaleYoutubeArtwork(embeddedUrl)
+        }
     } else {
         null
     }
@@ -133,7 +143,7 @@ fun ArtworkImage(
                 val builder = ImageRequest.Builder(context)
                     .data(requestUrl)
                     .diskCacheKey(requestUrl)
-                    .crossfade(300)
+                    .crossfade(140)
                 if (decodeSizePx != null) builder.size(decodeSizePx)
                 if (transformations.isNotEmpty()) builder.transformations(transformations)
                 builder.build()

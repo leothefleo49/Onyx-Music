@@ -717,6 +717,16 @@ fun LastWaveNavHost(
             ),
         ) { backStackEntry ->
             val playlistId = backStackEntry.arguments?.getLong("playlistId") ?: return@composable
+            // Reuse MainShell's already-hydrated PlaylistViewModel so opening a playlist from
+            // Library renders on frame 1 with zero full-library Room/Spotify/YT reload storm!
+            val shellEntry = remember(backStackEntry) {
+                runCatching { navController.getBackStackEntry(Screen.MainShell.route) }.getOrNull()
+            }
+            val sharedPlaylistVm: com.lastwave.app.ui.playlist.PlaylistViewModel = if (shellEntry != null) {
+                hiltViewModel(shellEntry)
+            } else {
+                hiltViewModel()
+            }
             PredictiveBackScreen(onBack = { navController.safePopBackStack(backStackEntry) }) {
                 com.lastwave.app.ui.playlist.PlaylistDetailScreen(
                     playlistId = playlistId,
@@ -724,6 +734,7 @@ fun LastWaveNavHost(
                     onOpenPlaylist = { newId ->
                         navController.navigate(Screen.PlaylistDetail.createRoute(newId))
                     },
+                    viewModel = sharedPlaylistVm,
                 )
             }
         }

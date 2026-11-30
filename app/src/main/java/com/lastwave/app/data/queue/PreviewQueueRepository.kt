@@ -5,6 +5,8 @@ import com.lastwave.app.playback.PlayableTrack
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +46,7 @@ class PreviewQueueRepository @Inject constructor(
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val file by lazy { File(context.filesDir, "preview_queues.json") }
+    @Volatile private var pendingWriteJob: Job? = null
 
     private val _previewQueues = MutableStateFlow<List<PreviewQueue>>(emptyList())
     val previewQueues: StateFlow<List<PreviewQueue>> = _previewQueues.asStateFlow()
@@ -51,6 +54,25 @@ class PreviewQueueRepository @Inject constructor(
     init {
         applicationScope.launch(Dispatchers.IO) {
             loadFromDisk()
+        }
+    }
+
+    private fun scheduleDiskFlush() {
+        pendingWriteJob?.cancel()
+        pendingWriteJob = applicationScope.launch(Dispatchers.IO) {
+            delay(DISK_FLUSH_DEBOUNCE_MS)
+            val snapshot = mutex.withLock { _previewQueues.value }
+            runCatching {
+                val encoded = json.encodeToString(snapshot)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(encoded)
+                    tmp.delete()
+                }
+            }.onFailure {
+                android.util.Log.w("PreviewQueueRepo", "Failed to persist preview queues", it)
+            }
         }
     }
 
@@ -85,7 +107,7 @@ class PreviewQueueRepository @Inject constructor(
         shuffleOrder: List<Int> = emptyList(),
     ) {
         if (tracks.size < 2) return
-        val snapshotTracks = tracks.take(1500)
+        val snapshotTracks = tracks.take(MAX_TRACKS_PER_QUEUE)
         applicationScope.launch(Dispatchers.IO) {
             mutex.withLock {
                 val current = _previewQueues.value.toMutableList()
@@ -120,7 +142,7 @@ class PreviewQueueRepository @Inject constructor(
                     shuffleOrder = safeOrder,
                 )
                 _previewQueues.value = current
-                runCatching { file.writeText(json.encodeToString(current)) }
+                scheduleDiskFlush()
             }
         }
     }
@@ -134,7 +156,7 @@ class PreviewQueueRepository @Inject constructor(
         shuffleOrder: List<Int> = emptyList(),
     ) {
         if (tracks.isEmpty()) return
-        val snapshotTracks = tracks.take(1500)
+        val snapshotTracks = tracks.take(MAX_TRACKS_PER_QUEUE)
         val firstTrack = snapshotTracks.firstOrNull() ?: return
         val title = if (sourceLabel.isNotBlank() && sourceLabel != "Onyx" && sourceLabel != "Home") {
             sourceLabel
@@ -168,10 +190,13 @@ class PreviewQueueRepository @Inject constructor(
                 current.add(0, newEntry)
                 val trimmed = trimToPolicy(current)
                 _previewQueues.value = trimmed
-                runCatching {
-                    file.writeText(json.encodeToString(trimmed))
-                }
+                scheduleDiskFlush()
             }
         }
+    }
+
+    companion object {
+        private const val MAX_TRACKS_PER_QUEUE = 600
+        private const val DISK_FLUSH_DEBOUNCE_MS = 500L
     }
 }

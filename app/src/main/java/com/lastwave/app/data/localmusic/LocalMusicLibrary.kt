@@ -105,24 +105,38 @@ class LocalMusicLibrary @Inject constructor(
     private val _state = MutableStateFlow<ImportState>(ImportState.Idle)
     val state: StateFlow<ImportState> = _state.asStateFlow()
 
-    private val _folders = MutableStateFlow(loadFolders())
+    private val _folders = MutableStateFlow<List<Uri>>(emptyList())
     val folders: StateFlow<List<Uri>> = _folders.asStateFlow()
 
-    private val _trackFolders = MutableStateFlow<Map<String, String>>(loadStringMap(KEY_TRACK_FOLDERS))
+    private val _trackFolders = MutableStateFlow<Map<String, String>>(emptyMap())
     val trackFolders: StateFlow<Map<String, String>> = _trackFolders.asStateFlow()
 
-    private val _trackLrcUris = MutableStateFlow<Map<String, String>>(loadStringMap(KEY_TRACK_LRC_URIS))
+    private val _trackLrcUris = MutableStateFlow<Map<String, String>>(emptyMap())
     val trackLrcUris: StateFlow<Map<String, String>> = _trackLrcUris.asStateFlow()
 
-    private val _autoScanEnabled = MutableStateFlow(prefs.getBoolean(KEY_AUTO_SCAN, true))
+    private val _autoScanEnabled = MutableStateFlow(true)
     val autoScanEnabled: StateFlow<Boolean> = _autoScanEnabled.asStateFlow()
 
-    private val _filterNonMusicAudio = MutableStateFlow(prefs.getBoolean(KEY_FILTER_NON_MUSIC, true))
+    private val _filterNonMusicAudio = MutableStateFlow(true)
     val filterNonMusicAudio: StateFlow<Boolean> = _filterNonMusicAudio.asStateFlow()
 
     init {
-        if (_folders.value.isNotEmpty() || (_autoScanEnabled.value && hasAudioPermission())) {
-            rescanAll()
+        // Hydrate SharedPreferences maps off the Main thread so opening Library / Local Songs
+        // never blocks the first frame on disk I/O.
+        scope.launch {
+            val loadedFolders = loadFolders()
+            val loadedTrackFolders = loadStringMap(KEY_TRACK_FOLDERS)
+            val loadedLrc = loadStringMap(KEY_TRACK_LRC_URIS)
+            val autoScan = prefs.getBoolean(KEY_AUTO_SCAN, true)
+            val filterNonMusic = prefs.getBoolean(KEY_FILTER_NON_MUSIC, true)
+            _folders.value = loadedFolders
+            _trackFolders.value = loadedTrackFolders
+            _trackLrcUris.value = loadedLrc
+            _autoScanEnabled.value = autoScan
+            _filterNonMusicAudio.value = filterNonMusic
+            if (loadedFolders.isNotEmpty() || (autoScan && hasAudioPermission())) {
+                rescanAll()
+            }
         }
     }
 

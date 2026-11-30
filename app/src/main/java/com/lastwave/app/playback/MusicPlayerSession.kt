@@ -322,22 +322,18 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
         lastPersistedSignature = signature
         val generation = ++persistenceGeneration
         playbackPersistenceJob?.cancel()
-        if (immediate) {
-            val encoded = runCatching { persistenceJson.encodeToString(session) }.getOrNull() ?: return
-            synchronized(playbackPersistenceLock) {
-                if (generation == persistenceGeneration) {
-                    // Synchronous commit guarantees exact playback position survives crashes & swipes.
-                    playbackPreferences.edit().putString(PLAYBACK_SESSION_KEY, encoded).commit()
-                }
-            }
-            return
-        }
         playbackPersistenceJob = applicationScope.launch(Dispatchers.IO) {
             val encoded = runCatching { persistenceJson.encodeToString(session) }.getOrNull()
                 ?: return@launch
             synchronized(playbackPersistenceLock) {
                 if (generation == persistenceGeneration) {
-                    playbackPreferences.edit().putString(PLAYBACK_SESSION_KEY, encoded).apply()
+                    if (immediate) {
+                        // Synchronous disk flush on Dispatchers.IO guarantees exact playback position
+                        // survives swipes/kills without ever stalling the Main thread in onStop().
+                        playbackPreferences.edit().putString(PLAYBACK_SESSION_KEY, encoded).commit()
+                    } else {
+                        playbackPreferences.edit().putString(PLAYBACK_SESSION_KEY, encoded).apply()
+                    }
                 }
             }
         }

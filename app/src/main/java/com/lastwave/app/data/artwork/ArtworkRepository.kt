@@ -304,9 +304,22 @@ class ArtworkRepository @Inject constructor(
                 .header("X-Tidal-Token", token)
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .build()
-            val body = http.newCall(req).execute().use { resp ->
-                com.lastwave.app.data.canvas.TidalApiCircuitBreaker.recordHttpStatus(resp.code)
-                if (resp.isSuccessful) resp.body?.string() else null
+            val body = kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
+                val call = http.newCall(req)
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : okhttp3.Callback {
+                    override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                    }
+
+                    override fun onResponse(call: okhttp3.Call, resp: okhttp3.Response) {
+                        val text = resp.use { r ->
+                            com.lastwave.app.data.canvas.TidalApiCircuitBreaker.recordHttpStatus(r.code)
+                            if (r.isSuccessful) r.body?.string() else null
+                        }
+                        if (cont.isActive) cont.resumeWith(Result.success(text))
+                    }
+                })
             }
             if (body == null) {
                 null

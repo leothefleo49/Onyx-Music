@@ -363,6 +363,7 @@ class PlayerViewModel @Inject constructor(
     private val spotifyLikedSongsSync: com.lastwave.app.data.spotify.SpotifyLikedSongsSync,
     private val spotifyPlaylistWriter: com.lastwave.app.data.spotify.SpotifyPlaylistWriter,
     private val playlistRecencyStore: com.lastwave.app.data.playlist.PlaylistRecencyStore,
+    private val externalPlaybackHandoffManager: com.lastwave.app.data.handoff.ExternalPlaybackHandoffManager,
 ) : ViewModel() {
     val navEvents = navigator.events
     val state = player.state
@@ -372,6 +373,30 @@ class PlayerViewModel @Inject constructor(
     val previewQueues: StateFlow<List<com.lastwave.app.data.queue.PreviewQueue>> =
         previewQueueRepository.previewQueues
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val externalHandoffSessions: StateFlow<List<com.lastwave.app.data.handoff.ExternalHandoffSession>> =
+        externalPlaybackHandoffManager.sessions
+
+    val continuingExternalId: StateFlow<String?> =
+        externalPlaybackHandoffManager.continuingSessionId
+
+    fun refreshExternalSessions(force: Boolean = false) {
+        externalPlaybackHandoffManager.refreshSyncedApps(force = force)
+    }
+
+    fun continueExternalSession(sessionId: String) {
+        viewModelScope.launch {
+            when (val result = externalPlaybackHandoffManager.continueInOnyx(sessionId)) {
+                is com.lastwave.app.data.handoff.ContinueHandoffResult.Success -> {
+                    val priorPart = if (result.priorCount > 0) " \u2022 ${result.priorCount} previous in queue" else ""
+                    _toastMessage.emit("Continuing from ${result.appName}$priorPart")
+                }
+                is com.lastwave.app.data.handoff.ContinueHandoffResult.Failure -> {
+                    _toastMessage.emit(result.reason)
+                }
+            }
+        }
+    }
 
     /** Keyed by video id (or title|artist for local tracks). */
     val trackOverrides: StateFlow<Map<String, com.lastwave.app.data.local.TrackOverride>> =
@@ -573,6 +598,13 @@ class PlayerViewModel @Inject constructor(
     fun setAodVisualizerMode(mode: String) {
         viewModelScope.launch {
             settingsPreferences.setAodVisualizerMode(mode)
+            settingsPreferences.setEdgeGlowStyle(mode)
+        }
+    }
+
+    fun setAodShowLyrics(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsPreferences.setAodShowLyrics(enabled)
         }
     }
 

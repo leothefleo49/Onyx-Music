@@ -31,10 +31,10 @@ object LogConfig {
     private var verbose: Boolean = false
 
     @Volatile
-    private var flightRecorder: Boolean = true
+    private var flightRecorder: Boolean = false
 
     @Volatile
-    private var autoBugDetector: Boolean = true
+    private var autoBugDetector: Boolean = false
 
     @Volatile
     private var bugToastAlerts: Boolean = false
@@ -49,8 +49,10 @@ object LogConfig {
             val appContext = context.applicationContext ?: context
             prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             verbose = prefs?.getBoolean(KEY_VERBOSE, false) ?: false
-            flightRecorder = prefs?.getBoolean(KEY_FLIGHT_RECORDER, true) ?: true
-            autoBugDetector = prefs?.getBoolean(KEY_AUTO_BUG_DETECTOR, true) ?: true
+            // Default to debuggable-only so release builds skip per-touch View-hierarchy walks
+            // and 20-regex HTTP/event redaction passes unless explicitly opted in via Diagnostics.
+            flightRecorder = prefs?.getBoolean(KEY_FLIGHT_RECORDER, debuggable) ?: debuggable
+            autoBugDetector = prefs?.getBoolean(KEY_AUTO_BUG_DETECTOR, debuggable) ?: debuggable
             bugToastAlerts = prefs?.getBoolean(KEY_BUG_TOAST_ALERTS, false) ?: false
         }
     }

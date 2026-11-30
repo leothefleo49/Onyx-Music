@@ -99,12 +99,14 @@ class SpotifyLikedSongsSync @Inject constructor(
         started = true
         loadPersistedCache()
 
-        // 1. Sync immediately when Spotify connects (and clear on disconnect)
+        // 1. Sync politely when Spotify connects (use head check if cached likes already exist
+        // so cold starts don't hammer 60 sequential pages into HTTP 429 rate-limit lockouts!).
         applicationScope.launch(Dispatchers.IO) {
             spotifyPreferences.isConnected.distinctUntilChanged().collect { connected ->
                 isConnectedCached = connected
                 if (connected) {
-                    syncNow(force = true)
+                    val hasCache = synchronized(entriesLock) { cachedEntries.isNotEmpty() }
+                    syncNow(force = !hasCache)
                 } else {
                     clearAll()
                 }

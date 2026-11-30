@@ -249,7 +249,12 @@ class PlaylistRepository @Inject constructor(
 
     suspend fun getById(id: Long): SavedPlaylist? {
         return try {
-            dao.getById(id)?.toDomain() ?: getAll().firstOrNull { it.id == id }
+            val entity = dao.getById(id)
+            if (entity != null) {
+                withContext(Dispatchers.Default) { entity.toDomain() }
+            } else {
+                getAll().firstOrNull { it.id == id }
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (e: Exception) {
@@ -498,7 +503,8 @@ class PlaylistRepository @Inject constructor(
     /** Every like and local import looks this up: read the one row instead of
      *  decoding the whole library. A failed read takes the full path, which retries. */
     private suspend fun newestOfMode(mode: String): SavedPlaylist? = try {
-        dao.getNewestByMode(mode)?.toDomain()
+        val entity = dao.getNewestByMode(mode)
+        if (entity != null) withContext(Dispatchers.Default) { entity.toDomain() } else null
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {

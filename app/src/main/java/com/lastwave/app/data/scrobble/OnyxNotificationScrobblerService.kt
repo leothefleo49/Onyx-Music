@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
@@ -13,6 +14,8 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import com.lastwave.app.data.handoff.ExternalHandoffTrack
+import com.lastwave.app.data.handoff.ExternalPlaybackHandoffManager
 import com.lastwave.app.data.local.ScrobblerPreferences
 import com.lastwave.app.data.local.ScrobblerSettings
 import com.lastwave.app.data.spotify.mirror.SpotifySilentMirrorManager
@@ -44,6 +47,7 @@ class OnyxNotificationScrobblerService : NotificationListenerService() {
     @Inject lateinit var appFilterDao: ScrobbleAppFilterDao
     @Inject lateinit var spotifySilentMirrorManager: SpotifySilentMirrorManager
     @Inject lateinit var musicPlayer: dagger.Lazy<com.lastwave.app.playback.MusicPlayer>
+    @Inject lateinit var handoffManager: ExternalPlaybackHandoffManager
 
     private val serviceScope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default +
@@ -171,10 +175,22 @@ class OnyxNotificationScrobblerService : NotificationListenerService() {
                         inspectController(controller)
                     }
 
+                    override fun onQueueChanged(queue: MutableList<MediaSession.QueueItem>?) {
+                        inspectController(controller)
+                    }
+
+                    override fun onQueueTitleChanged(title: CharSequence?) {
+                        inspectController(controller)
+                    }
+
                     override fun onSessionDestroyed() {
                         activeTracked.remove(pkg)
                         syncEngine.clearNowPlaying(pkg)
+                        handoffManager.onExternalSessionDestroyed(pkg)
                     }
+                }
+                handoffManager.registerPauseHandler(pkg) {
+                    runCatching { controller.transportControls.pause() }
                 }
                 runCatching {
                     controller.registerCallback(cb)
@@ -271,6 +287,40 @@ class OnyxNotificationScrobblerService : NotificationListenerService() {
         }
         val nowElapsed = SystemClock.elapsedRealtime()
         val reportedPos = playbackState?.position?.coerceAtLeast(0L) ?: 0L
+        val posCapturedElapsed = playbackState?.lastPositionUpdateTime?.takeIf { it > 0L } ?: nowElapsed
+        val playbackSpeed = playbackState?.playbackSpeed?.takeIf { it > 0f } ?: 1f
+
+        // Forward live state + controller.queue (when exposed by YT Music, Apple Music, Plexamp,
+        // Poweramp, etc.) to the cross-app handoff engine so users can continue in Onyx at any time.
+        val appLabel = resolveAppLabel(pkg)
+        val rawMediaCategory = MediaCategoryClassifier.classify(
+            title = rawTitle,
+            artist = rawArtist,
+            album = rawAlbum,
+            genre = rawGenre,
+            sourcePackage = pkg,
+            sourceAppName = appLabel,
+            durationMs = durationMs,
+        )
+        if (ScrobbleMediaCategory.isMusic(rawMediaCategory)) {
+            val controllerQueueTracks = extractControllerQueueTracks(controller)
+            handoffManager.onExternalControllerUpdate(
+                packageName = pkg,
+                appName = appLabel,
+                title = rawTitle,
+                artist = rawArtist,
+                album = rawAlbum,
+                artworkUrl = artworkUrl,
+                durationMs = durationMs,
+                positionMs = reportedPos,
+                positionCapturedAtElapsedMs = posCapturedElapsed,
+                playbackSpeed = playbackSpeed,
+                isPlaying = isPlaying,
+                queueTitle = runCatching { controller.queueTitle?.toString() }.getOrNull(),
+                controllerQueue = controllerQueueTracks,
+                activeQueueItemId = playbackState?.activeQueueItemId ?: MediaSession.QueueItem.UNKNOWN_ID.toLong(),
+            )
+        }
 
         val existing = activeTracked[pkg]
         if (existing == null || existing.trackKey != trackKey) {
@@ -402,6 +452,27 @@ class OnyxNotificationScrobblerService : NotificationListenerService() {
             }.onFailure { err ->
                 Log.w(TAG, "External scrobble failed for ${session.packageName}: ${err.message}")
             }
+        }
+    }
+
+    private fun extractControllerQueueTracks(controller: MediaController): List<ExternalHandoffTrack> {
+        val rawQueue = runCatching { controller.queue }.getOrNull().orEmpty()
+        if (rawQueue.isEmpty()) return emptyList()
+        return rawQueue.take(80).mapNotNull { item ->
+            val desc = item.description ?: return@mapNotNull null
+            val qTitle = desc.title?.toString()?.trim().orEmpty()
+            val qArtist = desc.subtitle?.toString()?.trim().orEmpty()
+            if (qTitle.isBlank()) return@mapNotNull null
+            val cleaned = ScrobbleRulesEngine.cleanMetadata(
+                ScrobbleMetadata(qTitle, qArtist.ifBlank { "" }, desc.description?.toString()?.trim().orEmpty()),
+            )
+            ExternalHandoffTrack(
+                title = cleaned.title.ifBlank { qTitle },
+                artist = cleaned.artist.ifBlank { qArtist },
+                album = cleaned.album,
+                artworkUrl = desc.iconUri?.toString()?.takeIf { it.isNotBlank() },
+                queueId = item.queueId,
+            )
         }
     }
 

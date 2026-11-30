@@ -357,6 +357,7 @@ class InnerTubeMusicApi @Inject constructor(
             onPageLoaded?.invoke(songs.toList())
         }
         val seenTokens = mutableSetOf<String>()
+        val knownVideoIds = songs.mapTo(HashSet(songs.size.coerceAtLeast(32) * 2)) { it.videoId }
         var page = 0
         var truncated = false
         while (
@@ -419,7 +420,6 @@ class InnerTubeMusicApi @Inject constructor(
                     continue
                 }
             }
-            val knownVideoIds = songs.mapTo(mutableSetOf()) { it.videoId }
             val newSongs = pageSongs
                 .filter { knownVideoIds.add(it.videoId) }
                 .let { parsed -> trackLimit?.let { parsed.take(it - songs.size) } ?: parsed }
@@ -538,20 +538,34 @@ class InnerTubeMusicApi @Inject constructor(
             return null
         }
 
-        // YouTube Music mixes / radio playlists (RDCLAK..., RD...): race anonymous browse & /next
-        // in parallel instead of waiting sequentially through 3 stacked calls (cuts 10-15s -> <1s!).
+        // YouTube Music mixes / radio playlists (RDCLAK..., RD...): true first-hit-wins race
+        // cancelling the slower leg immediately once a usable response lands!
         if (browseId.startsWith("RDCLAK") || browseId.startsWith("RD")) {
             val playlistId = browseId.removePrefix("VL")
             val winner = kotlinx.coroutines.coroutineScope {
-                val browseDef = async {
-                    runCatching { browseRoot(browseId, authenticated = false) }.getOrNull()
+                val firstWinner = kotlinx.coroutines.CompletableDeferred<Pair<JsonElement, Boolean>?>()
+                val remaining = java.util.concurrent.atomic.AtomicInteger(2)
+                fun finish(result: Pair<JsonElement, Boolean>?) {
+                    if (result != null) {
+                        firstWinner.complete(result)
+                    } else if (remaining.decrementAndGet() == 0) {
+                        firstWinner.complete(null)
+                    }
+                }
+                val browseJob = launch {
+                    val res = runCatching { browseRoot(browseId, authenticated = false) }.getOrNull()
                         ?.takeIf(::hasPlaylistContent)?.let { it to false }
+                    finish(res)
                 }
-                val nextDef = async {
-                    runCatching { fetchPlaylistViaNext(playlistId, authenticated = false) }.getOrNull()
+                val nextJob = launch {
+                    val res = runCatching { fetchPlaylistViaNext(playlistId, authenticated = false) }.getOrNull()
                         ?.let { it to false }
+                    finish(res)
                 }
-                browseDef.await() ?: nextDef.await()
+                val won = firstWinner.await()
+                browseJob.cancel()
+                nextJob.cancel()
+                won
             }
             if (winner != null) return winner
             if (isConnected) {
@@ -565,15 +579,15 @@ class InnerTubeMusicApi @Inject constructor(
             return null
         }
 
-        // Standard playlists (VLPL..., PL..., OLAK...): fast anonymous browse first (no cookie
-        // handshake delay on public search playlists); fall back to authenticated for private playlists.
-        runCatching { browseRoot(browseId, authenticated = false) }.getOrNull()?.let {
-            if (hasPlaylistContent(it)) return it to false
-        }
+        // Standard playlists (VLPL..., PL..., OLAK...): when signed in, try authenticated first
+        // so private/library playlists succeed in 1 round trip instead of failing anonymous first.
         if (isConnected) {
             runCatching { browseRoot(browseId, authenticated = true) }.getOrNull()?.let {
                 if (hasPlaylistContent(it)) return it to true
             }
+        }
+        runCatching { browseRoot(browseId, authenticated = false) }.getOrNull()?.let {
+            if (hasPlaylistContent(it)) return it to false
         }
         return null
     }

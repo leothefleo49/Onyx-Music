@@ -89,28 +89,30 @@ fun FeedPlaylistDetailScreen(
     viewModel: FeedPlaylistDetailViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    var pausedSinceOpen by remember(playlistId) { mutableStateOf(false) }
+    var pausedAtElapsedMs by remember(playlistId) { mutableStateOf(0L) }
 
     LaunchedEffect(playlistId) {
         viewModel.load(playlistId)
     }
 
-    // Only refresh when the user actually leaves the app and returns to a live synced playlist
-    // (never cancel/force-reload the initial open, which previously doubled load times!).
+    // Only refresh when the user left for >= 25s and returns to a live synced playlist
+    // (never force-reload after a quick sheet/player bounce!).
     LifecycleResumeEffect(playlistId) {
-        if (pausedSinceOpen) {
-            pausedSinceOpen = false
+        val pausedAt = pausedAtElapsedMs
+        if (pausedAt > 0L) {
+            pausedAtElapsedMs = 0L
+            val awayMs = android.os.SystemClock.elapsedRealtime() - pausedAt
             val isLiveUserPlaylist = playlistId.startsWith("sp_") ||
                 playlistId.startsWith("spotify:") ||
                 playlistId == "yt_liked" ||
                 playlistId == "yt_recent" ||
                 playlistId == "LM"
-            if (isLiveUserPlaylist) {
+            if (isLiveUserPlaylist && awayMs >= 25_000L) {
                 viewModel.load(playlistId, force = true)
             }
         }
         onPauseOrDispose {
-            pausedSinceOpen = true
+            pausedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
         }
     }
 
@@ -551,7 +553,12 @@ private fun PlaylistContent(
 
         itemsIndexed(
             items = displayedTracks,
-            key = { index, track -> "${track.videoId}:$index" },
+            key = { index, track ->
+                // Use stable track identity that doesn't mutate when Spotify firstWave
+                // resolves a missing videoId, preventing LazyColumn row teardown/re-fetch.
+                "row_${index}_${track.title.hashCode()}_${track.artist.hashCode()}"
+            },
+            contentType = { _, _ -> "playlist_track" },
         ) { index, track ->
             ExpressiveGroupTrackRow(
                 title = track.title,
@@ -566,6 +573,7 @@ private fun PlaylistContent(
                         artist = track.artist,
                         embeddedUrl = track.artworkUrl,
                         fallbackIcon = Icons.Filled.MusicNote,
+                        decodeSizePx = 192,
                         modifier = Modifier
                             .size(52.dp)
                             .clip(RoundedCornerShape(12.dp)),

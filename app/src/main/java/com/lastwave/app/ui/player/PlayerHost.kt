@@ -388,12 +388,9 @@ fun PlayerHost(
     // so the regular lyrics tab returns to it on back.
     var playerLyrics by rememberSaveable { mutableStateOf(false) }
     var playlistTrack by remember { mutableStateOf<PlayableTrack?>(null) }
-    // Half AOD ("Vibe Awake"): keeps screen awake with Lumn border glow while letting
-    // you manually lock the phone or switch tabs/apps freely, with 1-tap Full AOD.
-    var halfAodActive by rememberSaveable { mutableStateOf(false) }
-    // Full Always-on display overlay (OLED black clock/artwork/live synced lyrics).
+    // Unified Always-On Display overlay (OLED black clock/artwork/live synced lyrics + curved edge glow).
     var aodActive by rememberSaveable { mutableStateOf(false) }
-    // Only line-synced lyrics or Full AOD need the 60 ms playhead.
+    // Only line-synced lyrics or AOD need the 60 ms playhead.
     val lyricsOpen = expanded &&
         (currentTab == FullPlayerTab.LYRICS || (currentTab == FullPlayerTab.NOW_PLAYING && playerLyrics))
     val needsLivePlayhead = lyricsOpen || aodActive
@@ -429,17 +426,40 @@ fun PlayerHost(
     }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val keepLyricsAwake = lyricsOpen && settings.keepLyricsScreenAwake
-    // Single centralized keepScreenOn guard: FLAG_KEEP_SCREEN_ON keeps the phone from
-    // auto-sleeping while STILL allowing manual power-button lock and switching tabs/apps.
-    val keepScreenAwake = halfAodActive || aodActive || keepLyricsAwake
+    // Single centralized keepScreenOn + immersive full-screen lock guard while AOD is active.
+    val keepScreenAwake = aodActive || keepLyricsAwake
     val currentView = androidx.compose.ui.platform.LocalView.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     DisposableEffect(keepScreenAwake) {
         currentView.keepScreenOn = keepScreenAwake
+        val activityWindow = (context as? android.app.Activity)?.window
+        if (keepScreenAwake) {
+            activityWindow?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activityWindow?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         onDispose {
             currentView.keepScreenOn = false
+            activityWindow?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
-    val context = androidx.compose.ui.platform.LocalContext.current
+    // In AOD, enter full sticky immersive mode so system bars hide and stray edge swipes don't
+    // accidentally switch apps until the user performs a strict quick double-tap to exit.
+    DisposableEffect(aodActive, currentView) {
+        val window = (context as? android.app.Activity)?.window
+        if (aodActive && window != null) {
+            val controller = androidx.core.view.WindowInsetsControllerCompat(window, currentView)
+            controller.systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            if (aodActive && window != null) {
+                val controller = androidx.core.view.WindowInsetsControllerCompat(window, currentView)
+                controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
     val requestAddToPlaylist = remember(viewModel) {
         { track: PlayableTrack ->
             viewModel.prepareCustomPlaylists()
@@ -863,24 +883,7 @@ fun PlayerHost(
                                 onDragStatusChange = { isPlayerDragging = it },
                                 isOpen = expanded,
                                 isExpandSettled = isExpandSettled,
-                                halfAodActive = halfAodActive,
-                                onToggleHalfAod = {
-                                    if (halfAodActive) {
-                                        halfAodActive = false
-                                    } else if (settings.aodDefaultFull) {
-                                        aodActive = true
-                                    } else {
-                                        halfAodActive = true
-                                    }
-                                },
-                                onEnterFullAod = { aodActive = true },
-                                onEnterAod = {
-                                    if (settings.aodDefaultFull) {
-                                        aodActive = true
-                                    } else {
-                                        halfAodActive = !halfAodActive
-                                    }
-                                },
+                                onEnterAod = { aodActive = true },
                             )
                         }
                     }
@@ -905,47 +908,6 @@ fun PlayerHost(
                 }
             }
             
-            // When Half AOD is active while browsing tabs (player minimized), keep the
-            // Lumn ambient border glow alive around the screen and show a compact pill
-            // to jump into Full AOD or turn Half AOD off.
-            if (halfAodActive && !aodActive && !expanded) {
-                val halfThemePrimary = MaterialTheme.colorScheme.primary
-                val halfThemeSecondary = MaterialTheme.colorScheme.secondary
-                val halfThemeTertiary = MaterialTheme.colorScheme.tertiary
-                val halfGlowMode = if (settings.edgeGlowMode == com.lastwave.app.data.local.EdgeGlowMode.OFF) {
-                    com.lastwave.app.data.local.EdgeGlowMode.ART
-                } else {
-                    settings.edgeGlowMode
-                }
-                val halfStyle = if (settings.edgeGlowStyle == "off") "glow" else settings.edgeGlowStyle
-                AmbientEdgeGlow(
-                    config = EdgeGlowConfig(
-                        enabled = true,
-                        mode = halfGlowMode,
-                        motion = settings.edgeGlowMotion,
-                        style = halfStyle,
-                        edgeMask = settings.edgeGlowEdges,
-                        intensity = settings.edgeGlowIntensity,
-                        thickness = settings.edgeGlowThickness,
-                        color1 = parseHexColor(settings.edgeGlowColor1, halfThemePrimary),
-                        color2 = parseHexColor(settings.edgeGlowColor2, halfThemeSecondary),
-                        color3 = halfThemeTertiary,
-                    ),
-                    isPlaying = playbackState.isPlaying,
-                    modifier = Modifier.fillMaxSize().zIndex(8f),
-                )
-                HalfAodStatusPill(
-                    accentColor = halfThemePrimary,
-                    onEnterFullAod = { aodActive = true },
-                    onTurnOff = { halfAodActive = false },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .zIndex(9f)
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                        .padding(top = 6.dp),
-                )
-            }
-
             if (aodActive) {
                 val aodLyrics = lyricsState
                 val aodProgress by viewModel.progressState.collectAsStateWithLifecycle()
@@ -961,6 +923,7 @@ fun PlayerHost(
                     isSynced = (aodLyrics as? LyricsUiState.Success)?.isSynced == true,
                     plainLyrics = (aodLyrics as? LyricsUiState.Success)?.plainLyrics,
                     positionMs = aodProgress.positionMs,
+                    durationMs = aodProgress.durationMs,
                     lyricsOffsetMs = settings.lyricsOffsetMs,
                     glow = EdgeGlowConfig(
                         enabled = true,
@@ -975,19 +938,19 @@ fun PlayerHost(
                         color3 = aodTertiary,
                     ),
                     onExit = { aodActive = false },
-                    onSwitchToHalfAod = {
-                        aodActive = false
-                        halfAodActive = true
-                    },
                     onPlayPause = viewModel.player::togglePlayPause,
                     onPrevious = viewModel.player::previous,
                     onNext = viewModel.player::next,
                     onChangeVisualizerMode = viewModel::setAodVisualizerMode,
+                    onToggleShowLyrics = viewModel::setAodShowLyrics,
                     visualizerMode = settings.aodVisualizerMode,
                     showControls = settings.aodShowControls,
                     showArtwork = settings.aodShowArtwork,
+                    modifier = Modifier.zIndex(20f),
                 )
-                androidx.activity.compose.BackHandler { aodActive = false }
+                // Consume Back presses while AOD is active so accidental back gestures never
+                // dismiss AOD or switch apps — only a strict quick double-tap exits AOD.
+                androidx.activity.compose.BackHandler(enabled = true) { /* locked until quick double-tap */ }
             }
 
             playlistTrack?.let { track ->
@@ -1035,9 +998,6 @@ internal fun ExpandedPlayer(
     onDragStatusChange: (Boolean) -> Unit = {},
     isOpen: Boolean = true,
     isExpandSettled: Boolean = true,
-    halfAodActive: Boolean = false,
-    onToggleHalfAod: (() -> Unit)? = null,
-    onEnterFullAod: (() -> Unit)? = null,
     onEnterAod: (() -> Unit)? = null,
 ) {
     val state by viewModel.fullPlayerState.collectAsStateWithLifecycle()
@@ -1108,6 +1068,8 @@ internal fun ExpandedPlayer(
     val themePrimary = MaterialTheme.colorScheme.primary
     val themeSecondary = MaterialTheme.colorScheme.secondary
     val previewQueues by viewModel.previewQueues.collectAsStateWithLifecycle()
+    val externalHandoffSessions by viewModel.externalHandoffSessions.collectAsStateWithLifecycle()
+    val continuingExternalId by viewModel.continuingExternalId.collectAsStateWithLifecycle()
     val autoMixEnabled by viewModel.autoMixEnabled.collectAsStateWithLifecycle()
     val undoQueueSwitch by viewModel.undoQueueSwitch.collectAsStateWithLifecycle()
     FullPlayer(
@@ -1157,15 +1119,16 @@ internal fun ExpandedPlayer(
         onDragStatusChange = onDragStatusChange,
         isOpen = isOpen,
         isExpandSettled = isExpandSettled,
-        halfAodActive = halfAodActive,
-        onToggleHalfAod = onToggleHalfAod,
-        onEnterFullAod = onEnterFullAod,
         onSelectLyricsProvider = viewModel::selectLyricsProvider,
         onTryAnotherLyricsSource = viewModel::tryAnotherLyricsSource,
         previewQueues = previewQueues,
         onPlayPreviewQueue = viewModel::playPreviewQueue,
         onSaveRecentQueue = viewModel::savePreviewQueueAsPlaylist,
         onSaveCurrentQueue = viewModel::saveCurrentQueueAsPlaylist,
+        externalHandoffSessions = externalHandoffSessions,
+        continuingExternalId = continuingExternalId,
+        onContinueExternalSession = viewModel::continueExternalSession,
+        onRefreshExternalSessions = { viewModel.refreshExternalSessions(force = true) },
         autoMixEnabled = autoMixEnabled,
         onToggleQueueTransitions = viewModel::toggleQueueTransitions,
         onDisableBitPerfectForTransitions = viewModel::disableBitPerfectForTransitions,
@@ -1174,7 +1137,6 @@ internal fun ExpandedPlayer(
         onDismissUndoQueueSwitch = viewModel::dismissQueueSwitchUndo,
         edgeGlow = remember(
             settings.edgeGlowEnabled,
-            halfAodActive,
             settings.edgeGlowMode,
             settings.edgeGlowMotion,
             settings.edgeGlowStyle,
@@ -1186,17 +1148,11 @@ internal fun ExpandedPlayer(
             themePrimary,
             themeSecondary,
         ) {
-            val activeByHalfAod = halfAodActive && settings.edgeGlowStyle != "off"
-            val effectiveMode = if (activeByHalfAod && settings.edgeGlowMode == com.lastwave.app.data.local.EdgeGlowMode.OFF) {
-                com.lastwave.app.data.local.EdgeGlowMode.ART
-            } else {
-                settings.edgeGlowMode
-            }
             EdgeGlowConfig(
-                enabled = settings.edgeGlowEnabled || activeByHalfAod,
-                mode = effectiveMode,
+                enabled = settings.edgeGlowEnabled,
+                mode = settings.edgeGlowMode,
                 motion = settings.edgeGlowMotion,
-                style = if (activeByHalfAod && settings.edgeGlowStyle == "off") "glow" else settings.edgeGlowStyle,
+                style = settings.edgeGlowStyle,
                 edgeMask = settings.edgeGlowEdges,
                 intensity = settings.edgeGlowIntensity,
                 thickness = settings.edgeGlowThickness,

@@ -114,6 +114,7 @@ internal fun AmbienceSettingsDialog(
                     } else {
                         settings.edgeGlowStyle
                     }
+                    val previewCornerPx = with(androidx.compose.ui.platform.LocalDensity.current) { 20.dp.toPx() }
                     AmbientEdgeGlow(
                         config = EdgeGlowConfig(
                             enabled = activePreviewStyle != "off",
@@ -128,6 +129,7 @@ internal fun AmbienceSettingsDialog(
                             color3 = lerp(previewColor1, previewColor2, 0.5f),
                         ),
                         isPlaying = true,
+                        cornerRadiiOverride = com.lastwave.app.ui.player.DisplayCornerRadii.uniform(previewCornerPx),
                         modifier = Modifier.fillMaxSize(),
                     )
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -138,7 +140,7 @@ internal fun AmbienceSettingsDialog(
                             fontWeight = FontWeight.ExtraLight,
                         )
                         Text(
-                            text = if (settings.aodDefaultFull) "Full AOD Preview" else "Half AOD • Screen Awake",
+                            text = "Always-On Display Preview",
                             color = Color.White.copy(alpha = 0.60f),
                             fontSize = 11.sp,
                         )
@@ -227,35 +229,26 @@ internal fun AmbienceSettingsDialog(
                 )
 
                 Divider()
-                // ── Always-On Display (Half AOD + Full AOD) ──
+                // ── Always-On Display (Unified AOD) ──
                 SectionHeader("Always-On Display (AOD)")
                 Text(
-                    "Half AOD keeps your screen awake so it won't auto-sleep while letting you manually lock your phone or switch tabs, with a 1-tap button to open Full AOD.",
+                    "Full-screen OLED clock, album artwork, 3-line synced lyrics, and hardware-matched curved bezel lighting. Stays awake and locked against accidental touches until you quick double-tap to exit.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(6.dp))
-                OptionRow(
-                    label = "Sparkle button launches",
-                    options = listOf(
-                        false to "Half AOD (Default)",
-                        true to "Full AOD",
-                    ),
-                    selected = settings.aodDefaultFull,
-                    onSelect = onAodDefaultFull,
-                )
                 ToggleRow(
                     label = stringResource(R.string.settings_aod_lyrics),
                     checked = settings.aodShowLyrics,
                     onChange = onAodLyrics,
                 )
                 ToggleRow(
-                    label = "Show playback controls in Full AOD",
+                    label = "Show playback controls in AOD",
                     checked = settings.aodShowControls,
                     onChange = onAodShowControls,
                 )
                 ToggleRow(
-                    label = "Show album artwork in Full AOD",
+                    label = "Show album artwork in AOD",
                     checked = settings.aodShowArtwork,
                     onChange = onAodShowArtwork,
                 )

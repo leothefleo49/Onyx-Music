@@ -301,11 +301,6 @@ fun PlaylistDetailScreen(
     val displayTracks = remember(playlist.tracks, displayTrackIndices) {
         displayTrackIndices.map { playlist.tracks[it] }
     }
-    LaunchedEffect(playlist.id, displayTracks.firstOrNull()?.name) {
-        if (displayTracks.isNotEmpty()) {
-            musicPlayer.warmLikelyPlays(displayTracks.take(4).map(GeneratedTrack::toPlayableTrack))
-        }
-    }
 
     val listState = rememberLazyListState()
 
@@ -1425,6 +1420,7 @@ private fun NativeTrackRow(
                     artist = track.artist,
                     embeddedUrl = track.artworkUrl,
                     fallbackIcon = if (isPlaying) Icons.Filled.GraphicEq else Icons.Filled.MusicNote,
+                    decodeSizePx = 192,
                     modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
                 )
                 if (isPlaying) {

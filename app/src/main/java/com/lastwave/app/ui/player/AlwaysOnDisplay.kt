@@ -1,24 +1,30 @@
 package com.lastwave.app.ui.player
 
 import android.graphics.drawable.BitmapDrawable
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -30,9 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -46,16 +50,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,18 +88,94 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+internal const val AOD_QUICK_DOUBLE_TAP_MIN_MS = 35L
+internal const val AOD_QUICK_DOUBLE_TAP_MAX_MS = 250L
+
 /**
- * Full Always-On Display ("Full AOD / Vibe Mode"): true OLED black canvas
- * framed by the Lumn-style bezel visualizer ([AmbientEdgeGlow]), crisp upscaled
- * album art via [ArtworkImage], live synced lyrics, OLED burn-in pixel shift,
- * optional transport controls, live style switcher, and a 1-tap button to drop
- * back into Half AOD (keep-awake player without locking navigation).
- *
- * Note: `keepScreenOn` is managed centrally by [PlayerHost] so entering/exiting
- * Full AOD never clobbers Half AOD or Keep Lyrics Awake.
+ * Pure quick double-tap validator for exiting Always-On Display.
+ * Rejects slow double taps (> 250ms) and stray taps far apart on the screen.
+ */
+internal fun isQuickDoubleTap(
+    firstTapElapsedMs: Long,
+    secondTapElapsedMs: Long,
+    dxPx: Float,
+    dyPx: Float,
+    maxGapMs: Long = AOD_QUICK_DOUBLE_TAP_MAX_MS,
+    maxDistancePx: Float = 160f,
+): Boolean {
+    if (firstTapElapsedMs <= 0L) return false
+    val gap = secondTapElapsedMs - firstTapElapsedMs
+    if (gap !in AOD_QUICK_DOUBLE_TAP_MIN_MS..maxGapMs) return false
+    val dist = hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat()
+    return dist <= maxDistancePx
+}
+
+internal data class AodLyricWindow(
+    val previous: String? = null,
+    val current: String? = null,
+    val next: String? = null,
+) {
+    val hasAny: Boolean get() = !previous.isNullOrBlank() || !current.isNullOrBlank() || !next.isNullOrBlank()
+}
+
+internal fun resolveAodLyricWindow(
+    showLyrics: Boolean,
+    lines: List<LyricLine>,
+    isSynced: Boolean,
+    plainLyrics: String?,
+    positionMs: Long,
+    lyricsOffsetMs: Long,
+): AodLyricWindow {
+    if (!showLyrics) return AodLyricWindow()
+    if (isSynced && lines.isNotEmpty()) {
+        val t = positionMs + lyricsOffsetMs
+        val currentIdx = lines.indexOfLast { it.timeMs <= t }
+        return if (currentIdx >= 0) {
+            val prev = (currentIdx - 1 downTo 0)
+                .firstOrNull { lines[it].text.isNotBlank() }
+                ?.let { lines[it].text }
+            val curr = lines[currentIdx].text.takeIf { it.isNotBlank() }
+            val next = ((currentIdx + 1) until lines.size)
+                .firstOrNull { lines[it].text.isNotBlank() }
+                ?.let { lines[it].text }
+            AodLyricWindow(previous = prev, current = curr, next = next)
+        } else {
+            val upcoming = lines.firstOrNull { it.text.isNotBlank() }?.text
+            AodLyricWindow(next = upcoming)
+        }
+    }
+    val nonBlank = plainLyrics?.lineSequence()
+        ?.map { it.trim() }
+        ?.filter { it.isNotBlank() }
+        ?.take(3)
+        ?.toList()
+        .orEmpty()
+    return AodLyricWindow(
+        current = nonBlank.getOrNull(0),
+        next = nonBlank.getOrNull(1),
+    )
+}
+
+private fun formatAodTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val m = totalSec / 60L
+    val s = totalSec % 60L
+    return "$m:${"%02d".format(s)}"
+}
+
+/**
+ * Unified Always-On Display (AOD):
+ *  - True OLED black canvas framed by hardware-matched [AmbientEdgeGlow] (zero corner overlap,
+ *    curved perimeter beat bars, exact screen corner radii).
+ *  - Shows seamlessly right on top of the open music player popup, keeps the screen awake in
+ *    immersive full-screen mode, blocks Back/accidental touches, and ONLY exits on a strict
+ *    quick double-tap (<= 250ms, within 56dp).
+ *  - Polished 3-line synced lyrics window, subtle accent progress bar, OLED burn-in drift,
+ *    generously spaced playback controls, and quick Visualizer + Lyrics toggle pills.
  */
 @Composable
 internal fun AlwaysOnDisplayOverlay(
@@ -101,24 +186,27 @@ internal fun AlwaysOnDisplayOverlay(
     isSynced: Boolean,
     plainLyrics: String?,
     positionMs: Long,
+    durationMs: Long,
     lyricsOffsetMs: Long,
     glow: EdgeGlowConfig,
     onExit: () -> Unit,
-    onSwitchToHalfAod: (() -> Unit)? = null,
     onPlayPause: (() -> Unit)? = null,
     onPrevious: (() -> Unit)? = null,
     onNext: (() -> Unit)? = null,
     onChangeVisualizerMode: ((String) -> Unit)? = null,
+    onToggleShowLyrics: ((Boolean) -> Unit)? = null,
     visualizerMode: String = "glow",
     showControls: Boolean = true,
     showArtwork: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val maxDoubleTapDistPx = remember(density) { with(density) { 56.dp.toPx() } }
+    val touchSlopPx = remember(density) { with(density) { 20.dp.toPx() } }
+    val currentOnExit by rememberUpdatedState(onExit)
 
     // Extract 3 vibrant cover-art colors when EdgeGlowMode.ART is active.
-    // Uses a dedicated memoryCacheKey so the 128px software palette bitmap NEVER
-    // overwrites the full-res artwork entry in Coil's shared cache.
     var artPrimary by remember(track?.videoId, track?.artworkUrl, track?.title) { mutableStateOf<Color?>(null) }
     var artSecondary by remember(track?.videoId, track?.artworkUrl, track?.title) { mutableStateOf<Color?>(null) }
     var artTertiary by remember(track?.videoId, track?.artworkUrl, track?.title) { mutableStateOf<Color?>(null) }
@@ -171,7 +259,6 @@ internal fun AlwaysOnDisplayOverlay(
     val resolvedColor2 by animateColorAsState(targetColor2, tween(800), label = "aodColor2")
     val resolvedColor3 by animateColorAsState(targetColor3, tween(800), label = "aodColor3")
 
-    // Effective glow config — never short-circuit when user opens Full AOD with visualizer != "off".
     val effectiveMode = if (glow.mode == EdgeGlowMode.OFF) EdgeGlowMode.ART else glow.mode
     val resolvedGlow = remember(glow, resolvedColor1, resolvedColor2, resolvedColor3, visualizerMode, effectiveMode) {
         glow.copy(
@@ -198,16 +285,17 @@ internal fun AlwaysOnDisplayOverlay(
         IntOffset((cos(angle) * 5.0).roundToInt(), (sin(angle) * 5.0).roundToInt())
     }
 
-    // Two taps: the first arms exit, the second leaves.
-    var exitArmed by remember { mutableStateOf(false) }
-    LaunchedEffect(exitArmed) {
-        if (exitArmed) {
-            delay(3_000L)
-            exitArmed = false
-        }
+    // Strict quick double-tap hint feedback (flashes briefly on a single or too-slow tap).
+    var hintHighlightNonce by remember { mutableLongStateOf(0L) }
+    var hintHighlighted by remember { mutableStateOf(false) }
+    LaunchedEffect(hintHighlightNonce) {
+        if (hintHighlightNonce == 0L) return@LaunchedEffect
+        hintHighlighted = true
+        delay(1_400L)
+        hintHighlighted = false
     }
 
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
             now = System.currentTimeMillis()
@@ -219,46 +307,68 @@ internal fun AlwaysOnDisplayOverlay(
         SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date(now))
     }
 
-    // Live synced current + upcoming lyric line (driven by live positionMs from PlayerHost).
-    val lyricPair: Pair<String?, String?> = remember(showLyrics, lines, isSynced, plainLyrics, positionMs, lyricsOffsetMs) {
-        if (!showLyrics) return@remember null to null
-        if (isSynced && lines.isNotEmpty()) {
-            val t = positionMs + lyricsOffsetMs
-            val currentIdx = lines.indexOfLast { it.timeMs <= t }
-            if (currentIdx >= 0) {
-                val curr = lines[currentIdx].text.takeIf { it.isNotBlank() }
-                val next = lines.drop(currentIdx + 1).firstOrNull { it.text.isNotBlank() }?.text
-                curr to next
-            } else {
-                val upcoming = lines.firstOrNull { it.text.isNotBlank() }?.text
-                null to upcoming
-            }
-        } else {
-            val nonBlank = plainLyrics?.lineSequence()?.filter { it.isNotBlank() }?.take(2)?.toList().orEmpty()
-            nonBlank.getOrNull(0) to nonBlank.getOrNull(1)
-        }
+    val lyricWindow = remember(showLyrics, lines, isSynced, plainLyrics, positionMs, lyricsOffsetMs) {
+        resolveAodLyricWindow(showLyrics, lines, isSynced, plainLyrics, positionMs, lyricsOffsetMs)
+    }
+
+    val effectiveDurationMs = durationMs.takeIf { it > 0L } ?: track?.durationMs?.coerceAtLeast(0L) ?: 0L
+    val progressFrac = if (effectiveDurationMs > 0L) {
+        (positionMs.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) {
-                if (exitArmed) onExit() else exitArmed = true
+            .pointerInput(maxDoubleTapDistPx, touchSlopPx) {
+                var lastTapTimeMs = 0L
+                var lastTapPos = Offset.Zero
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    val downPos = down.position
+                    var moved = false
+                    var upPos = downPos
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            upPos = change.position
+                            change.consume()
+                            break
+                        }
+                        if ((change.position - downPos).getDistance() > touchSlopPx) {
+                            moved = true
+                        }
+                        // Consume drags so accidental swipes never reach the player sheet below.
+                        change.consume()
+                    }
+                    if (!moved) {
+                        val tapTime = SystemClock.elapsedRealtime()
+                        val dx = upPos.x - lastTapPos.x
+                        val dy = upPos.y - lastTapPos.y
+                        if (isQuickDoubleTap(lastTapTimeMs, tapTime, dx, dy, AOD_QUICK_DOUBLE_TAP_MAX_MS, maxDoubleTapDistPx)) {
+                            lastTapTimeMs = 0L
+                            currentOnExit()
+                        } else {
+                            lastTapTimeMs = tapTime
+                            lastTapPos = upPos
+                            hintHighlightNonce++
+                        }
+                    }
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
-        // 1. Lumn bezel ambient glow / spectrum visualizers (zero root recomposition).
+        // 1. Hardware-matched ambient bezel glow / curved beat bars (zero corner overlap).
         AmbientEdgeGlow(
             config = resolvedGlow,
             isPlaying = isPlaying,
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 2. Centered OLED-shifted content
+        // 2. Balanced OLED-shifted main layout with generous spacing for clock, art, lyrics, and controls.
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
@@ -266,11 +376,11 @@ internal fun AlwaysOnDisplayOverlay(
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .offset { driftOffset }
-                .padding(horizontal = 32.dp, vertical = 72.dp),
+                .padding(start = 30.dp, end = 30.dp, top = 28.dp, bottom = 112.dp),
         ) {
             Text(
                 text = timeText,
-                fontSize = 86.sp,
+                fontSize = 80.sp,
                 fontWeight = FontWeight.ExtraLight,
                 color = Color.White.copy(alpha = 0.96f),
                 letterSpacing = 2.sp,
@@ -280,23 +390,21 @@ internal fun AlwaysOnDisplayOverlay(
                 text = dateText.uppercase(Locale.getDefault()),
                 fontSize = 12.sp,
                 letterSpacing = 3.5.sp,
-                color = Color.White.copy(alpha = 0.50f),
+                color = Color.White.copy(alpha = 0.48f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(22.dp))
 
             if (showArtwork && track != null) {
-                // Uses shared ArtworkImage (upscaled YouTube/high-res resolved artwork + ContentScale.Crop)
-                // inside a fixed 156dp frame so no track ever shrinks or renders tiny.
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
-                            .size(204.dp)
+                            .size(196.dp)
                             .background(
                                 Brush.radialGradient(
-                                    0f to resolvedColor1.copy(alpha = if (isPlaying) 0.36f else 0.16f),
-                                    0.55f to resolvedColor2.copy(alpha = if (isPlaying) 0.16f else 0.06f),
+                                    0f to resolvedColor1.copy(alpha = if (isPlaying) 0.34f else 0.14f),
+                                    0.55f to resolvedColor2.copy(alpha = if (isPlaying) 0.14f else 0.05f),
                                     1f to Color.Transparent,
                                 ),
                                 CircleShape,
@@ -309,8 +417,8 @@ internal fun AlwaysOnDisplayOverlay(
                         fallbackIcon = Icons.Filled.MusicNote,
                         decodeSizePx = 512,
                         modifier = Modifier
-                            .size(156.dp)
-                            .clip(RoundedCornerShape(26.dp))
+                            .size(148.dp)
+                            .clip(RoundedCornerShape(24.dp))
                             .border(
                                 width = 1.dp,
                                 brush = Brush.linearGradient(
@@ -319,7 +427,7 @@ internal fun AlwaysOnDisplayOverlay(
                                         resolvedColor2.copy(alpha = 0.35f),
                                     ),
                                 ),
-                                shape = RoundedCornerShape(26.dp),
+                                shape = RoundedCornerShape(24.dp),
                             ),
                     )
                 }
@@ -330,54 +438,114 @@ internal fun AlwaysOnDisplayOverlay(
                 text = track?.title ?: "Nothing playing",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = Color.White.copy(alpha = 0.95f),
+                color = Color.White.copy(alpha = 0.96f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.widthIn(max = 520.dp),
             )
-            Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.height(3.dp))
             Text(
                 text = track?.artist.orEmpty(),
                 fontSize = 14.sp,
-                color = lerp(Color.White, resolvedColor1, 0.28f).copy(alpha = 0.72f),
+                color = lerp(Color.White, resolvedColor1, 0.28f).copy(alpha = 0.74f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.widthIn(max = 520.dp),
             )
 
-            if (showLyrics) {
-                Spacer(Modifier.height(20.dp))
+            // Subtle accent playback progress bar so users see track progress at a glance.
+            if (effectiveDurationMs > 0L) {
+                Spacer(Modifier.height(14.dp))
+                Column(
+                    modifier = Modifier.widthIn(max = 280.dp).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progressFrac)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(resolvedColor1.copy(alpha = 0.92f), resolvedColor2.copy(alpha = 0.92f)),
+                                    ),
+                                ),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = formatAodTime(positionMs),
+                            fontSize = 10.sp,
+                            color = Color.White.copy(alpha = 0.42f),
+                        )
+                        Text(
+                            text = formatAodTime(effectiveDurationMs),
+                            fontSize = 10.sp,
+                            color = Color.White.copy(alpha = 0.42f),
+                        )
+                    }
+                }
+            }
+
+            if (showLyrics && lyricWindow.hasAny) {
+                Spacer(Modifier.height(18.dp))
                 AnimatedContent(
-                    targetState = lyricPair,
-                    transitionSpec = { fadeIn(tween(340)) togetherWith fadeOut(tween(340)) },
+                    targetState = lyricWindow,
+                    transitionSpec = {
+                        (fadeIn(tween(300)) + slideInVertically(tween(300)) { it / 5 }) togetherWith
+                            (fadeOut(tween(240)) + slideOutVertically(tween(240)) { -it / 5 })
+                    },
                     label = "aodLyric",
-                ) { (currentLine, nextLine) ->
+                ) { win ->
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.widthIn(max = 600.dp).height(76.dp),
-                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .widthIn(max = 560.dp)
+                            .heightIn(min = 96.dp, max = 128.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
                     ) {
-                        if (!currentLine.isNullOrBlank()) {
+                        if (!win.previous.isNullOrBlank()) {
                             Text(
-                                text = currentLine,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Medium,
+                                text = win.previous,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Normal,
                                 textAlign = TextAlign.Center,
-                                color = Color.White.copy(alpha = 0.92f),
+                                color = Color.White.copy(alpha = 0.24f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!win.current.isNullOrBlank()) {
+                            Text(
+                                text = win.current,
+                                fontSize = 19.sp,
+                                lineHeight = 25.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                color = Color.White.copy(alpha = 0.96f),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (!nextLine.isNullOrBlank()) {
-                            Spacer(Modifier.height(4.dp))
+                        if (!win.next.isNullOrBlank()) {
                             Text(
-                                text = nextLine,
-                                fontSize = 13.sp,
+                                text = win.next,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Normal,
                                 textAlign = TextAlign.Center,
-                                color = Color.White.copy(alpha = 0.38f),
+                                color = lerp(Color.White, resolvedColor1, 0.18f).copy(alpha = 0.46f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -387,45 +555,51 @@ internal fun AlwaysOnDisplayOverlay(
             }
 
             if (showControls && onPlayPause != null) {
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(22.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(32.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (onPrevious != null) {
-                        IconButton(onClick = onPrevious) {
+                        IconButton(
+                            onClick = onPrevious,
+                            modifier = Modifier.size(50.dp),
+                        ) {
                             Icon(
                                 Icons.Filled.SkipPrevious,
                                 contentDescription = "Previous",
-                                tint = Color.White.copy(alpha = 0.82f),
-                                modifier = Modifier.size(30.dp),
+                                tint = Color.White.copy(alpha = 0.86f),
+                                modifier = Modifier.size(32.dp),
                             )
                         }
                     }
                     Surface(
                         onClick = onPlayPause,
                         shape = CircleShape,
-                        color = resolvedColor1.copy(alpha = 0.22f),
+                        color = resolvedColor1.copy(alpha = 0.24f),
                         modifier = Modifier
-                            .size(56.dp)
-                            .border(1.dp, resolvedColor1.copy(alpha = 0.50f), CircleShape),
+                            .size(64.dp)
+                            .border(1.2.dp, resolvedColor1.copy(alpha = 0.56f), CircleShape),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                 contentDescription = if (isPlaying) "Pause" else "Play",
-                                tint = Color.White.copy(alpha = 0.96f),
-                                modifier = Modifier.size(32.dp),
+                                tint = Color.White.copy(alpha = 0.98f),
+                                modifier = Modifier.size(34.dp),
                             )
                         }
                     }
                     if (onNext != null) {
-                        IconButton(onClick = onNext) {
+                        IconButton(
+                            onClick = onNext,
+                            modifier = Modifier.size(50.dp),
+                        ) {
                             Icon(
                                 Icons.Filled.SkipNext,
                                 contentDescription = "Next",
-                                tint = Color.White.copy(alpha = 0.82f),
-                                modifier = Modifier.size(30.dp),
+                                tint = Color.White.copy(alpha = 0.86f),
+                                modifier = Modifier.size(32.dp),
                             )
                         }
                     }
@@ -433,17 +607,17 @@ internal fun AlwaysOnDisplayOverlay(
             }
         }
 
-        // 3. Bottom controls: Style cycler + "Half AOD" toggle + Tap-twice-to-exit hint
+        // 3. Bottom controls: Visualizer style cycler + Lyrics toggle + Quick double-tap hint
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
+                .padding(bottom = 22.dp, start = 20.dp, end = 20.dp),
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (onChangeVisualizerMode != null) {
@@ -457,54 +631,58 @@ internal fun AlwaysOnDisplayOverlay(
                         color = Color.White.copy(alpha = 0.08f),
                         modifier = Modifier.border(
                             1.dp,
-                            resolvedColor1.copy(alpha = if (visualizerMode == "off") 0.16f else 0.42f),
+                            resolvedColor1.copy(alpha = if (visualizerMode == "off") 0.16f else 0.45f),
                             CircleShape,
                         ),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.AutoAwesome,
                                 contentDescription = null,
                                 tint = resolvedColor1.copy(alpha = 0.92f),
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(15.dp),
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(7.dp))
                             Text(
                                 text = vibeStyleLabel(visualizerMode),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = Color.White.copy(alpha = 0.82f),
+                                color = Color.White.copy(alpha = 0.86f),
                                 maxLines = 1,
                             )
                         }
                     }
                 }
-                if (onSwitchToHalfAod != null) {
+                if (onToggleShowLyrics != null) {
                     Surface(
-                        onClick = onSwitchToHalfAod,
+                        onClick = { onToggleShowLyrics(!showLyrics) },
                         shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.08f),
-                        modifier = Modifier.border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
+                        color = if (showLyrics) resolvedColor1.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f),
+                        modifier = Modifier.border(
+                            1.dp,
+                            if (showLyrics) resolvedColor1.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.18f),
+                            CircleShape,
+                        ),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.FullscreenExit,
+                                imageVector = Icons.Filled.Lyrics,
                                 contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.80f),
-                                modifier = Modifier.size(14.dp),
+                                tint = if (showLyrics) resolvedColor1.copy(alpha = 0.94f) else Color.White.copy(alpha = 0.56f),
+                                modifier = Modifier.size(15.dp),
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(7.dp))
                             Text(
-                                text = "Half AOD",
+                                text = if (showLyrics) "Lyrics On" else "Lyrics Off",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = Color.White.copy(alpha = 0.82f),
+                                color = Color.White.copy(alpha = if (showLyrics) 0.90f else 0.62f),
                                 maxLines = 1,
                             )
                         }
@@ -512,92 +690,11 @@ internal fun AlwaysOnDisplayOverlay(
                 }
             }
             Text(
-                text = if (exitArmed) "TAP AGAIN TO EXIT" else "TAP TWICE TO EXIT",
+                text = "QUICK DOUBLE-TAP TO EXIT",
                 fontSize = 10.sp,
-                letterSpacing = 2.sp,
-                color = Color.White.copy(alpha = if (exitArmed) 0.82f else 0.30f),
+                letterSpacing = 2.2.sp,
+                color = Color.White.copy(alpha = if (hintHighlighted) 0.86f else 0.30f),
             )
-        }
-    }
-}
-
-/**
- * Compact floating pill shown when **Half AOD** (Keep-Awake Vibe Mode) is active:
- * the phone won't auto-sleep, you can still manually press the power button or
- * switch tabs/apps freely, and you can jump straight into **Full AOD** in one tap.
- */
-@Composable
-internal fun HalfAodStatusPill(
-    accentColor: Color,
-    onEnterFullAod: () -> Unit,
-    onTurnOff: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        shape = CircleShape,
-        color = Color(0xCC121216),
-        contentColor = Color.White,
-        shadowElevation = 8.dp,
-        modifier = modifier.border(1.dp, accentColor.copy(alpha = 0.55f), CircleShape),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Filled.AutoAwesome,
-                contentDescription = null,
-                tint = accentColor,
-                modifier = Modifier.size(15.dp),
-            )
-            Text(
-                text = "Half AOD",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White.copy(alpha = 0.92f),
-                maxLines = 1,
-            )
-            Surface(
-                onClick = onEnterFullAod,
-                shape = CircleShape,
-                color = accentColor.copy(alpha = 0.24f),
-                modifier = Modifier.border(1.dp, accentColor.copy(alpha = 0.50f), CircleShape),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Fullscreen,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = "Full AOD",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1,
-                    )
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onTurnOff),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "Turn off Half AOD",
-                    tint = Color.White.copy(alpha = 0.72f),
-                    modifier = Modifier.size(15.dp),
-                )
-            }
         }
     }
 }

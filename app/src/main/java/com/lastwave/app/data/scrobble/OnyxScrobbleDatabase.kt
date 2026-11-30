@@ -153,6 +153,19 @@ interface ScrobbleEventDao {
     @Query("SELECT * FROM scrobble_events WHERE scrobbledAtMs BETWEEN :minTimeMs AND :maxTimeMs ORDER BY scrobbledAtMs DESC")
     suspend fun getWindow(minTimeMs: Long, maxTimeMs: Long): List<ScrobbleEventEntity>
 
+    @Query(
+        "SELECT * FROM scrobble_events " +
+            "WHERE sourcePackage IN (:packages) " +
+            "AND (mediaCategory = 'MUSIC' OR mediaCategory = '') " +
+            "AND scrobbledAtMs >= :sinceMs " +
+            "ORDER BY scrobbledAtMs DESC LIMIT :limit",
+    )
+    suspend fun getRecentByPackages(
+        packages: List<String>,
+        sinceMs: Long,
+        limit: Int = 30,
+    ): List<ScrobbleEventEntity>
+
     @Query("DELETE FROM scrobble_events")
     suspend fun clearAll()
 }

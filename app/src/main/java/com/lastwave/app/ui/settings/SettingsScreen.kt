@@ -1585,9 +1585,9 @@ fun SettingsScreen(
                                             icon = Icons.Filled.AutoAwesome,
                                             iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                             iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            title = "Vibe Mode, AOD & Edge Glow",
+                                            title = "Always-On Display & Edge Glow",
                                             subtitle = buildString {
-                                                append(if (misc.aodDefaultFull) "Full AOD" else "Half AOD (Default)")
+                                                append("Unified AOD")
                                                 append(" • ")
                                                 append(if (misc.edgeGlowEnabled) "Lumn Glow On" else "Edge Glow Off")
                                                 append(" • Visualizer & glass")

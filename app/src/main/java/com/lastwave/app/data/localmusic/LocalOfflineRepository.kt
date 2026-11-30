@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -46,17 +47,34 @@ class LocalOfflineRepository @Inject constructor(
         encodeDefaults = true
     }
     private val mutex = Mutex()
+    private val ioScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
 
     private val storeFile: File
         get() = File(File(context.filesDir, "local_music").apply { mkdirs() }, "offline_library.json")
 
-    private var snapshot: StoreSnapshot = loadFromDisk()
+    @Volatile private var loaded = false
+    private var snapshot: StoreSnapshot = StoreSnapshot()
 
-    private val _likedUrls = MutableStateFlow(snapshot.likedUrls.mapTo(LinkedHashSet()) { normalizeUrl(it) })
+    private val _likedUrls = MutableStateFlow<Set<String>>(emptySet())
     val likedUrls: StateFlow<Set<String>> = _likedUrls.asStateFlow()
 
-    private val _playlists = MutableStateFlow(snapshot.playlists)
+    private val _playlists = MutableStateFlow<List<OfflinePlaylist>>(emptyList())
     val playlists: StateFlow<List<OfflinePlaylist>> = _playlists.asStateFlow()
+
+    init {
+        ioScope.launch {
+            mutex.withLock { ensureLoadedLocked() }
+        }
+    }
+
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        val disk = loadFromDisk()
+        snapshot = disk
+        _likedUrls.value = disk.likedUrls.mapTo(LinkedHashSet()) { normalizeUrl(it) }
+        _playlists.value = disk.playlists
+        loaded = true
+    }
 
     fun isLiked(url: String?): Boolean {
         val norm = url?.let(::normalizeUrl)?.takeIf { it.isNotBlank() } ?: return false
@@ -67,6 +85,7 @@ class LocalOfflineRepository @Inject constructor(
         val norm = normalizeUrl(url)
         if (norm.isBlank()) return@withContext false
         mutex.withLock {
+            ensureLoadedLocked()
             val current = snapshot.likedUrls.mapTo(LinkedHashSet()) { normalizeUrl(it) }
             val nowLiked = if (current.remove(norm)) false else { current.add(norm); true }
             commitLocked(snapshot.copy(likedUrls = current.toList()))
@@ -78,6 +97,7 @@ class LocalOfflineRepository @Inject constructor(
         val norm = normalizeUrl(url)
         if (norm.isBlank()) return@withContext
         mutex.withLock {
+            ensureLoadedLocked()
             val current = snapshot.likedUrls.mapTo(LinkedHashSet()) { normalizeUrl(it) }
             val changed = if (liked) current.add(norm) else current.remove(norm)
             if (changed) commitLocked(snapshot.copy(likedUrls = current.toList()))
@@ -88,6 +108,7 @@ class LocalOfflineRepository @Inject constructor(
         val normalized = urls.map(::normalizeUrl).filter { it.isNotBlank() }
         if (normalized.isEmpty()) return@withContext
         mutex.withLock {
+            ensureLoadedLocked()
             val current = snapshot.likedUrls.mapTo(LinkedHashSet()) { normalizeUrl(it) }
             var changed = false
             for (u in normalized) {
@@ -109,6 +130,7 @@ class LocalOfflineRepository @Inject constructor(
         val cleanUrls = initialTrackUrls.map(::normalizeUrl).filter { it.isNotBlank() }.distinct()
         val now = System.currentTimeMillis()
         mutex.withLock {
+            ensureLoadedLocked()
             val created = OfflinePlaylist(
                 id = "offline_${UUID.randomUUID().toString().take(8)}",
                 name = cleanName,
@@ -125,6 +147,7 @@ class LocalOfflineRepository @Inject constructor(
         val clean = newName.trim()
         if (clean.isBlank()) return@withContext
         mutex.withLock {
+            ensureLoadedLocked()
             val updated = snapshot.playlists.map { pl ->
                 if (pl.id == playlistId) pl.copy(name = clean, updatedAtMs = System.currentTimeMillis()) else pl
             }
@@ -136,6 +159,7 @@ class LocalOfflineRepository @Inject constructor(
 
     suspend fun deletePlaylist(playlistId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
+            ensureLoadedLocked()
             val filtered = snapshot.playlists.filterNot { it.id == playlistId }
             if (filtered.size != snapshot.playlists.size) {
                 commitLocked(snapshot.copy(playlists = filtered))
@@ -147,6 +171,7 @@ class LocalOfflineRepository @Inject constructor(
         val normalized = urls.map(::normalizeUrl).filter { it.isNotBlank() }
         if (normalized.isEmpty()) return@withContext 0
         mutex.withLock {
+            ensureLoadedLocked()
             var addedCount = 0
             val now = System.currentTimeMillis()
             val updated = snapshot.playlists.map { pl ->
@@ -173,6 +198,7 @@ class LocalOfflineRepository @Inject constructor(
     suspend fun removeTrackFromPlaylist(playlistId: String, url: String) = withContext(Dispatchers.IO) {
         val norm = normalizeUrl(url)
         mutex.withLock {
+            ensureLoadedLocked()
             val now = System.currentTimeMillis()
             val updated = snapshot.playlists.map { pl ->
                 if (pl.id != playlistId) pl
@@ -191,6 +217,7 @@ class LocalOfflineRepository @Inject constructor(
         val targets = urls.mapTo(HashSet()) { normalizeUrl(it) }
         if (targets.isEmpty()) return@withContext
         mutex.withLock {
+            ensureLoadedLocked()
             val nextLikes = snapshot.likedUrls.filterNot { normalizeUrl(it) in targets }
             val now = System.currentTimeMillis()
             val nextPlaylists = snapshot.playlists.map { pl ->
@@ -205,6 +232,7 @@ class LocalOfflineRepository @Inject constructor(
     suspend fun pruneMissing(existingUrls: Set<String>) = withContext(Dispatchers.IO) {
         val valid = existingUrls.mapTo(HashSet()) { normalizeUrl(it) }
         mutex.withLock {
+            ensureLoadedLocked()
             val nextLikes = snapshot.likedUrls.filter { normalizeUrl(it) in valid }
             val now = System.currentTimeMillis()
             val nextPlaylists = snapshot.playlists.map { pl ->
