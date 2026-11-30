@@ -298,4 +298,97 @@ class ScrobbleImportExportTest {
         assertEquals(1, videoEvents.size)
         assertTrue(videoEvents.first().title.contains("Funny Cat"))
     }
+
+    @Test
+    fun `YouTube Takeout watch-history html with trailing newlines and narrow nbsp parses 100 percent of entries`() {
+        val html = """
+            <!DOCTYPE html>
+            <html><body>
+            <div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp">
+              <div class="mdl-grid">
+                <div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">YouTube Music<br></p></div>
+                <div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">
+                  Watched <a href="https://music.youtube.com/watch?v=abc12345678">Blinding Lights</a><br>
+                  <a href="https://www.youtube.com/channel/UC123">The Weeknd - Topic</a><br>
+                  Nov 28, 2026, 3:14:22&#x202f;PM MST
+                </div>
+              </div>
+            </div>
+            <div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp">
+              <div class="mdl-grid">
+                <div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">YouTube<br></p></div>
+                <div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">
+                  Watched <a href="https://www.youtube.com/watch?v=def87654321">Galaxy Z Flip 7 Full Review</a><br>
+                  <a href="https://www.youtube.com/channel/UC999">Tech Channel</a><br>
+                  Nov 27, 2026, 9:05:10 PM GMT-07:00
+                </div>
+              </div>
+            </div>
+            </body></html>
+        """.trimIndent()
+
+        val res = ScrobbleImportExport.importFromText(html)
+        assertEquals(2, res.events.size)
+        val music = res.events.first { it.sourceAppName == "YouTube Music" }
+        assertEquals("The Weeknd", music.artist)
+        assertEquals("Blinding Lights", music.title)
+        assertEquals(ScrobbleMediaCategory.MUSIC, music.mediaCategory)
+
+        val video = res.events.first { it.sourceAppName == "YouTube" }
+        assertEquals(ScrobbleMediaCategory.VIDEO, video.mediaCategory)
+    }
+
+    @Test
+    fun `ZIP with standalone MyActivity json and products YouTube Music tag imports cleanly`() {
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("MyActivity.json"))
+            val body = """
+                [
+                  {"note": "leading non-matching header row"},
+                  {
+                    "header": "YouTube",
+                    "products": ["YouTube Music"],
+                    "title": "Watched Starboy",
+                    "titleUrl": "https://www.youtube.com/watch?v=34Na4j8AVgA",
+                    "subtitles": [{"name": "The Weeknd - Topic"}],
+                    "time": "2026-01-10T18:20:00Z"
+                  }
+                ]
+            """.trimIndent()
+            zos.write(body.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        val res = ScrobbleImportExport.importFromZipBytes(baos.toByteArray())
+        assertEquals(1, res.events.size)
+        assertEquals("YouTube Music", res.events.first().sourceAppName)
+        assertEquals(ScrobbleMediaCategory.MUSIC, res.events.first().mediaCategory)
+        assertEquals("The Weeknd", res.events.first().artist)
+        assertEquals("Starboy", res.events.first().title)
+    }
+
+    @Test
+    fun `unified Home stats immediately reflect imported Spotify and YouTube Music totals above Lastfm`() {
+        val lastFmOnly = com.lastwave.app.data.repository.HomeStats(
+            scrobbles = 1_200L,
+            trackCount = 400L,
+            artistCount = 120L,
+            albumCount = 90L,
+            avatarUrl = "https://lastfm.example/avatar.png",
+        )
+        val importedLocalMusic = com.lastwave.app.data.repository.HomeStats(
+            scrobbles = 48_500L,
+            trackCount = 9_400L,
+            artistCount = 2_100L,
+            albumCount = 1_850L,
+            avatarUrl = null,
+        )
+        val merged = com.lastwave.app.ui.home.HomeViewModel.mergeUnifiedHomeStats(lastFmOnly, importedLocalMusic)!!
+        assertEquals(48_500L, merged.scrobbles)
+        assertEquals(9_400L, merged.trackCount)
+        assertEquals(2_100L, merged.artistCount)
+        assertEquals(1_850L, merged.albumCount)
+        assertEquals("https://lastfm.example/avatar.png", merged.avatarUrl)
+        assertTrue(com.lastwave.app.ui.home.HomeViewModel.shouldUseUnifiedLocalCharts(lastFmOnly, importedLocalMusic))
+    }
 }

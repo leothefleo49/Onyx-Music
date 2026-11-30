@@ -8,6 +8,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.Update
 import androidx.room.Upsert
 import androidx.room.migration.Migration
@@ -27,6 +28,19 @@ interface ScrobbleEventDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(events: List<ScrobbleEventEntity>): List<Long>
+
+    @Transaction
+    suspend fun commitImportChunk(
+        updates: List<ScrobbleEventEntity>,
+        inserts: List<ScrobbleEventEntity>,
+    ) {
+        if (updates.isNotEmpty()) {
+            updates.forEach { update(it) }
+        }
+        if (inserts.isNotEmpty()) {
+            insertAll(inserts)
+        }
+    }
 
     @Update
     suspend fun update(event: ScrobbleEventEntity)

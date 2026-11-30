@@ -657,6 +657,7 @@ class MusicPlayer @Inject constructor(
             startPositionMs = snap.positionMs,
             savedShuffleOrder = snap.shuffleOrder,
             captureUndo = false,
+            isQueueReplay = true,
         )
     }
 
@@ -800,6 +801,10 @@ class MusicPlayer @Inject constructor(
     @Volatile internal var playheadWallMs = 0L
     @Volatile private var playheadMoving = false
     @Volatile private var playheadKey: String? = null
+    /** Elapsed-realtime when playback was last paused, for stale-stream & Bluetooth route re-anchor checks. */
+    @Volatile private var lastPausedAtElapsedMs = 0L
+    /** Audio output route signature captured at pause time (e.g., Speaker vs Tesla Bluetooth A2DP). */
+    @Volatile private var lastPausedOutputRouteKey: String? = null
     internal val _signalPath = MutableStateFlow(SignalPathReport.initial())
     /** Verified signal-path report; BIT-PERFECT shows only when all checks pass. */
     val signalPath: StateFlow<SignalPathReport> = _signalPath.asStateFlow()
@@ -3007,6 +3012,7 @@ class MusicPlayer @Inject constructor(
         enableRadioContinuation: Boolean = false,
         startPositionMs: Long = 0L,
         savedShuffleOrder: List<Int> = emptyList(),
+        isQueueReplay: Boolean = false,
     ) {
         if (!enableRadioContinuation) disableRadioQueue()
         playQueueInternal(
@@ -3018,6 +3024,7 @@ class MusicPlayer @Inject constructor(
             enableRadioContinuation = enableRadioContinuation,
             startPositionMs = startPositionMs,
             savedShuffleOrder = savedShuffleOrder,
+            isQueueReplay = isQueueReplay,
         )
     }
 
@@ -3070,11 +3077,27 @@ class MusicPlayer @Inject constructor(
         startPositionMs: Long = 0L,
         savedShuffleOrder: List<Int> = emptyList(),
         captureUndo: Boolean = true,
+        isQueueReplay: Boolean = false,
     ) {
         if (tracks.isEmpty()) return
         val selectedIndex = startIndex.coerceIn(tracks.indices)
         if (captureUndo) {
             captureOutgoingQueueBeforeSwitch(incomingFirstTrack = tracks[selectedIndex], incomingSize = tracks.size)
+        }
+        val effectiveShuffleOrder = if (
+            startShuffled &&
+            savedShuffleOrder.size == tracks.size &&
+            savedShuffleOrder.sorted() == tracks.indices.toList()
+        ) {
+            savedShuffleOrder
+        } else if (startShuffled && isQueueReplay && selectedIndex > 0) {
+            // Replaying an older saved shuffled queue whose shuffleOrder was not captured:
+            // keep tracks before the stopping point ahead of selectedIndex so Back reaches them.
+            val before = (0 until selectedIndex).toList()
+            val after = (selectedIndex + 1 until tracks.size).shuffled()
+            before + listOf(selectedIndex) + after
+        } else {
+            savedShuffleOrder
         }
         if (tracks.size >= 2) {
             runCatching {
@@ -3084,7 +3107,7 @@ class MusicPlayer @Inject constructor(
                     startIndex = selectedIndex,
                     positionMs = startPositionMs.coerceAtLeast(0L),
                     shuffleEnabled = startShuffled,
-                    shuffleOrder = savedShuffleOrder,
+                    shuffleOrder = effectiveShuffleOrder,
                 )
             }
         }
@@ -3103,9 +3126,18 @@ class MusicPlayer @Inject constructor(
         unavailableSkipJob?.cancel()
         unavailableMediaIds.clear()
         unavailableAttemptCounts.clear()
-        // Fresh queue context: previous-queue history no longer applies.
-        // (Same-queue navigations via startResolvedQueuePlayback keep it.)
+        // Fresh queue context: reset journal, then seed any songs that preceded
+        // the stopping point in a replayed queue so the Back arrow steps right
+        // through those earlier songs in exact order (both linear and shuffled).
         synchronized(playJournal) { playJournal.clear() }
+        if (isQueueReplay || (startShuffled && effectiveShuffleOrder.size == tracks.size)) {
+            seedPlayJournalBeforeStart(
+                tracks = tracks,
+                selectedIndex = selectedIndex,
+                shuffleEnabled = startShuffled,
+                savedShuffleOrder = effectiveShuffleOrder,
+            )
+        }
         userQueuedKeys.clear()
         latePreloadKey = null
         lastPreloadRetryMs = 0L
@@ -3116,8 +3148,30 @@ class MusicPlayer @Inject constructor(
             sourceLabel = sourceLabel,
             endlessDiscover = endlessDiscover || (enableRadioContinuation && autoplaySimilarEnabled),
             startShuffled = startShuffled,
+            savedShuffleOrder = effectiveShuffleOrder,
+        )
+    }
+
+    internal fun seedPlayJournalBeforeStart(
+        tracks: List<PlayableTrack>,
+        selectedIndex: Int,
+        shuffleEnabled: Boolean,
+        savedShuffleOrder: List<Int>,
+    ) {
+        val priorIndices = priorQueueIndicesForJournal(
+            trackCount = tracks.size,
+            selectedIndex = selectedIndex,
+            shuffleEnabled = shuffleEnabled,
             savedShuffleOrder = savedShuffleOrder,
         )
+        if (priorIndices.isEmpty()) return
+        synchronized(playJournal) {
+            for (idx in priorIndices) {
+                tracks.getOrNull(idx)?.mediaIdKey()?.let { key ->
+                    playJournal.record(key, wasUserQueued = false)
+                }
+            }
+        }
     }
 
     internal fun startResolvedQueuePlayback(
@@ -3582,17 +3636,67 @@ class MusicPlayer @Inject constructor(
         }
     }
 
-    fun resume() = onMain {
-        if (zeroVolumePlaybackObserver.shouldBlockPlayAction()) return@onMain
-        zeroVolumePlaybackObserver.onManualAction()
+    private fun currentAudioRouteKey(): String {
+        val out = outputRouteMonitor.activeOutput.value
+        return "${out.routeKind.name}:${out.deviceKey}"
+    }
+
+    /**
+     * Authoritative check for external MediaSession / Bluetooth AVRCP (e.g., Tesla):
+     * returns true ONLY when audio output is genuinely advancing (not parked in IDLE,
+     * paused, buffering, or waiting on an uninitialized player), preventing car head units
+     * from extrapolating the seek bar forward while Onyx isn't actually playing.
+     */
+    internal fun isAudioActuallyPlayingForSession(state: MusicPlayerState = _state.value): Boolean {
+        if (state.error != null || state.isBuffering || !state.isPlaying) return false
+        if (isCasting) return true
+        if (exclusiveUsbOutput.isActive()) return !exclusiveUsbOutput.isPaused()
+        if (!playerDelegate.isInitialized()) return false
+        if (Looper.myLooper() != Looper.getMainLooper()) return state.isPlaying && !state.isBuffering
+        val p = player
+        return p.playWhenReady && p.playbackState == Player.STATE_READY && p.isPlaying
+    }
+
+    fun resume(fromExternalController: Boolean = false) = onMain {
+        outputRouteMonitor.refresh()
+        val currentOutput = outputRouteMonitor.activeOutput.value
+        val onBluetoothOutput = currentOutput.routeKind == AudioRouteKind.BLUETOOTH
+        if (fromExternalController && onBluetoothOutput) {
+            // External Bluetooth / car head units (Tesla AVRCP) control volume on the car side;
+            // never silently swallow Play if Android temporarily reports BT volume 0.
+            zeroVolumePlaybackObserver.onManualAction()
+            audioManager?.let { am ->
+                runCatching {
+                    val isFixed = am.isVolumeFixed
+                    val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    if (!isFixed && curVol <= 0 && maxVol > 0) {
+                        val floor = kotlin.math.ceil(maxVol * 0.15).toInt().coerceIn(1, maxVol)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, floor, 0)
+                    }
+                }
+            }
+        } else {
+            if (zeroVolumePlaybackObserver.shouldBlockPlayAction()) return@onMain
+            zeroVolumePlaybackObserver.onManualAction()
+        }
         // An explicit resume replaces any focus-induced pause we owed.
         focusPauseAwaitingRecovery = false
+        unduckedVolume?.let { restoredVol ->
+            unduckedVolume = null
+            if (playerDelegate.isInitialized()) {
+                runCatching {
+                    player.volume = AudioFocusPolicy.sanitizedVolume(restoredVol, AudioFocusPolicy.sanitizedVolume(appVolume))
+                }
+            }
+        }
         exclusiveUsbOutput.setPaused(false)
         if (isCasting) {
             castPlayback?.play()
             return@onMain
         }
         ensureForegroundService()
+        requestMediaAudioFocus()
         if (retryInterruptedPlayback()) return@onMain
         val pendingCurrent = _state.value.current
         val pausedMediaId = pausedResolutionMediaId
@@ -3629,6 +3733,14 @@ class MusicPlayer @Inject constructor(
             )
             return@onMain
         }
+        // Clear any stale preferred USB DAC routing if that device is no longer attached
+        // (e.g., user unplugged DAC and connected to Tesla Bluetooth).
+        routedDacDeviceId?.let { id ->
+            if (findOutputDevice(id) == null) {
+                routedDacDeviceId = null
+                audioSinks.forEach { sink -> runCatching { sink.setPreferredDevice(null) } }
+            }
+        }
         val currentItem = player.currentMediaItem
         val currentPrepared = currentItem
             ?.localConfiguration
@@ -3639,25 +3751,65 @@ class MusicPlayer @Inject constructor(
         val hasNonPlaceholderUri = currentItem?.localConfiguration?.uri?.scheme?.let { it != "lastwave" } == true
         val isDead = currentPrepared?.isExpired() == true
         val hasError = player.playerError != null || _state.value.error != null
-        val needsResolution = !hasNonPlaceholderUri || isDead || hasError
+        val pausedElapsedMs = if (lastPausedAtElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - lastPausedAtElapsedMs).coerceAtLeast(0L)
+        } else 0L
+        val currentRouteKey = currentAudioRouteKey()
+        val routeChangedWhilePaused = lastPausedOutputRouteKey != null && lastPausedOutputRouteKey != currentRouteKey
+        val stalePausedRemoteStream = shouldRefreshRemoteStreamOnResume(
+            isLocalTrack = isLocalTrack,
+            hasNonPlaceholderUri = hasNonPlaceholderUri,
+            hasPreparedEntry = currentPrepared != null,
+            isPreparedExpired = isDead,
+            pausedDurationMs = pausedElapsedMs,
+        )
+        val needsResolution = !hasNonPlaceholderUri || isDead || hasError || stalePausedRemoteStream
+        val preservedPosMs = runCatching { player.currentPosition.coerceAtLeast(0L) }
+            .getOrDefault(0L)
+            .takeIf { it > 0L }
+            ?: resumeAfterStopPositionMs?.takeIf { it > 0L }
+            ?: _state.value.positionMs.coerceAtLeast(0L)
         if (needsResolution && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
             // Preserve the restored/current song position when resolving a placeholder or expired stream
             // so crashes, restarts, or long pauses resume exactly where the listener left off.
-            val preservedPosMs = runCatching { player.currentPosition.coerceAtLeast(0L) }
-                .getOrDefault(0L)
-                .takeIf { it > 0L }
-                ?: resumeAfterStopPositionMs?.takeIf { it > 0L }
-                ?: _state.value.positionMs.coerceAtLeast(0L)
             resumeAfterStopPositionMs = null
+            lastPausedAtElapsedMs = 0L
+            lastPausedOutputRouteKey = null
             _state.update { it.copy(error = null) }
             resolveAndPlayQueueItem(player.currentMediaItemIndex, startPositionMs = preservedPosMs)
             return@onMain
         }
-        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        val shouldReanchorSink = shouldReanchorAudioTrackOnResume(
+            routeChangedWhilePaused = routeChangedWhilePaused,
+            fromExternalController = fromExternalController,
+            onBluetoothOutput = onBluetoothOutput,
+            pausedDurationMs = pausedElapsedMs,
+        )
+        lastPausedAtElapsedMs = 0L
+        lastPausedOutputRouteKey = null
         if (player.playbackState == Player.STATE_ENDED) {
             seekTo(0)
             player.prepare()
+        } else if (shouldReanchorSink && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
+            // Re-anchor with a same-position seek so Android flushes any pre-Bluetooth AudioTrack
+            // and opens a fresh audio session bound cleanly to the Tesla / Bluetooth A2DP sink.
+            android.util.Log.i(
+                "MusicPlayer",
+                "Re-anchoring AudioTrack on resume (routeChanged=$routeChangedWhilePaused, bt=$onBluetoothOutput, external=$fromExternalController, pos=${preservedPosMs}ms)",
+            )
+            resetRenderWatchdog()
+            runCatching { player.seekTo(player.currentMediaItemIndex, preservedPosMs) }
+            player.prepare()
+        } else if (player.playbackState == Player.STATE_IDLE) {
+            player.prepare()
         }
+        runCatching {
+            val safeVol = AudioFocusPolicy.sanitizedVolume(appVolume)
+            if (unduckedVolume == null && player.volume <= 0.01f && safeVol > 0.01f) {
+                player.volume = safeVol
+            }
+        }
+        resetRenderWatchdog()
         outgoingPlayer?.play()
         player.play()
         runCatching { autoMixCoordinator.get().setTransportPaused(false) }
@@ -3700,8 +3852,37 @@ class MusicPlayer @Inject constructor(
             } finally {
                 pausingForAudioFocus = false
             }
+            lastPausedAtElapsedMs = SystemClock.elapsedRealtime()
+            lastPausedOutputRouteKey = currentAudioRouteKey()
             _state.update { it.copy(isPlaying = false, isBuffering = false) }
             checkpointPodcastProgress()
+            val pausedSnap = _state.value
+            if (pausedSnap.queue.size >= 2 && pausedSnap.currentIndex in pausedSnap.queue.indices) {
+                val livePos = if (playerDelegate.isInitialized() && player.playbackState != Player.STATE_IDLE) {
+                    runCatching { player.currentPosition.coerceAtLeast(0L) }.getOrDefault(pausedSnap.positionMs)
+                } else {
+                    pausedSnap.positionMs
+                }
+                val liveShuffleOrder = if (
+                    pausedSnap.shuffleEnabled &&
+                    playerDelegate.isInitialized() &&
+                    player.shuffleModeEnabled &&
+                    player.mediaItemCount == pausedSnap.queue.size
+                ) {
+                    currentPlayOrder()
+                } else {
+                    emptyList()
+                }
+                runCatching {
+                    previewQueueRepository.get().updateActiveQueuePosition(
+                        tracks = pausedSnap.queue,
+                        index = pausedSnap.currentIndex,
+                        positionMs = livePos,
+                        shuffleEnabled = pausedSnap.shuffleEnabled,
+                        shuffleOrder = liveShuffleOrder,
+                    )
+                }
+            }
             persistPlaybackSession(immediate = true)
         }
     }
@@ -4138,7 +4319,7 @@ class MusicPlayer @Inject constructor(
         val pendingState = _state.value
         val isResolvingCurrent = pendingState.currentIndex != player.currentMediaItemIndex ||
             playRequest?.isActive == true
-        val pos = if (isResolvingCurrent) 0L else player.currentPosition
+        val pos = if (isResolvingCurrent) 0L else settleSeekPosition(player.currentPosition.coerceAtLeast(0L))
         if (pos > 5_000) {
             seekTo(0)
         } else {
@@ -4208,21 +4389,42 @@ class MusicPlayer @Inject constructor(
         pendingState: MusicPlayerState,
         skipUserQueued: Boolean = previousNavigationMode == PreviousNavigationMode.CONTEXT,
     ) {
-        // Under shuffle, walk the explicit listening history first:
-        // the engine permutation is rebuilt on toggle/handoff/edits, so
-        // its "previous" is often a song never heard in this session.
-        // With exhausted history there is no heard song to return to â€”
-        // restart instead of jumping to a random unheard track.
-        val historyIndex = if (pendingState.shuffleEnabled) popHistoryIndex(pendingState) else null
-        if (historyIndex == null && pendingState.shuffleEnabled) {
-            seekTo(0)
-            return
-        }
         val timeline = player.currentTimeline
         val fromIndex = if (pendingState.currentIndex in 0 until player.mediaItemCount) {
             pendingState.currentIndex
         } else {
             player.currentMediaItemIndex
+        }
+        // Under shuffle, walk the explicit listening history first (which is also
+        // seeded with all earlier tracks when replaying a saved queue). If history
+        // is empty, still step backward through any earlier tracks positioned before
+        // the current song in the active shuffle order (non-wrapping), only restarting
+        // at 0:00 when we are truly at the start of the queue's play order.
+        val historyIndex = if (pendingState.shuffleEnabled) popHistoryIndex(pendingState) else null
+        if (historyIndex == null && pendingState.shuffleEnabled) {
+            var shuffleOrderPrev = if (!timeline.isEmpty && fromIndex in 0 until player.mediaItemCount) {
+                timeline.getPreviousWindowIndex(fromIndex, Player.REPEAT_MODE_OFF, true).takeIf { it != C.INDEX_UNSET }
+            } else {
+                null
+            }
+            var shuffleGuard = 0
+            while (shuffleOrderPrev != null &&
+                shuffleGuard++ < player.mediaItemCount &&
+                (shuffleOrderPrev == fromIndex ||
+                    shuffleOrderPrev == pendingState.currentIndex ||
+                    (shuffleOrderPrev in 0 until player.mediaItemCount &&
+                        player.getMediaItemAt(shuffleOrderPrev).mediaId in unavailableMediaIds))
+            ) {
+                shuffleOrderPrev = timeline.getPreviousWindowIndex(shuffleOrderPrev, Player.REPEAT_MODE_OFF, true)
+                    .takeIf { it != C.INDEX_UNSET }
+            }
+            if (shuffleOrderPrev != null && shuffleOrderPrev != fromIndex) {
+                if (shuffleOrderPrev in 0 until player.mediaItemCount) resolveAndPlayQueueItem(shuffleOrderPrev)
+                else playPendingQueueItem(shuffleOrderPrev, pendingState)
+                return
+            }
+            seekTo(0)
+            return
         }
         val repeatOne = player.repeatMode == Player.REPEAT_MODE_ONE ||
             pendingState.repeatMode == Player.REPEAT_MODE_ONE
@@ -9923,7 +10125,7 @@ class MusicPlayer @Inject constructor(
         // releasing the service wake/wifi locks mid-resolve so a locked
         // screen stalls until unlock. Preserve the intended playing state.
         val rawPlaying = player.isPlaying
-        val isBuffering = player.playWhenReady && (rawBuffering || (selectionIsResolving && previous.isBuffering))
+        val isBuffering = player.playWhenReady && (rawBuffering || (selectionIsResolving && (!rawPlaying || previous.isBuffering)))
         val isPlayingState = rawPlaying || (player.playWhenReady && selectionIsResolving && previous.isPlaying)
         // Never zero out a known duration when ExoPlayer briefly reports
         // TIME_UNSET (buffering / container not parsed yet): that reset froze
@@ -10179,6 +10381,49 @@ class MusicPlayer @Inject constructor(
         const val MAX_PREPARED_STREAMS = 256
         const val MAX_KNOWN_DURATIONS = 512
         const val RESOLVED_URL_EXPIRY_MARGIN_MS = 2 * 60 * 1000L
+        /** Paused remote stream without a live preparedStreams record is re-resolved after this long. */
+        const val STALE_PAUSED_STREAM_MS = 10 * 60 * 1000L
+        /** Even cached remote URLs are refreshed after sitting paused this long (dead sockets/tokens). */
+        const val MAX_IDLE_REMOTE_STREAM_MS = 45 * 60 * 1000L
+
+        internal fun shouldRefreshRemoteStreamOnResume(
+            isLocalTrack: Boolean,
+            hasNonPlaceholderUri: Boolean,
+            hasPreparedEntry: Boolean,
+            isPreparedExpired: Boolean,
+            pausedDurationMs: Long,
+        ): Boolean {
+            if (isLocalTrack) return false
+            if (!hasNonPlaceholderUri || isPreparedExpired) return true
+            if (!hasPreparedEntry && pausedDurationMs >= STALE_PAUSED_STREAM_MS) return true
+            return pausedDurationMs >= MAX_IDLE_REMOTE_STREAM_MS
+        }
+
+        internal fun shouldReanchorAudioTrackOnResume(
+            routeChangedWhilePaused: Boolean,
+            fromExternalController: Boolean,
+            onBluetoothOutput: Boolean,
+            pausedDurationMs: Long,
+        ): Boolean = routeChangedWhilePaused || (fromExternalController && onBluetoothOutput && pausedDurationMs >= 2_500L)
+
+        /**
+         * Returns the ordered queue indices that precede [selectedIndex] in a replayed or
+         * restored queue so [playJournal] lets the Back/Previous button step cleanly back
+         * through every earlier track in that queue (both linear and shuffled).
+         */
+        internal fun priorQueueIndicesForJournal(
+            trackCount: Int,
+            selectedIndex: Int,
+            shuffleEnabled: Boolean,
+            savedShuffleOrder: List<Int>,
+        ): List<Int> {
+            if (trackCount <= 1 || selectedIndex !in 0 until trackCount) return emptyList()
+            if (shuffleEnabled && savedShuffleOrder.size == trackCount) {
+                val pos = savedShuffleOrder.indexOf(selectedIndex)
+                return if (pos > 0) savedShuffleOrder.subList(0, pos).toList() else emptyList()
+            }
+            return if (selectedIndex > 0) (0 until selectedIndex).toList() else emptyList()
+        }
         /** Offline license renewal attempt before giving up to streaming. */
         const val OFFLINE_LICENSE_RENEW_TIMEOUT_MS = 8_000L
         val PERMANENT_PLAYBACK_ERROR_CODES = setOf(

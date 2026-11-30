@@ -91,6 +91,9 @@ class UniversalHistorySyncManager @Inject constructor(
     val progress: StateFlow<HistorySyncProgress> = _progress.asStateFlow()
 
     @Volatile private var activeJob: Job? = null
+    @Volatile private var activeJobIsFileImport: Boolean = false
+    private val pendingImportLock = Any()
+    private val pendingImportQueue = ArrayDeque<Pair<Uri, String?>>()
     private val autoSyncStarted = AtomicBoolean(false)
     private val videoReclassifyTriggered = AtomicBoolean(false)
     private val lastAutoSyncAtMs = AtomicLong(0L)
@@ -881,162 +884,212 @@ class UniversalHistorySyncManager @Inject constructor(
      * (such as Google Drive SAF streaming with zero local download).
      */
     fun importFromUri(uri: Uri, fileNameHint: String? = null) {
-        startSyncJob("File Import") {
-            val resolvedName = resolveDisplayName(uri) ?: fileNameHint ?: uri.lastPathSegment
-            _progress.value = HistorySyncProgress(
-                isRunning = true,
-                sourceName = "File Import",
-                statusText = "Opening ${resolvedName ?: "export file"}…",
-            )
-            val result = runCatching {
-                importSingleUriInternal(uri, resolvedName) { msg ->
-                    _progress.update { it.copy(statusText = msg) }
-                }
-            }
-            publishImportOutcome(result)
-        }
+        enqueueFileImports(listOf(uri to fileNameHint))
     }
 
     /**
      * Imports multiple selected export archives/files in one batch (e.g., multiple Spotify
      * Extended History ZIPs + Google Takeout YouTube/YT Music ZIPs + Last.fm CSV/JSON files),
-     * isolating per-file errors and running a single convergent duplicate cleanup pass at the end.
+     * isolating per-file errors, never cancelling an already-running file import if the user
+     * picks additional files mid-import, and running a single convergent duplicate cleanup pass at the end.
      */
     fun importFromUris(uris: List<Uri>) {
         val clean = uris.distinct()
         if (clean.isEmpty()) return
-        if (clean.size == 1) {
-            val single = clean.first()
-            importFromUri(single, single.lastPathSegment)
-            return
-        }
-        startSyncJob("Batch File Import") {
-            val totalFiles = clean.size
-            var totalImported = 0
-            var totalMusic = 0
-            var totalVideos = 0
-            var totalOther = 0
-            var totalSkipped = 0
-            var succeededFiles = 0
-            val detectedFormats = LinkedHashSet<String>()
-            val failedNames = mutableListOf<String>()
+        enqueueFileImports(clean.map { it to it.lastPathSegment })
+    }
 
-            _progress.value = HistorySyncProgress(
-                isRunning = true,
-                sourceName = "Batch Import ($totalFiles files)",
-                currentPage = 0,
-                totalPages = totalFiles,
-                statusText = "Preparing $totalFiles export files…",
-            )
-
-            clean.forEachIndexed { index, uri ->
-                currentCoroutineContext().ensureActive()
-                val fileNum = index + 1
-                val displayName = resolveDisplayName(uri) ?: uri.lastPathSegment ?: "File $fileNum"
+    private fun enqueueFileImports(items: List<Pair<Uri, String?>>) {
+        if (items.isEmpty()) return
+        val shouldStart = synchronized(pendingImportLock) {
+            for (item in items) {
+                if (pendingImportQueue.none { it.first == item.first }) {
+                    pendingImportQueue.addLast(item)
+                }
+            }
+            if (activeJob?.isActive == true && activeJobIsFileImport) {
+                val queuedCount = pendingImportQueue.size
                 _progress.update {
                     it.copy(
                         isRunning = true,
-                        currentPage = fileNum,
-                        totalPages = totalFiles,
-                        statusText = "File $fileNum/$totalFiles: $displayName — reading…",
+                        statusText = "${it.statusText ?: "Importing…"} (+$queuedCount queued)",
                     )
                 }
-                val perFileResult = runCatching {
-                    importSingleUriInternal(uri, displayName) { msg ->
-                        _progress.update {
-                            it.copy(
-                                isRunning = true,
-                                currentPage = fileNum,
-                                totalPages = totalFiles,
-                                fetchedCount = totalImported + totalSkipped,
-                                importedCount = totalImported,
-                                skippedCount = totalSkipped,
-                                statusText = "File $fileNum/$totalFiles ($displayName): $msg",
-                            )
-                        }
-                    }
-                }
-                perFileResult.fold(
-                    onSuccess = { res ->
-                        succeededFiles++
-                        detectedFormats += res.formatDetected
-                        totalImported += res.events.size
-                        totalSkipped += res.skippedCount
-                        res.events.forEach { ev ->
-                            when {
-                                ScrobbleMediaCategory.isMusic(ev.mediaCategory) -> totalMusic++
-                                ev.mediaCategory == ScrobbleMediaCategory.VIDEO -> totalVideos++
-                                else -> totalOther++
-                            }
-                        }
-                    },
-                    onFailure = { err ->
-                        if (err is CancellationException) throw err
-                        Log.w(TAG, "Batch import skipped failed file '$displayName': ${err.message}", err)
-                        failedNames += displayName
-                    },
+                false
+            } else {
+                true
+            }
+        }
+        if (!shouldStart) return
+        startSyncJob("File Import", isFileImport = true) {
+            processPendingFileImports()
+        }
+    }
+
+    private suspend fun processPendingFileImports() {
+        var processedFiles = 0
+        var succeededFiles = 0
+        var totalImported = 0
+        var totalMusic = 0
+        var totalVideos = 0
+        var totalOther = 0
+        var totalSkipped = 0
+        val detectedFormats = LinkedHashSet<String>()
+        val failedNames = mutableListOf<String>()
+        val emptyNames = mutableListOf<String>()
+
+        while (true) {
+            val nextItem = synchronized(pendingImportLock) {
+                if (pendingImportQueue.isEmpty()) null else pendingImportQueue.removeFirst()
+            } ?: break
+            val remainingAfter = synchronized(pendingImportLock) { pendingImportQueue.size }
+            currentCoroutineContext().ensureActive()
+            processedFiles++
+            val totalKnown = processedFiles + remainingAfter
+            val (uri, hint) = nextItem
+            val displayName = resolveDisplayName(uri) ?: hint ?: uri.lastPathSegment ?: "File $processedFiles"
+            val prefix = if (totalKnown > 1) "File $processedFiles/$totalKnown ($displayName)" else displayName
+            _progress.update {
+                it.copy(
+                    isRunning = true,
+                    sourceName = if (totalKnown > 1) "Import ($processedFiles/$totalKnown)" else "File Import",
+                    currentPage = processedFiles,
+                    totalPages = totalKnown,
+                    importedCount = totalImported,
+                    skippedCount = totalSkipped,
+                    statusText = "$prefix — reading…",
                 )
             }
-
-            if (succeededFiles == 0) {
-                val failMsg = "Batch import failed for all $totalFiles files"
-                _progress.update {
-                    it.copy(
-                        isRunning = false,
-                        lastError = failMsg,
-                        statusText = failMsg,
-                    )
+            val perFileResult = runCatching {
+                importSingleUriInternal(uri, displayName) { msg ->
+                    val currentQueued = synchronized(pendingImportLock) { pendingImportQueue.size }
+                    val curTotal = processedFiles + currentQueued
+                    val curPrefix = if (curTotal > 1) "File $processedFiles/$curTotal ($displayName)" else displayName
+                    _progress.update {
+                        it.copy(
+                            isRunning = true,
+                            currentPage = processedFiles,
+                            totalPages = curTotal,
+                            fetchedCount = totalImported + totalSkipped,
+                            importedCount = totalImported,
+                            skippedCount = totalSkipped,
+                            statusText = "$curPrefix: $msg",
+                        )
+                    }
                 }
-                showCompletionToast(failMsg)
-                return@startSyncJob
             }
+            perFileResult.fold(
+                onSuccess = { res ->
+                    succeededFiles++
+                    detectedFormats += res.formatDetected
+                    totalImported += res.events.size
+                    totalSkipped += res.skippedCount
+                    if (res.events.isEmpty() && res.skippedCount == 0) {
+                        emptyNames += displayName
+                    }
+                    res.events.forEach { ev ->
+                        when {
+                            ScrobbleMediaCategory.isMusic(ev.mediaCategory) -> totalMusic++
+                            ev.mediaCategory == ScrobbleMediaCategory.VIDEO -> totalVideos++
+                            else -> totalOther++
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    if (err is CancellationException) throw err
+                    Log.w(TAG, "Import failed for '$displayName': ${err.message}", err)
+                    failedNames += "$displayName (${err.message ?: err.javaClass.simpleName})"
+                },
+            )
+        }
 
+        if (processedFiles == 0) return
+
+        if (succeededFiles == 0) {
+            val failMsg = if (failedNames.size == 1) {
+                "Import failed: ${failedNames.first()}"
+            } else {
+                "Import failed for all $processedFiles files"
+            }
+            _progress.update {
+                it.copy(
+                    isRunning = false,
+                    lastError = failMsg,
+                    statusText = failMsg,
+                )
+            }
+            showCompletionToast(failMsg)
+            return
+        }
+
+        var autoCleaned = 0
+        if (totalImported > 0) {
             _progress.update {
                 it.copy(
                     isRunning = true,
                     importedCount = totalImported,
                     skippedCount = totalSkipped,
-                    statusText = "Auto-cleaning duplicates across all $succeededFiles imported files…",
+                    statusText = "Auto-cleaning duplicates across imported history…",
                 )
             }
-            val autoCleaned = runCatching {
+            autoCleaned = runCatching {
                 scrobbleSyncEngine.deduplicateDatabase(scope = DedupScope.ALL_SAFE_OVERLAPS)
             }.getOrDefault(0)
+        }
 
-            val parts = buildList {
-                if (totalMusic > 0) add("$totalMusic music")
-                if (totalVideos > 0) add("$totalVideos videos")
-                if (totalOther > 0) add("$totalOther podcasts/other")
-            }
-            val breakdown = if (parts.isNotEmpty()) " (${parts.joinToString(", ")})" else ""
-            val cleanPart = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else " · 0 duplicates"
-            val failedPart = if (failedNames.isNotEmpty()) " · ${failedNames.size} file(s) skipped" else ""
-            val summary = "Imported $totalImported plays$breakdown from $succeededFiles/$totalFiles files$cleanPart$failedPart"
-
-            com.lastwave.app.diagnostics.FlightRecorder.recordImportOrSync(
-                source = "BatchHistoryImport",
-                action = "complete",
-                detail = "$summary [formats=${detectedFormats.joinToString(", ")}]",
-                result = "ok",
-            )
-            _progress.update {
-                it.copy(
-                    isRunning = false,
-                    fetchedCount = totalImported + totalSkipped,
-                    importedCount = totalImported,
-                    skippedCount = totalSkipped,
-                    currentPage = totalFiles,
-                    totalPages = totalFiles,
-                    statusText = summary,
-                    lastCompletedSummary = summary,
-                    lastError = if (failedNames.isNotEmpty()) "Could not parse: ${failedNames.take(3).joinToString(", ")}" else null,
-                )
-            }
-            showCompletionToast(summary)
-            if (totalMusic > 0) {
-                externalScope.launch(Dispatchers.IO) {
-                    runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
+        val parts = buildList {
+            if (totalMusic > 0) add("$totalMusic music")
+            if (totalVideos > 0) add("$totalVideos videos")
+            if (totalOther > 0) add("$totalOther podcasts/other")
+        }
+        val breakdown = if (parts.isNotEmpty()) " (${parts.joinToString(", ")})" else ""
+        val cleanPart = if (autoCleaned > 0) " · auto-cleaned $autoCleaned duplicates" else " · 0 duplicates"
+        val failedPart = if (failedNames.isNotEmpty()) " · ${failedNames.size} file(s) failed" else ""
+        val summary = when {
+            totalImported > 0 -> {
+                val srcDesc = if (processedFiles > 1) {
+                    "$succeededFiles/$processedFiles files"
+                } else {
+                    detectedFormats.firstOrNull() ?: "export"
                 }
+                "Imported $totalImported plays$breakdown from $srcDesc$cleanPart$failedPart"
+            }
+            totalSkipped > 0 -> {
+                "Checked ${detectedFormats.joinToString(" + ").ifBlank { "export" }} — all $totalSkipped plays were already saved or under 30s$failedPart"
+            }
+            else -> {
+                val hint = emptyNames.firstOrNull()?.let { " in $it" }.orEmpty()
+                "No Spotify, YouTube, or Last.fm history entries found$hint. Make sure you pick the Spotify Streaming History ZIP/JSON or Google Takeout watch-history file."
+            }
+        }
+
+        com.lastwave.app.diagnostics.FlightRecorder.recordImportOrSync(
+            source = if (processedFiles > 1) "BatchHistoryImport" else "HistoryImport",
+            action = "complete",
+            detail = "$summary [formats=${detectedFormats.joinToString(", ")}]",
+            result = if (totalImported > 0 || totalSkipped > 0) "ok" else "empty",
+        )
+        _progress.update {
+            it.copy(
+                isRunning = false,
+                fetchedCount = totalImported + totalSkipped,
+                importedCount = totalImported,
+                skippedCount = totalSkipped,
+                currentPage = processedFiles,
+                totalPages = processedFiles,
+                statusText = summary,
+                lastCompletedSummary = summary,
+                lastError = when {
+                    failedNames.isNotEmpty() -> "Could not parse: ${failedNames.take(3).joinToString(", ")}"
+                    totalImported == 0 && totalSkipped == 0 -> summary
+                    else -> null
+                },
+            )
+        }
+        showCompletionToast(summary)
+        if (totalMusic > 0) {
+            externalScope.launch(Dispatchers.IO) {
+                runCatching { scrobbleSyncEngine.backfillMissingGenres(maxArtists = 40) }
             }
         }
     }
@@ -1048,18 +1101,23 @@ class UniversalHistorySyncManager @Inject constructor(
     ): ScrobbleImportExport.ImportResult {
         // 1. Try random-access seekable ZIP first (fast Central Directory read on local files).
         val seekableResult = tryImportSeekableZip(uri, resolvedName, progressUpdater)
-        if (seekableResult != null) {
+        if (seekableResult != null && (seekableResult.events.isNotEmpty() || seekableResult.skippedCount > 0)) {
             return seekableResult
         }
         // 2. Direct zero-copy stream (Google Drive SAF pipes, .json, .html, .csv, .tgz, non-seekable .zip).
         val stream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Could not open selected file")
-        return stream.use { input ->
+        val streamedResult = stream.use { input ->
             scrobbleSyncEngine.importFromStream(
                 inputStream = input,
                 fileNameHint = resolvedName,
                 onProgress = progressUpdater,
             )
+        }
+        return if (streamedResult.events.isNotEmpty() || streamedResult.skippedCount > 0) {
+            streamedResult
+        } else {
+            seekableResult ?: streamedResult
         }
     }
 
@@ -1200,8 +1258,13 @@ class UniversalHistorySyncManager @Inject constructor(
         )
     }
 
-    private fun startSyncJob(sourceName: String, block: suspend () -> Unit) {
+    private fun startSyncJob(
+        sourceName: String,
+        isFileImport: Boolean = false,
+        block: suspend () -> Unit,
+    ) {
         activeJob?.cancel()
+        activeJobIsFileImport = isFileImport
         activeJob = externalScope.launch(Dispatchers.IO) {
             try {
                 block()
@@ -1215,6 +1278,10 @@ class UniversalHistorySyncManager @Inject constructor(
                         lastError = e.message ?: "$sourceName sync failed",
                         statusText = "$sourceName sync failed: ${e.message ?: "unexpected error"}",
                     )
+                }
+            } finally {
+                if (isFileImport) {
+                    activeJobIsFileImport = false
                 }
             }
         }

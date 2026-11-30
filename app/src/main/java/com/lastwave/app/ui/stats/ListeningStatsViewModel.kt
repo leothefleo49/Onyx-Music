@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.lastwave.app.data.genre.GenreNormalizer
@@ -92,11 +93,13 @@ class ListeningStatsViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            scrobbleEventDao.observeAll().collect { events ->
-                allEvents = events
-                recalculate()
-                maybeTriggerGenreBackfill(events)
-            }
+            scrobbleEventDao.observeAll()
+                .conflate()
+                .collect { events ->
+                    allEvents = events
+                    recalculate()
+                    maybeTriggerGenreBackfill(events)
+                }
         }
         viewModelScope.launch {
             combine(

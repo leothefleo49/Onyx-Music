@@ -90,15 +90,17 @@ class MusicRecognitionViewModel @Inject constructor(
     private var activeJob: Job? = null
 
     /**
-     * Progressive streaming song identification: opens a single native 16 kHz mic
-     * stream and fires overlapping Shazam probes at 2.8s, 5.0s, 7.5s, and 10.5s
-     * using the same session UUID, canceling immediately as soon as a match lands.
+     * Progressive streaming song identification: pre-warms TLS to Shazam, opens a single
+     * native 16 kHz mic stream with 50ms chunks, and fires overlapping probes at 1.6s, 2.8s,
+     * 4.2s, 6.0s, 8.2s, and 10.5s using the same session UUID, canceling the instant a match lands.
      */
     fun start(
         humMode: Boolean? = null,
         sensitivityOverride: Int? = null,
     ) {
         activeJob?.cancel()
+        // Pre-warm DNS + TLS socket immediately while mic hardware opens and records the first 1.6s.
+        client.warmConnection()
         activeJob = viewModelScope.launch {
             _audioLevel.value = 0f
             _state.value = RecognitionState.Listening(0f, RecognitionMode.SONG)
@@ -172,7 +174,8 @@ class MusicRecognitionViewModel @Inject constructor(
                             if (song != null && matched.compareAndSet(false, true)) {
                                 outcomeChannel.trySend(Result.success(song))
                             } else if (probe.retryMs != null && probe.retryMs > 0L) {
-                                val extraSamples = (probe.retryMs * AudioSignature.SAMPLE_RATE / 1000L).toInt()
+                                val cappedRetryMs = probe.retryMs.coerceAtMost(MAX_RETRY_DELAY_MS)
+                                val extraSamples = (cappedRetryMs * AudioSignature.SAMPLE_RATE / 1000L).toInt()
                                 earliestRetryAtSamples = maxOf(earliestRetryAtSamples, snapshot.size + extraSamples)
                             }
                         } catch (cancel: CancellationException) {
@@ -188,7 +191,7 @@ class MusicRecognitionViewModel @Inject constructor(
         // Wait until either a progressive probe matches or capture + all probes finish
         val watcher = launch {
             micJob.join()
-            if (!matched.get() && filled >= AudioSignature.SAMPLE_RATE * 2 && maxPeakSeen >= peakFloor) {
+            if (!matched.get() && filled >= (AudioSignature.SAMPLE_RATE * 1.5).toInt() && maxPeakSeen >= peakFloor) {
                 _state.value = RecognitionState.Identifying("Checking full clip...")
                 val finalSnap = ringBuffer.copyOf(filled)
                 val finalMs = finalSnap.size * 1000L / AudioSignature.SAMPLE_RATE
@@ -335,9 +338,10 @@ class MusicRecognitionViewModel @Inject constructor(
 
     private class SilenceSentinel : Exception()
 
-    private companion object {
-        val PROBE_CHECKPOINTS_MS = longArrayOf(2_800L, 5_000L, 7_500L, 10_500L)
-        const val MAX_CAPTURE_MS = 12_000L
+    internal companion object {
+        internal val PROBE_CHECKPOINTS_MS = longArrayOf(1_600L, 2_800L, 4_200L, 6_000L, 8_200L, 10_500L)
+        private const val MAX_RETRY_DELAY_MS = 1_200L
+        const val MAX_CAPTURE_MS = 11_500L
         const val MAX_CAPTURE_SAMPLES = (AudioSignature.SAMPLE_RATE * 12)
     }
 }

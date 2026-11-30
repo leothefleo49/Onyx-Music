@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
@@ -247,6 +248,33 @@ class HomeViewModel @Inject constructor(
     companion object {
         private fun isLastFmUsername(username: String): Boolean =
             username.isNotBlank() && !username.equals("Guest User", ignoreCase = true)
+
+        /**
+         * Combines remote Last.fm totals with the user's unified local multi-platform music
+         * database (Spotify Extended History + YouTube Music Takeout + Onyx + Last.fm).
+         * Takes the higher unified count for each metric so importing Spotify/YT Music history
+         * immediately updates the Home scrobble count even when Last.fm is connected.
+         */
+        internal fun mergeUnifiedHomeStats(lastFm: HomeStats?, localMusic: HomeStats?): HomeStats? {
+            if (lastFm == null) return localMusic?.takeIf { it.scrobbles > 0L }
+            if (localMusic == null || localMusic.scrobbles <= 0L) return lastFm
+            return lastFm.copy(
+                scrobbles = maxOf(lastFm.scrobbles, localMusic.scrobbles),
+                trackCount = maxOf(lastFm.trackCount, localMusic.trackCount),
+                artistCount = maxOf(lastFm.artistCount, localMusic.artistCount),
+                albumCount = maxOf(lastFm.albumCount, localMusic.albumCount),
+            )
+        }
+
+        /**
+         * True when the local multi-platform music database contains more plays than Last.fm
+         * alone (e.g., after importing Spotify or YouTube Music archives), so Top Tracks,
+         * Top Artists, Top Albums, and Recent lists reflect the full imported history.
+         */
+        internal fun shouldUseUnifiedLocalCharts(lastFm: HomeStats?, localMusic: HomeStats?): Boolean =
+            localMusic != null &&
+                localMusic.scrobbles > 0L &&
+                (lastFm == null || localMusic.scrobbles > lastFm.scrobbles)
     }
 
     private val _uiState = MutableStateFlow(HomeUiState())
@@ -260,6 +288,8 @@ class HomeViewModel @Inject constructor(
     )
 
     private var cachedTopTracks: List<HomeTrack> = emptyList()
+    private var latestLastFmStats: HomeStats? = null
+    private var latestLocalMusicStats: com.lastwave.app.data.repository.LocalStatsRepository.LocalStats? = null
     private var profileLoadJob: Job? = null
     private var fallbackForcedMostPlayed: Boolean = false
 
@@ -316,20 +346,75 @@ class HomeViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            scrobbleEventDao.observeAll().collect { events ->
-                val streaks = withContext(Dispatchers.Default) {
-                    com.lastwave.app.data.scrobble.ScrobbleRulesEngine.computeStreaks(
-                        events.map { it.scrobbledAtMs },
-                    )
+            scrobbleEventDao.observeAll()
+                .conflate()
+                .collect { events ->
+                    val (musicCount, streaks, localMusic) = withContext(Dispatchers.Default) {
+                        val musicEvents = events.filter {
+                            com.lastwave.app.data.scrobble.ScrobbleMediaCategory.isMusic(it.mediaCategory)
+                        }
+                        val st = com.lastwave.app.data.scrobble.ScrobbleRulesEngine.computeStreaks(
+                            musicEvents.map { it.scrobbledAtMs },
+                        )
+                        val aggregated = if (musicEvents.isNotEmpty()) {
+                            localStatsRepository.buildFromMusicEvents(musicEvents)
+                        } else {
+                            null
+                        }
+                        Triple(musicEvents.size, st, aggregated)
+                    }
+                    latestLocalMusicStats = localMusic
+                    _uiState.update { state ->
+                        val base = state.copy(
+                            localScrobbleCount = musicCount,
+                            currentStreakDays = streaks.currentStreakDays,
+                            recentScrobbleEvents = events,
+                        )
+                        if (state.isViewingFriend || localMusic == null || localMusic.stats.scrobbles <= 0L) {
+                            return@update base
+                        }
+                        if (state.isLocalStatsMode) {
+                            val hasRecent = localMusic.recentTracks.isNotEmpty()
+                            cachedTopTracks = localMusic.topTracks
+                            base.copy(
+                                isLoading = false,
+                                stats = localMusic.stats,
+                                allTracks = if (hasRecent) localMusic.recentTracks else localMusic.topTracks,
+                                topTracksOverall = localMusic.topTracks,
+                                topTracks7Days = localMusic.topTracks7Days,
+                                topTracks30Days = localMusic.topTracks30Days,
+                                topArtists = localMusic.topArtists.take(10),
+                                topAlbums = localMusic.topAlbums.take(10),
+                            )
+                        } else {
+                            val remoteBase = latestLastFmStats ?: state.stats
+                            val unifiedStats = mergeUnifiedHomeStats(remoteBase, localMusic.stats)
+                            if (shouldUseUnifiedLocalCharts(remoteBase, localMusic.stats)) {
+                                cachedTopTracks = localMusic.topTracks
+                                val mergedRecent = (localMusic.recentTracks + state.allTracks)
+                                    .distinctBy { it.key to (it.timestampMillis?.div(60_000L)) }
+                                    .sortedByDescending { it.timestampMillis ?: 0L }
+                                    .take(HOME_TRACK_HISTORY_CAP)
+                                base.copy(
+                                    stats = unifiedStats,
+                                    allTracks = mergedRecent.ifEmpty { state.allTracks },
+                                    topTracksOverall = localMusic.topTracks.ifEmpty { state.topTracksOverall },
+                                    topTracks7Days = localMusic.topTracks7Days.ifEmpty { state.topTracks7Days },
+                                    topTracks30Days = localMusic.topTracks30Days.ifEmpty { state.topTracks30Days },
+                                    topArtists = localMusic.topArtists.take(10).ifEmpty { state.topArtists },
+                                    topAlbums = localMusic.topAlbums.take(10).ifEmpty { state.topAlbums },
+                                )
+                            } else {
+                                base.copy(stats = unifiedStats)
+                            }
+                        }
+                    }
+                    if (!_uiState.value.isViewingFriend && localMusic != null &&
+                        (_uiState.value.isLocalStatsMode || shouldUseUnifiedLocalCharts(latestLastFmStats, localMusic.stats))
+                    ) {
+                        enrichArtistArtworks(localMusic.topArtists.take(10))
+                    }
                 }
-                _uiState.update {
-                    it.copy(
-                        localScrobbleCount = events.size,
-                        currentStreakDays = streaks.currentStreakDays,
-                        recentScrobbleEvents = events,
-                    )
-                }
-            }
         }
         viewModelScope.launch {
             scrobbleSyncEngine.pendingSyncCount.collect { pending ->
@@ -496,9 +581,23 @@ class HomeViewModel @Inject constructor(
         data: HomeInitialData,
         connected: Boolean,
     ) {
-        cachedTopTracks = data.topTracks
         val isFriend = username.isNotBlank() && username != _uiState.value.username
-        val (lastFmNowPlaying, merged) = mergeRecentWithTop(data.recent.nowPlaying, data.recent.tracks, data.topTracks)
+        if (!isFriend) {
+            latestLastFmStats = data.stats
+        }
+        val localMusic = if (isFriend) null else latestLocalMusicStats
+        val useUnifiedLocal = !isFriend && shouldUseUnifiedLocalCharts(data.stats, localMusic?.stats)
+        val effectiveStats = if (isFriend) data.stats else (mergeUnifiedHomeStats(data.stats, localMusic?.stats) ?: data.stats)
+        cachedTopTracks = if (useUnifiedLocal && !localMusic?.topTracks.isNullOrEmpty()) localMusic!!.topTracks else data.topTracks
+        val (lastFmNowPlaying, merged) = mergeRecentWithTop(data.recent.nowPlaying, data.recent.tracks, cachedTopTracks)
+        val finalTracks = if (useUnifiedLocal && localMusic != null && localMusic.recentTracks.isNotEmpty()) {
+            (localMusic.recentTracks + merged)
+                .distinctBy { it.key to (it.timestampMillis?.div(60_000L)) }
+                .sortedByDescending { it.timestampMillis ?: 0L }
+                .take(HOME_TRACK_HISTORY_CAP)
+        } else {
+            merged
+        }
         // Own profile strictly reflects live playback (Onyx or active external app) so paused/stopped tracks
         // never stay stuck as "Now Playing" from stale Last.fm cache. Friend profiles still show Last.fm status.
         val resolvedNowPlaying = if (isFriend) lastFmNowPlaying else deriveOwnNowPlaying()
@@ -510,10 +609,14 @@ class HomeViewModel @Inject constructor(
                 isLoading = false,
                 isRefreshing = false,
                 viewingUsername = username,
-                stats = data.stats,
+                stats = effectiveStats,
                 nowPlaying = resolvedNowPlaying,
-                allTracks = merged,
-                topTracksOverall = data.topTracks,
+                allTracks = finalTracks,
+                topTracksOverall = cachedTopTracks,
+                topTracks7Days = if (useUnifiedLocal && localMusic != null) localMusic.topTracks7Days else state.topTracks7Days,
+                topTracks30Days = if (useUnifiedLocal && localMusic != null) localMusic.topTracks30Days else state.topTracks30Days,
+                topArtists = if (useUnifiedLocal && localMusic != null) localMusic.topArtists.take(10) else state.topArtists,
+                topAlbums = if (useUnifiedLocal && localMusic != null) localMusic.topAlbums.take(10) else state.topAlbums,
                 page = data.recent.page,
                 totalPages = data.recent.totalPages,
                 sortMode = if (resetFallbackSort && state.sortMode == HomeSortMode.MOST_PLAYED) {
@@ -526,8 +629,13 @@ class HomeViewModel @Inject constructor(
                 error = null,
             )
         }
-        preloadPeriodTracks()
-        preloadTopMeta(username)
+        if (useUnifiedLocal && localMusic != null) {
+            preloadLocalTags()
+            enrichArtistArtworks(localMusic.topArtists.take(10))
+        } else {
+            preloadPeriodTracks()
+            preloadTopMeta(username)
+        }
     }
 
     /**
@@ -707,22 +815,43 @@ class HomeViewModel @Inject constructor(
                         val resolvedNp = if (_uiState.value.isViewingFriend) lastFmNp else deriveOwnNowPlaying()
                         notifyNowPlayingArtwork(resolvedNp)
                         val freshStats = statsResult.getOrNull()
+                        if (!_uiState.value.isViewingFriend && freshStats != null) {
+                            latestLastFmStats = freshStats
+                        }
+                        val localMusic = if (_uiState.value.isViewingFriend) null else latestLocalMusicStats
+                        val useUnifiedLocal = !_uiState.value.isViewingFriend &&
+                            shouldUseUnifiedLocalCharts(freshStats ?: latestLastFmStats, localMusic?.stats)
+                        val finalMerged = if (useUnifiedLocal && localMusic != null && localMusic.recentTracks.isNotEmpty()) {
+                            (localMusic.recentTracks + merged)
+                                .distinctBy { it.key to (it.timestampMillis?.div(60_000L)) }
+                                .sortedByDescending { it.timestampMillis ?: 0L }
+                                .take(HOME_TRACK_HISTORY_CAP)
+                        } else {
+                            merged
+                        }
                         _uiState.update { state ->
-                            val baseStats = freshStats ?: state.stats
-                            val resolvedStats = if (baseStats != null && baseStats.scrobbles <= 0L && page.totalScrobbles > 0L) {
+                            val baseStats = freshStats ?: latestLastFmStats ?: state.stats
+                            val resolvedRemote = if (baseStats != null && baseStats.scrobbles <= 0L && page.totalScrobbles > 0L) {
                                 baseStats.copy(scrobbles = page.totalScrobbles)
                             } else baseStats
+                            val resolvedStats = if (state.isViewingFriend) {
+                                resolvedRemote
+                            } else {
+                                mergeUnifiedHomeStats(resolvedRemote, localMusic?.stats) ?: resolvedRemote
+                            }
                             state.copy(
                                 isRefreshing = false,
                                 stats = resolvedStats,
                                 nowPlaying = resolvedNp,
-                                allTracks = merged,
+                                allTracks = finalMerged,
                                 page = page.page,
                                 totalPages = page.totalPages,
                                 error = null,
                             )
                         }
-                        preloadPeriodTracks()
+                        if (!useUnifiedLocal) {
+                            preloadPeriodTracks()
+                        }
                     },
                     onFailure = { e -> _uiState.update { it.copy(isRefreshing = false, error = e.message) } },
                 )
@@ -773,7 +902,9 @@ class HomeViewModel @Inject constructor(
             HomeSortMode.LAST_7_DAYS -> "7day"
             HomeSortMode.LAST_30_DAYS -> "1month"
         }
-        if (!_uiState.value.isLocalStatsMode) {
+        val useUnifiedLocal = !_uiState.value.isViewingFriend &&
+            shouldUseUnifiedLocalCharts(latestLastFmStats, latestLocalMusicStats?.stats)
+        if (!_uiState.value.isLocalStatsMode && !useUnifiedLocal) {
             preloadTopMeta(target, period)
         }
         
@@ -965,16 +1096,24 @@ class HomeViewModel @Inject constructor(
                     }
                 }
                 homeRepository.fetchStats(username = target, forceRefresh = true).onSuccess { freshStats ->
+                    if (!_uiState.value.isViewingFriend) {
+                        latestLastFmStats = freshStats
+                    }
                     _uiState.update { state ->
                         val finalScrobbles = when {
                             freshStats.scrobbles > 0L -> freshStats.scrobbles
                             recentTotalScrobbles > 0L -> recentTotalScrobbles
-                            (state.stats?.scrobbles ?: 0L) > 0L -> state.stats!!.scrobbles
+                            (latestLastFmStats?.scrobbles ?: 0L) > 0L -> latestLastFmStats!!.scrobbles
                             else -> 0L
                         }
-                        val resolved = if (freshStats.scrobbles <= 0L && finalScrobbles > 0L) {
+                        val resolvedRemote = if (freshStats.scrobbles <= 0L && finalScrobbles > 0L) {
                             freshStats.copy(scrobbles = finalScrobbles)
                         } else freshStats
+                        val resolved = if (state.isViewingFriend) {
+                            resolvedRemote
+                        } else {
+                            mergeUnifiedHomeStats(resolvedRemote, latestLocalMusicStats?.stats) ?: resolvedRemote
+                        }
                         state.copy(stats = resolved)
                     }
                 }

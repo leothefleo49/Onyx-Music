@@ -79,7 +79,7 @@ object AudioSignature {
         }
         val rms = kotlin.math.sqrt(sumSq / pcm.size)
         val targetRms = 6500.0 // ~0.20 full-scale — ideal for spectral peak SNR
-        val gain = if (rms > 25.0) (targetRms / rms).coerceIn(0.35, 18.0) else 1.0
+        val gain = if (rms > 15.0) (targetRms / rms).coerceIn(0.35, 24.0) else 1.0
         val out = ShortArray(pcm.size)
         for (i in filtered.indices) {
             val scaled = (filtered[i] * gain).toInt()
@@ -118,7 +118,7 @@ object AudioSignature {
         }
         val rms = kotlin.math.sqrt(sumSq / pcm.size)
         val targetRms = 7000.0
-        val gain = if (rms > 2.0) (targetRms / rms).coerceIn(0.35, 36.0) else 1.0
+        val gain = if (rms > 1.0) (targetRms / rms).coerceIn(0.35, 48.0) else 1.0
         val out = ShortArray(pcm.size)
         for (i in filtered.indices) {
             val scaled = (filtered[i] * gain).toInt()

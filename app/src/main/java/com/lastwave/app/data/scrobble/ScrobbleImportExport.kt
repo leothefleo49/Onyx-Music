@@ -216,6 +216,8 @@ object ScrobbleImportExport {
                                 acc.add(entryKind, parsed)
                             }
                         }
+                    }.onFailure { err ->
+                        android.util.Log.w("ScrobbleImport", "Failed reading ZIP entry '$name': ${err.message}", err)
                     }
                 }
             }
@@ -269,6 +271,8 @@ object ScrobbleImportExport {
                     if (parsed != null && parsed.events.isNotEmpty()) {
                         acc.add(entryKind, parsed)
                     }
+                }.onFailure { err ->
+                    android.util.Log.w("ScrobbleImport", "Failed streaming ZIP entry '$name': ${err.message}", err)
                 }
             }
         }
@@ -563,19 +567,20 @@ object ScrobbleImportExport {
             return ZipEntryKind.SKIP
         }
 
-        // Spotify Extended Streaming History (exact allowlist)
-        if ((baseName.startsWith("streaming_history_audio") ||
-                baseName.startsWith("streaming_history_video") ||
-                baseName.startsWith("endsong")) &&
+        // Spotify Extended Streaming History (exact allowlist, handles spaces/underscores/hyphens)
+        val compactBase = baseName.replace(' ', '_').replace('-', '_')
+        if ((compactBase.startsWith("streaming_history_audio") ||
+                compactBase.startsWith("streaming_history_video") ||
+                compactBase.startsWith("endsong")) &&
             baseName.endsWith(".json")
         ) {
             return ZipEntryKind.SPOTIFY_EXTENDED
         }
 
         // Spotify Account Data Streaming History (exact allowlist)
-        if ((baseName.startsWith("streaminghistory_music") ||
-                baseName.startsWith("streaminghistory_podcast") ||
-                baseName.startsWith("streaminghistory")) &&
+        if ((compactBase.startsWith("streaminghistory_music") ||
+                compactBase.startsWith("streaminghistory_podcast") ||
+                compactBase.startsWith("streaminghistory")) &&
             baseName.endsWith(".json")
         ) {
             return ZipEntryKind.SPOTIFY_ACCOUNT
@@ -593,14 +598,15 @@ object ScrobbleImportExport {
         // Google Takeout full archive: allowlist ONLY YouTube / YouTube Music watch & music history!
         if (lowerPath.startsWith("takeout/") || lowerPath.contains("/takeout/")) {
             val isYouTubeFolder = lowerPath.contains("youtube")
-            if (!isYouTubeFolder) return ZipEntryKind.SKIP
-            val isHistoryFile = baseName == "watch-history.json" ||
+            val isKnownWatchFile = baseName == "watch-history.json" ||
                 baseName == "music-history.json" ||
-                baseName == "myactivity.json" ||
                 baseName == "watch-history.html" ||
-                baseName == "music-history.html" ||
+                baseName == "music-history.html"
+            if (!isYouTubeFolder && !isKnownWatchFile) return ZipEntryKind.SKIP
+            val isHistoryFile = isKnownWatchFile ||
+                baseName == "myactivity.json" ||
                 baseName == "myactivity.html" ||
-                (lowerPath.contains("/history/") && (baseName.endsWith(".json") || baseName.endsWith(".html")))
+                (lowerPath.contains("/history/") && (baseName.endsWith(".json") || baseName.endsWith(".html") || baseName.endsWith(".htm")))
             if (!isHistoryFile) return ZipEntryKind.SKIP
             return if (baseName.endsWith(".html") || baseName.endsWith(".htm")) {
                 ZipEntryKind.YOUTUBE_HTML
@@ -609,11 +615,11 @@ object ScrobbleImportExport {
             }
         }
 
-        // Standalone YouTube Takeout HTML/JSON files inside a custom ZIP
+        // Standalone YouTube Takeout HTML/JSON files inside a custom ZIP (always stream to avoid OOM!)
         if (baseName == "watch-history.html" || baseName == "music-history.html" || baseName == "myactivity.html") {
             return ZipEntryKind.YOUTUBE_HTML
         }
-        if (baseName == "watch-history.json" || baseName == "music-history.json") {
+        if (baseName == "watch-history.json" || baseName == "music-history.json" || baseName == "myactivity.json") {
             return ZipEntryKind.YOUTUBE_JSON
         }
 
@@ -705,38 +711,42 @@ object ScrobbleImportExport {
                 }
             }
             is JsonArray -> {
-                val sample = element.firstOrNull { it is JsonObject } as? JsonObject
-                    ?: return ImportResult(emptyList(), "Empty JSON Array", 0)
+                val samples = element.asSequence().filterIsInstance<JsonObject>().take(15).toList()
+                if (samples.isEmpty()) return ImportResult(emptyList(), "Empty JSON Array", 0)
                 when {
-                    sample.containsKey("master_metadata_track_name") || sample.containsKey("ms_played") ->
+                    samples.any { it.containsKey("master_metadata_track_name") || it.containsKey("ms_played") } ->
                         parseSpotifyExtendedHistory(element)
-                    sample.containsKey("endTime") && (sample.containsKey("trackName") || sample.containsKey("episodeName")) ->
+                    samples.any { it.containsKey("endTime") && (it.containsKey("trackName") || it.containsKey("episodeName")) } ->
                         parseSpotifyAccountHistory(element)
-                    sample.containsKey("header") && sample.containsKey("title") && sample.containsKey("time") ->
+                    samples.any { it.containsKey("header") && it.containsKey("title") && it.containsKey("time") } ->
                         parseYouTubeTakeoutHistory(element)
-                    sample.containsKey("track_metadata") && sample.containsKey("listened_at") ->
+                    samples.any { it.containsKey("track_metadata") && it.containsKey("listened_at") } ->
                         parseListenBrainzArray(element)
-                    sample.containsKey("track") && sample["track"] is JsonObject &&
-                        (sample.containsKey("played_at") || sample.containsKey("playedAt") || sample.containsKey("created_at") || sample.containsKey("endTime")) -> {
-                        val inner = sample["track"]!!.jsonObject
-                        if (inner.containsKey("user") || inner.containsKey("permalink_url") || sample.containsKey("created_at")) {
+                    samples.any {
+                        it.containsKey("track") && it["track"] is JsonObject &&
+                            (it.containsKey("played_at") || it.containsKey("playedAt") || it.containsKey("created_at") || it.containsKey("endTime"))
+                    } -> {
+                        val inner = samples.first { it["track"] is JsonObject }["track"]!!.jsonObject
+                        val holder = samples.first { it["track"] is JsonObject }
+                        if (inner.containsKey("user") || inner.containsKey("permalink_url") || holder.containsKey("created_at")) {
                             parseSoundCloudArray(element)
                         } else {
                             parseStatsFmArray(element)
                         }
                     }
-                    sample.containsKey("played_at") || sample.containsKey("permalink_url") ||
-                        (sample.containsKey("user") && sample["user"] is JsonObject) ->
+                    samples.any { it.containsKey("played_at") || it.containsKey("permalink_url") || (it.containsKey("user") && it["user"] is JsonObject) } ->
                         parseSoundCloudArray(element)
-                    sample.containsKey("playedAt") || (sample.containsKey("msPlayed") && sample.containsKey("trackId")) ->
+                    samples.any { it.containsKey("playedAt") || (it.containsKey("msPlayed") && it.containsKey("trackId")) } ->
                         parseStatsFmArray(element)
-                    sample.containsKey("scrobbledAtMs") ->
+                    samples.any { it.containsKey("scrobbledAtMs") } ->
                         parseOnyxEvents(element)
-                    sample.containsKey("time") && (sample.containsKey("artist") || sample.containsKey("track")) && !sample.containsKey("header") ->
+                    samples.any { it.containsKey("time") && (it.containsKey("artist") || it.containsKey("track")) && !it.containsKey("header") } ->
                         parsePanoArray(element)
-                    sample.containsKey("artist") &&
-                        (sample.containsKey("name") || sample.containsKey("track")) &&
-                        (sample.containsKey("date") || sample.containsKey("uts") || sample.containsKey("timestamp")) ->
+                    samples.any {
+                        it.containsKey("artist") &&
+                            (it.containsKey("name") || it.containsKey("track")) &&
+                            (it.containsKey("date") || it.containsKey("uts") || it.containsKey("timestamp"))
+                    } ->
                         parseLastFmArray(element)
                     else -> ImportResult(emptyList(), "Unsupported JSON Array", 0)
                 }
@@ -943,9 +953,13 @@ object ScrobbleImportExport {
                 .orEmpty()
             val titleUrl = obj.str("titleUrl")
             val isShort = titleUrl.contains("/shorts/", ignoreCase = true)
+            val productsHasYtMusic = (obj["products"] as? JsonArray)?.any {
+                (it as? JsonPrimitive)?.contentOrNull?.contains("YouTube Music", ignoreCase = true) == true
+            } == true
             val isYtMusic = !isShort && (
                 header.contains("YouTube Music", ignoreCase = true) ||
-                    titleUrl.contains("music.youtube.com", ignoreCase = true)
+                    titleUrl.contains("music.youtube.com", ignoreCase = true) ||
+                    productsHasYtMusic
                 )
 
             val (parsedArtist, parsedTitle) = splitYouTubeTitleAndArtist(
@@ -1538,11 +1552,24 @@ object ScrobbleImportExport {
                 href.contains("music.youtube.com", ignoreCase = true) ||
                     cell.parent()?.text()?.contains("YouTube Music", ignoreCase = true) == true
                 )
-            // Extract date line (last text node inside content-cell)
-            val textLines = cell.ownText().split("\n").map { it.trim() }.filter { it.isNotBlank() }
-            val dateCandidate = cell.textNodes().lastOrNull()?.text()?.trim()
-                ?: textLines.lastOrNull().orEmpty()
-            val tsMs = parseTakeoutHtmlDate(dateCandidate) ?: run { skipped++; continue }
+            // Extract date line robustly: scan all non-blank text nodes in reverse so trailing
+            // whitespace/newlines or secondary notes before </div> never drop 100% of Takeout HTML rows!
+            val tsMs = cell.textNodes()
+                .asReversed()
+                .asSequence()
+                .map { it.text().trim() }
+                .filter { it.isNotBlank() }
+                .mapNotNull(::parseTakeoutHtmlDate)
+                .firstOrNull()
+                ?: cell.ownText()
+                    .split('\n')
+                    .asReversed()
+                    .asSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .mapNotNull(::parseTakeoutHtmlDate)
+                    .firstOrNull()
+                ?: run { skipped++; continue }
 
             val (parsedArtist, parsedTitle) = splitYouTubeTitleAndArtist(
                 rawTitle = rawTitle,
@@ -1592,24 +1619,30 @@ object ScrobbleImportExport {
         val clean = raw.trim()
             .replace("\u202F", " ")
             .replace("\u00A0", " ")
+            .replace(Regex("\\s+"), " ")
         if (clean.isBlank()) return null
         val patterns = listOf(
             "MMM d, yyyy, h:mm:ss a z",
             "MMM d, yyyy, h:mm:ss a",
             "MMM d, yyyy, HH:mm:ss z",
+            "MMM d, yyyy, HH:mm:ss",
             "d MMM yyyy, HH:mm:ss z",
             "d MMM yyyy, HH:mm:ss",
+            "d MMM yyyy, h:mm:ss a z",
+            "d MMM yyyy, h:mm:ss a",
             "yyyy-MM-dd HH:mm:ss",
         )
         for (p in patterns) {
             val ts = runCatching { SimpleDateFormat(p, Locale.US).parse(clean)?.time }.getOrNull()
             if (ts != null) return ts
         }
-        // Strip trailing timezone token like "MST"/"PDT"/"GMT+02:00" as fallback
-        val withoutTz = clean.replace(Regex("""\s+[A-Z]{2,5}([+-]\d{1,2}:?\d{2})?$"""), "").trim()
-        for (p in listOf("MMM d, yyyy, h:mm:ss a", "MMM d, yyyy, HH:mm:ss", "d MMM yyyy, HH:mm:ss")) {
-            val ts = runCatching { SimpleDateFormat(p, Locale.US).parse(withoutTz)?.time }.getOrNull()
-            if (ts != null) return ts
+        // Strip trailing timezone token like "MST"/"PDT"/"UTC"/"GMT+02:00"/"GMT-7" as fallback
+        val withoutTz = clean.replace(Regex("""\s+(GMT|UTC)?[A-Z]{0,5}([+-]\d{1,2}:?\d{0,2})?$"""), "").trim()
+        if (withoutTz.isNotBlank() && withoutTz != clean) {
+            for (p in listOf("MMM d, yyyy, h:mm:ss a", "MMM d, yyyy, HH:mm:ss", "d MMM yyyy, HH:mm:ss", "d MMM yyyy, h:mm:ss a")) {
+                val ts = runCatching { SimpleDateFormat(p, Locale.US).parse(withoutTz)?.time }.getOrNull()
+                if (ts != null) return ts
+            }
         }
         return parseIsoTimestampMs(clean)
     }

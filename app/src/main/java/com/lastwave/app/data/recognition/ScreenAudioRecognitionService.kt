@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaMetadata
@@ -47,6 +48,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -110,9 +112,33 @@ class ScreenAudioRecognitionService : Service() {
                     return START_NOT_STICKY
                 }
 
-                // Android 14/15 requirement: MUST enter foreground with MEDIA_PROJECTION type
-                // BEFORE calling MediaProjectionManager.getMediaProjection().
+                // Android 14-17 requirement:
+                // 1) MUST enter foreground with MEDIA_PROJECTION BEFORE getMediaProjection().
+                // 2) MUST ALSO include FOREGROUND_SERVICE_TYPE_MICROPHONE when RECORD_AUDIO is
+                //    granted; otherwise Android 14+ silently zeros AudioRecord frames the moment
+                //    the user switches out of Onyx to TikTok/YouTube/Reels!
+                val hasRecordAudio = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                val preferredFgsType = when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasRecordAudio ->
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    else -> 0
+                }
                 val fgStarted = runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        ONGOING_NOTIFICATION_ID,
+                        buildOngoingNotification("Listening to screen & Bluetooth audio…", "Switch to any app playing music"),
+                        preferredFgsType,
+                    )
+                    true
+                }.recoverCatching { firstErr ->
+                    Log.w(TAG, "Combined FGS type ($preferredFgsType) rejected; retrying mediaProjection-only", firstErr)
                     ServiceCompat.startForeground(
                         this,
                         ONGOING_NOTIFICATION_ID,
@@ -220,9 +246,20 @@ class ScreenAudioRecognitionService : Service() {
         data class Failed(val reason: String) : CaptureOutcome
     }
 
+    private data class CaptureFormat(
+        val sampleRate: Int,
+        val channelCount: Int,
+    ) {
+        val channelMask: Int
+            get() = if (channelCount == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
+    }
+
     @RequiresApi(Build.VERSION_CODES.Q)
     @SuppressLint("MissingPermission")
     private suspend fun runInternalAudioCapture(projection: MediaProjection): CaptureOutcome = coroutineScope {
+        // Pre-warm DNS + TLS socket to Shazam while waiting for/recording the first 1.6s of audio.
+        recognitionClient.warmConnection()
+
         val config = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -230,7 +267,8 @@ class ScreenAudioRecognitionService : Service() {
             .excludeUid(Process.myUid())
             .build()
 
-        val (record, sampleRate) = openCaptureRecord(config)
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val initialOpened = openCaptureRecordFrom(config, startIndex = 0)
             ?: return@coroutineScope CaptureOutcome.Failed("Device could not open internal audio capture.")
 
         val sessionUuid = UUID.randomUUID().toString()
@@ -246,25 +284,41 @@ class ScreenAudioRecognitionService : Service() {
         var lastError: Throwable? = null
 
         val readerJob = launch(Dispatchers.IO) {
-            val readBuf = ShortArray(2048)
+            var currentRecord = initialOpened.first
+            var currentFormat = initialOpened.second
+            var currentFormatIdx = initialOpened.third
+            var readBuf = ShortArray(if (currentFormat.channelCount == 2) 4096 else 2048)
             val waitDeadlineMs = System.currentTimeMillis() + WAIT_FOR_AUDIO_MS
+            var musicActiveSilentSinceMs = 0L
             try {
-                record.startRecording()
-                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                Log.i(TAG, "Opened screen audio capture: ${currentFormat.sampleRate}Hz ${currentFormat.channelCount}ch")
+                currentRecord.startRecording()
+                if (currentRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                     outcomeChannel.trySend(CaptureOutcome.Failed("Internal audio recorder did not start."))
                     return@launch
                 }
                 while (isActive && !matched.get() && filled < MAX_CAPTURE_SAMPLES) {
-                    val count = record.read(readBuf, 0, readBuf.size)
-                    if (count <= 0) {
-                        if (!audioStarted && System.currentTimeMillis() > waitDeadlineMs) break
+                    val count = currentRecord.read(readBuf, 0, readBuf.size, AudioRecord.READ_NON_BLOCKING)
+                    if (count < 0) {
+                        Log.w(TAG, "AudioRecord.read failed ($count) on ${currentFormat.sampleRate}Hz ${currentFormat.channelCount}ch")
+                        break
+                    }
+                    if (count == 0) {
+                        val now = System.currentTimeMillis()
+                        if (!audioStarted && now > waitDeadlineMs) break
+                        delay(15L)
                         continue
                     }
-                    val rawChunk = readBuf.copyOf(count)
-                    val chunk16k = if (sampleRate != AudioSignature.SAMPLE_RATE) {
-                        PcmResampler.resample(rawChunk, sampleRate, AudioSignature.SAMPLE_RATE)
+                    val monoRaw = if (currentFormat.channelCount == 2) {
+                        PcmResampler.stereoToMono(readBuf, count)
                     } else {
-                        rawChunk
+                        readBuf.copyOf(count)
+                    }
+                    if (monoRaw.isEmpty()) continue
+                    val chunk16k = if (currentFormat.sampleRate != AudioSignature.SAMPLE_RATE) {
+                        PcmResampler.resample(monoRaw, currentFormat.sampleRate, AudioSignature.SAMPLE_RATE)
+                    } else {
+                        monoRaw
                     }
                     var chunkPeak = 0
                     for (sample in chunk16k) {
@@ -272,14 +326,48 @@ class ScreenAudioRecognitionService : Service() {
                         if (a > chunkPeak) chunkPeak = a
                     }
                     if (chunkPeak > maxPeakSeen) maxPeakSeen = chunkPeak
-                    val level = (chunkPeak / 14_000f).coerceIn(0f, 1f)
+                    val level = (chunkPeak / 12_000f).coerceIn(0f, 1f)
 
                     if (!audioStarted) {
                         if (chunkPeak < DIGITAL_PEAK_FLOOR) {
-                            if (System.currentTimeMillis() > waitDeadlineMs) break
+                            val now = System.currentTimeMillis()
+                            if (now > waitDeadlineMs) break
+                            // If system audio IS actively playing yet this HAL format is producing
+                            // pure zeros for > 2.2s, cycle to the next mixer format (e.g. 48k stereo -> 44.1k stereo -> 48k mono).
+                            val systemPlaying = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
+                            if (systemPlaying) {
+                                if (musicActiveSilentSinceMs == 0L) {
+                                    musicActiveSilentSinceMs = now
+                                } else if (now - musicActiveSilentSinceMs >= FORMAT_SILENCE_FALLBACK_MS) {
+                                    musicActiveSilentSinceMs = 0L
+                                    val nextCandidate = openCaptureRecordFrom(config, startIndex = currentFormatIdx + 1)
+                                    if (nextCandidate != null) {
+                                        Log.i(
+                                            TAG,
+                                            "Format ${currentFormat.sampleRate}Hz/${currentFormat.channelCount}ch returned silence while music active -> switching to ${nextCandidate.second.sampleRate}Hz/${nextCandidate.second.channelCount}ch",
+                                        )
+                                        runCatching { currentRecord.stop() }
+                                        runCatching { currentRecord.release() }
+                                        currentRecord = nextCandidate.first
+                                        currentFormat = nextCandidate.second
+                                        currentFormatIdx = nextCandidate.third
+                                        readBuf = ShortArray(if (currentFormat.channelCount == 2) 4096 else 2048)
+                                        currentRecord.startRecording()
+                                        if (currentRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) break
+                                    } else {
+                                        // Exhausted all formats while system audio is active: app likely set
+                                        // ALLOW_CAPTURE_BY_NONE — bail quickly to MediaSession metadata fallback!
+                                        Log.i(TAG, "All AudioPlaybackCapture formats returned silence while music active; falling back to MediaSession")
+                                        break
+                                    }
+                                }
+                            } else {
+                                musicActiveSilentSinceMs = 0L
+                            }
                             continue
                         }
                         audioStarted = true
+                        Log.i(TAG, "Screen audio detected (peak=$chunkPeak on ${currentFormat.sampleRate}Hz/${currentFormat.channelCount}ch)")
                         updateOngoingNotification("Matching screen audio…", "Analyzing internal audio stream")
                     }
 
@@ -306,7 +394,8 @@ class ScreenAudioRecognitionService : Service() {
                                 if (song != null && matched.compareAndSet(false, true)) {
                                     outcomeChannel.trySend(CaptureOutcome.Matched(song))
                                 } else if (probe.retryMs != null && probe.retryMs > 0L) {
-                                    val extra = (probe.retryMs * AudioSignature.SAMPLE_RATE / 1000L).toInt()
+                                    val cappedRetryMs = probe.retryMs.coerceAtMost(MAX_RETRY_DELAY_MS)
+                                    val extra = (cappedRetryMs * AudioSignature.SAMPLE_RATE / 1000L).toInt()
                                     earliestRetryAtSamples = maxOf(earliestRetryAtSamples, snapshot.size + extra)
                                 }
                             } catch (c: CancellationException) {
@@ -318,14 +407,14 @@ class ScreenAudioRecognitionService : Service() {
                     }
                 }
             } finally {
-                runCatching { record.stop() }
-                runCatching { record.release() }
+                runCatching { currentRecord.stop() }
+                runCatching { currentRecord.release() }
             }
         }
 
         val watcher = launch {
             readerJob.join()
-            if (!matched.get() && audioStarted && filled >= AudioSignature.SAMPLE_RATE * 2) {
+            if (!matched.get() && audioStarted && filled >= (AudioSignature.SAMPLE_RATE * 1.5).toInt()) {
                 manager.updateState(ScreenRecognitionState.Identifying("Checking full screen audio clip…"))
                 val finalSnap = ringBuffer.copyOf(filled)
                 val finalMs = finalSnap.size * 1000L / AudioSignature.SAMPLE_RATE
@@ -367,28 +456,33 @@ class ScreenAudioRecognitionService : Service() {
 
     @RequiresApi(Build.VERSION_CODES.Q)
     @SuppressLint("MissingPermission")
-    private fun openCaptureRecord(config: AudioPlaybackCaptureConfiguration): Pair<AudioRecord, Int>? {
-        for (rate in intArrayOf(AudioSignature.SAMPLE_RATE, 48_000, 44_100)) {
+    private fun openCaptureRecordFrom(
+        config: AudioPlaybackCaptureConfiguration,
+        startIndex: Int,
+    ): Triple<AudioRecord, CaptureFormat, Int>? {
+        for (idx in startIndex until CAPTURE_FORMATS.size) {
+            val candidate = CAPTURE_FORMATS[idx]
             val minBuf = AudioRecord.getMinBufferSize(
-                rate,
-                AudioFormat.CHANNEL_IN_MONO,
+                candidate.sampleRate,
+                candidate.channelMask,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
             if (minBuf <= 0) continue
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(rate)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .setSampleRate(candidate.sampleRate)
+                .setChannelMask(candidate.channelMask)
                 .build()
+            val bytesPerSec = candidate.sampleRate * candidate.channelCount * 2
             val record = runCatching {
                 AudioRecord.Builder()
                     .setAudioFormat(format)
-                    .setBufferSizeInBytes(maxOf(minBuf * 2, rate))
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, bytesPerSec / 4))
                     .setAudioPlaybackCaptureConfig(config)
                     .build()
             }.getOrNull()
             if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
-                return record to rate
+                return Triple(record, candidate, idx)
             }
             runCatching { record?.release() }
         }
@@ -566,9 +660,21 @@ class ScreenAudioRecognitionService : Service() {
         const val EXTRA_SONG_ALBUM = "song_album"
         const val EXTRA_SONG_ARTWORK = "song_artwork"
 
-        private val PROBE_CHECKPOINTS_MS = longArrayOf(2_800L, 5_000L, 7_500L, 10_500L)
+        // Prefer native Android AudioFlinger mixer formats (48 kHz / 44.1 kHz stereo) first;
+        // Samsung/Android 14-17 HALs often deliver silence if 16 kHz mono is opened first.
+        private val CAPTURE_FORMATS = listOf(
+            CaptureFormat(48_000, 2),
+            CaptureFormat(44_100, 2),
+            CaptureFormat(48_000, 1),
+            CaptureFormat(44_100, 1),
+            CaptureFormat(AudioSignature.SAMPLE_RATE, 1),
+        )
+
+        internal val PROBE_CHECKPOINTS_MS = longArrayOf(1_600L, 2_800L, 4_200L, 6_000L, 8_200L)
+        private const val MAX_RETRY_DELAY_MS = 1_200L
+        private const val FORMAT_SILENCE_FALLBACK_MS = 2_200L
         private const val WAIT_FOR_AUDIO_MS = 60_000L
-        private const val MAX_CAPTURE_SAMPLES = AudioSignature.SAMPLE_RATE * 12
-        private const val DIGITAL_PEAK_FLOOR = 8
+        private const val MAX_CAPTURE_SAMPLES = AudioSignature.SAMPLE_RATE * 10
+        private const val DIGITAL_PEAK_FLOOR = 6
     }
 }

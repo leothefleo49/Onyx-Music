@@ -5,7 +5,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.widget.Toast
@@ -117,7 +119,13 @@ fun MusicRecognitionButton(key: String) {
             Toast.makeText(context, "Screen / Bluetooth audio capture requires Android 10 or newer", Toast.LENGTH_LONG).show()
         } else {
             val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
-            val captureIntent = mpm?.createScreenCaptureIntent()
+            // Android 14+ (API 34-37) defaults 0-arg createScreenCaptureIntent() to "A single app",
+            // which silently captures zero audio from other apps! Force entire-display audio capture.
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpm?.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mpm?.createScreenCaptureIntent()
+            }
             if (captureIntent != null) {
                 runCatching { mediaProjectionLauncher.launch(captureIntent) }
                     .onFailure {
@@ -195,9 +203,18 @@ fun MusicRecognitionButton(key: String) {
     }
 
     val onTriggerListen = {
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) launchSongListening() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        val hasActiveScreenSession = isScreenRunning ||
+            screenState is com.lastwave.app.data.recognition.ScreenRecognitionState.Found ||
+            screenState is com.lastwave.app.data.recognition.ScreenRecognitionState.Listening ||
+            screenState is com.lastwave.app.data.recognition.ScreenRecognitionState.WaitingForAudio
+        if (hasActiveScreenSession) {
+            activeMode = RecognitionMode.SCREEN
+            sheetOpen = true
+        } else {
+            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (granted) launchSongListening() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     HeaderActionIcon(Icons.Filled.GraphicEq, stringResource(R.string.recognize_music)) {
@@ -395,7 +412,7 @@ private fun RecognitionSheet(
                 is RecognitionState.Listening -> {
                     LivePulsingMic(audioLevel = audioLevel)
                     Text(
-                        text = if (state.elapsedSec >= 2.8f) "Matching audio..." else stringResource(R.string.recognize_listening),
+                        text = if (state.elapsedSec >= 1.6f) "Matching audio..." else stringResource(R.string.recognize_listening),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -680,7 +697,7 @@ private fun ScreenAudioModeContent(
         is com.lastwave.app.data.recognition.ScreenRecognitionState.Listening -> {
             LivePulsingMic(audioLevel = screenState.audioLevel)
             Text(
-                text = if (screenState.elapsedSec >= 2.8f) "Matching screen audio…" else "Capturing internal audio…",
+                text = if (screenState.elapsedSec >= 1.6f) "Matching screen audio…" else "Capturing internal audio…",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )

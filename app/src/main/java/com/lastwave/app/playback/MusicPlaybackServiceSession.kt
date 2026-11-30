@@ -380,6 +380,45 @@ internal fun MusicPlaybackService.startDetector() {
         }
     }
 
+/**
+ * Resolves the authoritative [PlaybackStateCompat] code for external Bluetooth / car AVRCP
+ * displays (such as Tesla). Never emits `STATE_PLAYING` (speed > 0) unless the underlying
+ * audio engine is genuinely rendering audio — preventing head units from extrapolating a
+ * progress bar forward while the app itself is buffering, stalled, errored, or paused.
+ */
+internal fun resolveSessionPlaybackState(
+    state: MusicPlayerState,
+    engineActuallyPlaying: Boolean,
+): Int {
+    val track = state.current
+    return when {
+        track == null -> PlaybackStateCompat.STATE_NONE
+        state.error != null -> PlaybackStateCompat.STATE_PAUSED
+        state.isBuffering -> PlaybackStateCompat.STATE_BUFFERING
+        state.isPlaying && !engineActuallyPlaying -> PlaybackStateCompat.STATE_BUFFERING
+        state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
+        else -> PlaybackStateCompat.STATE_PAUSED
+    }
+}
+
+/**
+ * True when an AVRCP receiver extrapolating from the last published `(pos, elapsed, speed)`
+ * has diverged by more than [thresholdMs] from the player's actual position.
+ */
+internal fun hasAvrcpPositionDrifted(
+    lastPublishedPosMs: Long,
+    lastPublishedElapsedMs: Long,
+    lastPublishedSpeed: Float,
+    actualPosMs: Long,
+    nowElapsedMs: Long,
+    thresholdMs: Long = 1_500L,
+): Boolean {
+    if (lastPublishedElapsedMs <= 0L || lastPublishedSpeed <= 0f) return false
+    val deltaMs = (nowElapsedMs - lastPublishedElapsedMs).coerceAtLeast(0L)
+    val extrapolatedPosMs = lastPublishedPosMs + (deltaMs * lastPublishedSpeed).toLong()
+    return kotlin.math.abs(extrapolatedPosMs - actualPosMs) > thresholdMs
+}
+
 internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, force: Boolean = false) {
         val track = state.current
         // Transport-control target is cheap and must stay fresh every emission.
@@ -390,12 +429,8 @@ internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, fo
             ActiveMediaSessionHolder.controller = ownController
         }
 
-        val playbackState = when {
-            state.isBuffering -> PlaybackStateCompat.STATE_BUFFERING
-            state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
-            track != null -> PlaybackStateCompat.STATE_PAUSED
-            else -> PlaybackStateCompat.STATE_NONE
-        }
+        val engineActuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(state)
+        val playbackState = resolveSessionPlaybackState(state, engineActuallyPlaying)
         // Legacy stock-Android broadcasts KWGT/Tasker/Zooper-style widgets
         // still listen for. Sent even when the OEM media stack is broken
         // (session == null) so the fallback path keeps working.
@@ -409,6 +444,11 @@ internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, fo
         val isLiked = track != null && trackLikeController.isLiked(track)
         val rawArt = artworkBitmap?.takeIf { !it.isRecycled }
         val artContentUriStr = artworkContentUri?.toString().orEmpty()
+        val livePosMs = if (state.isPlaying && !state.isCasting) {
+            musicPlayer.currentPositionMs()
+        } else {
+            state.positionMs
+        }.coerceAtLeast(0L)
         val signature = buildString {
             append(track?.title).append('|')
             append(track?.artist).append('|')
@@ -423,7 +463,7 @@ internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, fo
             append(System.identityHashCode(rawArt)).append('|')
             append(artContentUriStr).append('|')
             append(isLiked)
-            if (!state.isPlaying) append("|pos=").append(state.positionMs)
+            if (playbackState != PlaybackStateCompat.STATE_PLAYING) append("|pos=").append(livePosMs)
         }
         if (!force && signature == systemStateSignature) return
 
@@ -521,7 +561,7 @@ internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, fo
                     }
                     .setActiveQueueItemId(state.currentIndex.toLong())
                     .setBufferedPosition(state.bufferedPositionMs)
-                    .setState(playbackState, state.positionMs, playbackSpeed)
+                    .setState(playbackState, livePosMs, playbackSpeed)
                     .build(),
             )
             session.setShuffleMode(
@@ -540,6 +580,12 @@ internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, fo
             android.util.Log.w("MusicPlaybackService", "Media session playback state publish failed", error)
         }.getOrDefault(false)
 
+        if (stateOk) {
+            lastSessionPlaybackState = playbackState
+            lastSessionPositionMs = livePosMs
+            lastSessionElapsedMs = SystemClock.elapsedRealtime()
+            lastSessionSpeed = playbackSpeed
+        }
         // Only advance the dedup signature when both IPC calls succeeded so a
         // transient binder failure retries cleanly on the next tick.
         if (metadataOk && stateOk) {

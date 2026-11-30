@@ -403,6 +403,7 @@ class PlayerViewModel @Inject constructor(
             startShuffled = queue.shuffleEnabled,
             startPositionMs = queue.positionMs,
             savedShuffleOrder = queue.shuffleOrder,
+            isQueueReplay = true,
         )
     }
 

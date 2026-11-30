@@ -1203,22 +1203,29 @@ class ScrobbleSyncEngine @Inject constructor(
                 toInsert += candidate
             }
 
-            if (updatedExisting.isNotEmpty()) {
-                updatedExisting.values.forEach { merged -> eventDao.update(merged) }
-            }
-            if (toInsert.isNotEmpty()) {
+            val updatesList = updatedExisting.values.toList()
+            if (updatesList.isNotEmpty() || toInsert.isNotEmpty()) {
                 val totalToWrite = toInsert.size
-                var written = 0
-                toInsert.chunked(300).forEach { chunk ->
-                    eventDao.insertAll(chunk)
-                    written += chunk.size
-                    if (totalToWrite >= 1_000) {
-                        onProgress?.invoke("Saving plays ($written / $totalToWrite)…")
+                val chunkSize = 2_500
+                if (updatesList.isNotEmpty() && toInsert.isEmpty()) {
+                    updatesList.chunked(chunkSize).forEach { chunk ->
+                        eventDao.commitImportChunk(updates = chunk, inserts = emptyList())
+                    }
+                } else {
+                    var written = 0
+                    val insertChunks = toInsert.chunked(chunkSize)
+                    insertChunks.forEachIndexed { idx, chunk ->
+                        val chunkUpdates = if (idx == 0) updatesList else emptyList()
+                        eventDao.commitImportChunk(updates = chunkUpdates, inserts = chunk)
+                        written += chunk.size
+                        if (totalToWrite >= 1_000) {
+                            onProgress?.invoke("Saving plays ($written / $totalToWrite)…")
+                        }
                     }
                 }
-                runCatching { scrobblerPreferences.setHistoryExplicitlyReset(false) }
-            }
-            if (toInsert.isNotEmpty() || updatedExisting.isNotEmpty()) {
+                if (toInsert.isNotEmpty()) {
+                    runCatching { scrobblerPreferences.setHistoryExplicitlyReset(false) }
+                }
                 _scrobbleEvents.tryEmit(Unit)
             }
             ScrobbleImportExport.ImportResult(

@@ -222,6 +222,12 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     internal var playbackWakeLock: PowerManager.WakeLock? = null
     internal var playbackWifiLock: WifiManager.WifiLock? = null
     internal var wakeLockReleaseJob: Job? = null
+    internal var lastSessionPlaybackState: Int = PlaybackStateCompat.STATE_NONE
+    internal var lastSessionPositionMs: Long = 0L
+    internal var lastSessionElapsedMs: Long = 0L
+    internal var lastSessionSpeed: Float = 0f
+    private var avrcpVerifyJob: Job? = null
+    private var avrcpSyncJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -257,13 +263,24 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                 setPlaybackToLocal(android.media.AudioManager.STREAM_MUSIC)
                 setCallback(object : MediaSessionCompat.Callback() {
                     override fun onPlay() {
+                        // Promote to foreground immediately on external Play (Tesla / Bluetooth AVRCP)
+                        // so Android 12-17 background limits never throttle network resolution or audio.
+                        promoteForPlayback()
                         if (musicPlayer.state.value.current == null) {
                             runCatching { musicPlayer.restoreSessionIfNeeded() }
                         }
                         runCatching { this@apply.isActive = true }
-                        musicPlayer.resume()
+                        musicPlayer.resume(fromExternalController = true)
+                        // Immediately reflect truthful state (BUFFERING/PLAYING/PAUSED) and verify
+                        // shortly after so Tesla never runs an optimistic fake progress bar.
+                        publishSystemState(musicPlayer.state.value, force = true)
+                        scheduleExternalPlayVerification()
                     }
-                    override fun onPause() = musicPlayer.pause()
+                    override fun onPause() {
+                        avrcpVerifyJob?.cancel()
+                        musicPlayer.pause()
+                        publishSystemState(musicPlayer.state.value, force = true)
+                    }
                     override fun onSkipToNext() = musicPlayer.next()
                     override fun onSkipToPrevious() = musicPlayer.previous()
                     override fun onSeekTo(pos: Long) = musicPlayer.seekTo(pos)
@@ -283,21 +300,38 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                             @Suppress("DEPRECATION")
                             mediaButtonEvent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                         }
-                        if (keyEvent != null && keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
-                            when (keyEvent.keyCode) {
+                        if (keyEvent != null) {
+                            val isHandledKey = when (keyEvent.keyCode) {
                                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                                KeyEvent.KEYCODE_HEADSETHOOK -> {
-                                    val st = musicPlayer.state.value
-                                    if (st.isPlaying || st.isBuffering) onPause() else onPlay()
-                                    return true
+                                KeyEvent.KEYCODE_HEADSETHOOK,
+                                KeyEvent.KEYCODE_MEDIA_PLAY,
+                                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                                KeyEvent.KEYCODE_MEDIA_NEXT,
+                                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                                KeyEvent.KEYCODE_MEDIA_REWIND,
+                                KeyEvent.KEYCODE_MEDIA_STOP -> true
+                                else -> false
+                            }
+                            if (isHandledKey) {
+                                if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                                    when (keyEvent.keyCode) {
+                                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                                        KeyEvent.KEYCODE_HEADSETHOOK -> {
+                                            val st = musicPlayer.state.value
+                                            if (st.isPlaying || st.isBuffering) onPause() else onPlay()
+                                        }
+                                        KeyEvent.KEYCODE_MEDIA_PLAY -> onPlay()
+                                        KeyEvent.KEYCODE_MEDIA_PAUSE -> onPause()
+                                        KeyEvent.KEYCODE_MEDIA_NEXT -> onSkipToNext()
+                                        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> onSkipToPrevious()
+                                        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> onFastForward()
+                                        KeyEvent.KEYCODE_MEDIA_REWIND -> onRewind()
+                                        KeyEvent.KEYCODE_MEDIA_STOP -> onStop()
+                                    }
                                 }
-                                KeyEvent.KEYCODE_MEDIA_PLAY -> { onPlay(); return true }
-                                KeyEvent.KEYCODE_MEDIA_PAUSE -> { onPause(); return true }
-                                KeyEvent.KEYCODE_MEDIA_NEXT -> { onSkipToNext(); return true }
-                                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { onSkipToPrevious(); return true }
-                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { onFastForward(); return true }
-                                KeyEvent.KEYCODE_MEDIA_REWIND -> { onRewind(); return true }
-                                KeyEvent.KEYCODE_MEDIA_STOP -> { onStop(); return true }
+                                // Consume BOTH ACTION_DOWN and ACTION_UP so super never double-fires on Bluetooth AVRCP.
+                                return true
                             }
                         }
                         return super.onMediaButtonEvent(mediaButtonEvent)
@@ -463,7 +497,61 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
             }
         }
         startDetector()
+        startAvrcpDriftWatcher()
         spotifySilentMirrorManager.attach(this, scope)
+    }
+
+    /**
+     * After a Bluetooth / Tesla AVRCP Play command, re-publishes authoritative MediaSession
+     * state at 600ms and 1800ms so if playback is still buffering, stalled, or paused, the
+     * car head unit immediately corrects its optimistic progress bar instead of counting up
+     * silently while the phone isn't playing.
+     */
+    private fun scheduleExternalPlayVerification() {
+        avrcpVerifyJob?.cancel()
+        avrcpVerifyJob = scope.launch {
+            delay(600L)
+            publishSystemState(musicPlayer.state.value, force = true)
+            delay(1_200L)
+            val st = musicPlayer.state.value
+            val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
+            if (st.isPlaying && !st.isBuffering && !actuallyPlaying) {
+                android.util.Log.w("MusicPlaybackService", "External Play did not reach live audio rendering — retrying resume & syncing AVRCP")
+                musicPlayer.resume(fromExternalController = true)
+            }
+            publishSystemState(musicPlayer.state.value, force = true)
+        }
+    }
+
+    /**
+     * Periodically checks whether an AVRCP head unit's extrapolated seek position has drifted
+     * from the real audio playhead (e.g., transient stall or route handoff) and forces a clean
+     * PlaybackStateCompat resync whenever drift exceeds 1.5s or playing truth disagrees.
+     */
+    private fun startAvrcpDriftWatcher() {
+        avrcpSyncJob?.cancel()
+        avrcpSyncJob = scope.launch {
+            while (isActive) {
+                delay(AVRCP_DRIFT_CHECK_INTERVAL_MS)
+                val st = musicPlayer.state.value
+                val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
+                val expectedStateCode = resolveSessionPlaybackState(st, actuallyPlaying)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val actualPos = musicPlayer.currentPositionMs()
+                val stateMismatch = expectedStateCode != lastSessionPlaybackState
+                val drifted = lastSessionPlaybackState == PlaybackStateCompat.STATE_PLAYING &&
+                    hasAvrcpPositionDrifted(
+                        lastPublishedPosMs = lastSessionPositionMs,
+                        lastPublishedElapsedMs = lastSessionElapsedMs,
+                        lastPublishedSpeed = lastSessionSpeed,
+                        actualPosMs = actualPos,
+                        nowElapsedMs = nowElapsed,
+                    )
+                if (stateMismatch || drifted) {
+                    publishSystemState(st.copy(positionMs = actualPos), force = true)
+                }
+            }
+        }
     }
 
     override fun onGetRoot(
@@ -778,6 +866,8 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         // this is the last chance to get buffered log records onto disk.
         com.lastwave.app.diagnostics.AppLog.flush()
         detectorJob?.cancel()
+        avrcpVerifyJob?.cancel()
+        avrcpSyncJob?.cancel()
         artworkJob?.cancel()
         spotifySilentMirrorManager.detach()
         WaveWidgetUpdater.setPlaybackServiceActive(false)
@@ -804,6 +894,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
 
     internal companion object {
         const val WAKELOCK_RELEASE_GRACE_MS = 10_000L
+        const val AVRCP_DRIFT_CHECK_INTERVAL_MS = 3_000L
         // Expanded RemoteViews content needs ~117dp (brand + title + artist +
         // album + 44dp controls + margins); 128dp clipped the transport row
         // whenever the album line was visible. 152dp leaves breathing room.

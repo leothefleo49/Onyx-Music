@@ -97,6 +97,26 @@ class RecognitionClient @Inject constructor(baseClient: OkHttpClient) {
         val retryMs: Long? = null,
     )
 
+    /**
+     * Pre-warms DNS + TLS HTTP/2 connection to the recognition endpoint while the
+     * first 1.6s of audio is still being captured, shaving ~300–700ms off first-probe latency.
+     */
+    fun warmConnection() {
+        val req = Request.Builder()
+            .url("https://amp.shazam.com/")
+            .header("User-Agent", USER_AGENT)
+            .head()
+            .build()
+        http.newCall(req).enqueue(
+            object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) = Unit
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    runCatching { response.close() }
+                }
+            },
+        )
+    }
+
     suspend fun recognize(signatureUri: String, sampleMs: Long): RecognizedSong =
         recognizeProbe(signatureUri, sampleMs, sessionUuid = UUID.randomUUID().toString()).song
             ?: throw RecognitionFailure.NoMatch()
@@ -202,7 +222,7 @@ class RecognitionClient @Inject constructor(baseClient: OkHttpClient) {
 
     private companion object {
         const val ENDPOINT = "https://amp.shazam.com/discovery/v5/en/US/android/-/tag"
-        const val MIN_INTERVAL_MS = 400L
+        const val MIN_INTERVAL_MS = 150L
         const val INITIAL_BACKOFF_MS = 1_500L
         const val MAX_ATTEMPTS = 2
         const val CACHE_TTL_MS = 5 * 60_000L

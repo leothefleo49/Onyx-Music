@@ -90,19 +90,30 @@ class PreviewQueueRepository @Inject constructor(
             mutex.withLock {
                 val current = _previewQueues.value.toMutableList()
                 val top = current.firstOrNull() ?: return@withLock
-                val sameQueue = top.tracks.size == snapshotTracks.size &&
-                    top.tracks.firstOrNull()?.let { it.videoId ?: (it.title + it.artist) } ==
-                    snapshotTracks.firstOrNull()?.let { it.videoId ?: (it.title + it.artist) }
+                val topFirstKey = top.tracks.firstOrNull()?.let { it.videoId ?: (it.title + it.artist) }
+                val snapFirstKey = snapshotTracks.firstOrNull()?.let { it.videoId ?: (it.title + it.artist) }
+                val sameQueue = topFirstKey != null &&
+                    topFirstKey == snapFirstKey &&
+                    (top.tracks.size == snapshotTracks.size || snapshotTracks.size > top.tracks.size)
                 if (!sameQueue) return@withLock
-                val safeIndex = index.coerceIn(0, top.tracks.lastIndex)
+                val updatedTracks = if (snapshotTracks.size > top.tracks.size) snapshotTracks else top.tracks
+                val safeIndex = index.coerceIn(0, updatedTracks.lastIndex)
                 val safePos = positionMs.coerceAtLeast(0L)
-                val safeOrder = if (shuffleEnabled && shuffleOrder.size == top.tracks.size) shuffleOrder else emptyList()
-                if (top.startIndex == safeIndex &&
+                val safeOrder = if (shuffleEnabled && shuffleOrder.size == updatedTracks.size) {
+                    shuffleOrder
+                } else if (shuffleEnabled && updatedTracks.size == top.tracks.size && top.shuffleOrder.size == updatedTracks.size) {
+                    top.shuffleOrder
+                } else {
+                    emptyList()
+                }
+                if (updatedTracks.size == top.tracks.size &&
+                    top.startIndex == safeIndex &&
                     kotlin.math.abs(top.positionMs - safePos) < 2_000L &&
                     top.shuffleEnabled == shuffleEnabled &&
                     top.shuffleOrder == safeOrder
                 ) return@withLock
                 current[0] = top.copy(
+                    tracks = updatedTracks,
                     startIndex = safeIndex,
                     positionMs = safePos,
                     shuffleEnabled = shuffleEnabled,

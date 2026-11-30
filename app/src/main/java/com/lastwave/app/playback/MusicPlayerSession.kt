@@ -197,6 +197,15 @@ internal fun MusicPlayer.restorePlaybackSession(): Boolean {
             currentIndex = restoredIndex,
             positionMs = restoredPos,
         )
+        // Seed playJournal with songs preceding the restored stopping point so pressing
+        // Previous right after app restart walks back through earlier songs in the queue.
+        synchronized(playJournal) { playJournal.clear() }
+        seedPlayJournalBeforeStart(
+            tracks = restoredQueue,
+            selectedIndex = restoredIndex,
+            shuffleEnabled = session.shuffleEnabled,
+            savedShuffleOrder = session.shuffleOrder,
+        )
         restoredQueue[restoredIndex].videoId?.takeIf(String::isNotBlank)?.let { videoId ->
             applicationScope.launch(Dispatchers.IO) { innerTube.warmPlaybackCipher(videoId) }
         }

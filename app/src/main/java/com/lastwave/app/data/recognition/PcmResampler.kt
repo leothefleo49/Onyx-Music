@@ -22,6 +22,24 @@ object PcmResampler {
 
     private val tableCache = ConcurrentHashMap<Long, FloatArray>()
 
+    /**
+     * Downmixes interleaved 16-bit stereo PCM (`L0, R0, L1, R1, ...`) to mono cleanly
+     * without 16-bit integer overflow.
+     */
+    fun stereoToMono(interleavedStereo: ShortArray, sampleCount: Int = interleavedStereo.size): ShortArray {
+        val frames = sampleCount.coerceAtMost(interleavedStereo.size) / 2
+        if (frames <= 0) return ShortArray(0)
+        val mono = ShortArray(frames)
+        var j = 0
+        for (i in 0 until frames) {
+            val l = interleavedStereo[j].toInt()
+            val r = interleavedStereo[j + 1].toInt()
+            mono[i] = ((l + r) / 2).toShort()
+            j += 2
+        }
+        return mono
+    }
+
     fun resample(input: ShortArray, inRate: Int, outRate: Int): ShortArray {
         require(inRate > 0 && outRate > 0) { "sample rates must be positive" }
         if (inRate == outRate || input.isEmpty()) return input

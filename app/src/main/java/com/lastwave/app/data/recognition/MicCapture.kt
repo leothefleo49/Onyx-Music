@@ -36,7 +36,8 @@ object MicCapture {
         onChunk: suspend (pcm16k: ShortArray, rmsLevel: Float, peakAbs: Int) -> Unit,
     ) = withContext(Dispatchers.IO) {
         val (recorder, rate, minBuffer) = openBestRecorder()
-        val chunkSamples = (rate / 10).coerceAtLeast(minBuffer / 2) // ~100ms chunks
+        // ~50ms chunks keep progressive checkpoints tight and the live level meter snappy.
+        val chunkSamples = (rate / 20).coerceAtLeast(minBuffer / 4).coerceAtLeast(256)
         val maxSamples = (rate.toLong() * maxDurationMs / 1000L).toInt()
         var totalRead = 0
         try {

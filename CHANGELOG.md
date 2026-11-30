@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.3.4] - 2026-11-30
+
+### 🛠️ Fixed
+* **Tesla / Bluetooth AVRCP Play & Audio Resume Fix:**
+  * Fixed the Tesla Bluetooth bug where pressing **Play** on the Tesla caused the car's progress bar to advance while Onyx Music stayed stuck with zero audio.
+  * `MusicPlaybackService.onPlay()` now immediately promotes to foreground before resuming (preventing Android 12–17 background throttling when the phone screen is off), consumes both `ACTION_DOWN` and `ACTION_UP` media button events cleanly, and runs an AVRCP state/drift verifier so Tesla's progress bar stays 100% locked to real audio rendering (never publishing `STATE_PLAYING` with `speed > 0` while buffering, errored, or stalled).
+  * `MusicPlayer.resume()` now handles external Bluetooth/car Play cleanly (bypassing silent zero-volume blocks on Bluetooth A2DP, requesting AudioFocus synchronously before `player.play()`, clearing stale unplugged USB DAC routes, re-resolving remote streams paused past expiry windows, and re-anchoring `AudioTrack` via a clean same-position seek whenever the audio output route changed while paused).
+* **Replay Queue Back Arrow Fix (Navigate Back Through Earlier Songs in Any Replayed Queue):**
+  * Fixed replaying a saved/recent queue (or resuming after an app restart / Undo Queue Switch) where pressing the **Back / Previous** arrow refused to step back to songs that were already played before the stopping point.
+  * `MusicPlayer` now seeds `PlayJournal` with every track preceding the stopping point in exact chronological play order (both shuffled and linear), falls back through ExoPlayer's active shuffle order before restarting at `0:00`, uses `settleSeekPosition()` so fast double-tap Previous works immediately after `seekTo(0)`, and flushes the latest stopping point + shuffle order into `PreviewQueueRepository` on pause and queue growth.
+* **Screen & Bluetooth Audio Song Detector Overhaul + Faster Microphone Song Detection:**
+  * Fixed every root cause that caused Screen / Bluetooth audio recognition (`AudioPlaybackCapture`) to capture silence on Android 14–17 / Samsung One UI:
+    * Added `FOREGROUND_SERVICE_MICROPHONE` alongside `FOREGROUND_SERVICE_MEDIA_PROJECTION` on `ScreenAudioRecognitionService` so Android 14–17 stops muting `AudioRecord` to all-zeros the instant you switch to TikTok, Reels, Shorts, or YouTube.
+    * Passed `MediaProjectionConfig.createConfigForDefaultDisplay()` on Android 14+ so the system capture prompt grants full-screen audio instead of defaulting to a single app.
+    * Switched capture format priority to native AudioFlinger **48 kHz stereo → 44.1 kHz stereo → 48 kHz mono → 44.1 kHz mono → 16 kHz mono** with live stereo-to-mono downmixing (`PcmResampler.stereoToMono`), non-blocking reads, automatic format cycling if the HAL returns silence while system music is active, and fast MediaSession fallback for DRM-blocked apps.
+    * Reopening the recognition button while Screen/BT detection is active or just found a track now opens straight to the **Screen / BT** tab.
+  * Sped up both Microphone and Screen song detection: pre-warms TLS/DNS to Shazam the instant listening starts (`RecognitionClient.warmConnection()`), switches mic streaming to 50 ms chunks, tightens `MIN_INTERVAL_MS` (`400 ms → 150 ms`), fires the first Shazam probe at **1.6s** (with overlapping probes at `1.6s, 2.8s, 4.2s, 6.0s, 8.2s`), and caps server `retryMs` delays.
+* **YouTube, YouTube Music & Spotify Full Data Imports Now Immediately Update Scrobble Count & Statistics:**
+  * Fixed Google Takeout `watch-history.html` parsing where trailing whitespace/newlines before `</div>` caused `textNodes().lastOrNull()` to return blank and skip 100% of Takeout HTML rows; added reverse non-blank date scanning, broader timezone parsing (`MST`, `GMT-07:00`, `\u202F`), `products: ["YouTube Music"]` detection, standalone `MyActivity.json` streaming support, and multi-object JSON array detection.
+  * Wrapped large batch Room imports in atomic 2,500-row `@Transaction` commits (`commitImportChunk`) with `.conflate()` flow observation, queued sequential file imports instead of cancelling an in-progress import when picking another file, and added streaming fallback if seekable ZIP returns 0 items.
+  * Updated `HomeViewModel` so the main Home / Stats **Scrobbles, Tracks, Artists, Albums** card and charts (**Most Played, 7 Days, 30 Days, Top Artists, Top Albums, Recent**) immediately merge and display unified multi-platform music totals (Spotify + YouTube Music + Last.fm + Onyx) even when signed into Last.fm, while keeping non-music YouTube videos strictly separated in the **Videos** tab.
+
 ## [1.3.3] - 2026-11-29
 
 ### 🛠️ Fixed (Updater Overhaul — Reliable Manual Updates & True Background Auto-Updates)

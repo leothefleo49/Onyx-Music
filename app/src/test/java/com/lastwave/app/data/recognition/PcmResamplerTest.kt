@@ -37,4 +37,27 @@ class PcmResamplerTest {
         val input = tone(440.0, 16_000, 1)
         assertThat(PcmResampler.resample(input, 16_000, 16_000)).isSameInstanceAs(input)
     }
+
+    @Test
+    fun stereoToMonoAnd48kTo16kPipelinePreservesInBandAudioForScreenRecognition() {
+        val mono48k = tone(1_000.0, 48_000, 2)
+        val interleavedStereo = ShortArray(mono48k.size * 2) { idx -> mono48k[idx / 2] }
+        val downmixed = PcmResampler.stereoToMono(interleavedStereo)
+        assertThat(downmixed.size).isEqualTo(mono48k.size)
+
+        val pcm16k = PcmResampler.resample(downmixed, 48_000, 16_000)
+        assertThat(pcm16k.size).isEqualTo(32_000)
+        assertThat(peak(pcm16k)).isGreaterThan(9_000)
+
+        val conditioned = AudioSignature.conditionDigitalPcm(pcm16k)
+        val encoded = AudioSignature.encode(conditioned)
+        assertThat(encoded.size).isGreaterThan(56)
+    }
+
+    @Test
+    fun progressiveCheckpointsFireFastFirstProbe() {
+        assertThat(ScreenAudioRecognitionService.PROBE_CHECKPOINTS_MS.first()).isAtMost(1_600L)
+        assertThat(com.lastwave.app.ui.recognition.MusicRecognitionViewModel.PROBE_CHECKPOINTS_MS.first())
+            .isAtMost(1_600L)
+    }
 }

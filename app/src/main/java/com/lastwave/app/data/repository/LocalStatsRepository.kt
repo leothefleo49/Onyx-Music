@@ -4,6 +4,7 @@ import com.lastwave.app.data.local.db.DownloadedTrackDao
 import com.lastwave.app.data.playlist.PlaylistRepository
 import com.lastwave.app.data.scrobble.ScrobbleEventDao
 import com.lastwave.app.data.scrobble.ScrobbleEventEntity
+import com.lastwave.app.data.scrobble.ScrobbleMediaCategory
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,15 +34,21 @@ class LocalStatsRepository @Inject constructor(
 
     suspend fun load(): LocalStats {
         val scrobbleEvents = runCatching { scrobbleEventDao.getAll() }.getOrDefault(emptyList())
-        if (scrobbleEvents.isNotEmpty()) {
-            return buildFromScrobbleEvents(scrobbleEvents)
+        val musicEvents = scrobbleEvents.filter { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
+        if (musicEvents.isNotEmpty()) {
+            return buildFromMusicEvents(musicEvents)
         }
         return buildFromLibraryFallback()
     }
 
-    private fun buildFromScrobbleEvents(events: List<ScrobbleEventEntity>): LocalStats {
+    /**
+     * Pure aggregation of music-only scrobble events into [LocalStats], shared by both
+     * offline Local Stats Mode and unified multi-platform Home stats (Spotify + YT Music + Last.fm).
+     */
+    fun buildFromMusicEvents(events: List<ScrobbleEventEntity>): LocalStats {
         val valid = events.filter {
-            it.title.isNotBlank() && it.artist.isNotBlank() &&
+            ScrobbleMediaCategory.isMusic(it.mediaCategory) &&
+                it.title.isNotBlank() && it.artist.isNotBlank() &&
                 !com.lastwave.app.util.ArtistHelper.isPlayCountOrStat(it.artist)
         }
         if (valid.isEmpty()) return buildEmpty()
