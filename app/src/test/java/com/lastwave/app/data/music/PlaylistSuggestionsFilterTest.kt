@@ -72,6 +72,10 @@ class PlaylistSuggestionsFilterTest {
                 "contents": [
                     {
                         "musicResponsiveListItemRenderer": {
+                            "flexColumns": [
+                                { "musicResponsiveListItemFlexColumnRenderer": {
+                                    "text": { "runs": [ { "text": "Never Added Song" } ] } } }
+                            ],
                             "playlistEditEndpoint": {
                                 "actions": [
                                     { "action": "ACTION_ADD_VIDEO" }

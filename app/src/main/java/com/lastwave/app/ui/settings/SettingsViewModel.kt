@@ -878,6 +878,10 @@ class SettingsViewModel @Inject constructor(
         settingsPreferences.setAodShowLyrics(enabled)
     }
 
+    fun setAodShowQuickToggles(enabled: Boolean) = launchSettingsAction("update always-on quick toggles") {
+        settingsPreferences.setAodShowQuickToggles(enabled)
+    }
+
     fun setSeekbarMatchTrackColors(enabled: Boolean) = launchSettingsAction("update seekbar colours") {
         settingsPreferences.setSeekbarMatchTrackColors(enabled)
     }

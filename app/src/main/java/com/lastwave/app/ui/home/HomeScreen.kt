@@ -165,8 +165,10 @@ fun HomeScreen(
                     com.lastwave.app.playback.PlayableTrack(
                         title = track.name,
                         artist = track.artist,
+                        album = track.album,
                         artworkUrl = track.artworkUrl,
                         videoId = track.videoId,
+                        durationMs = track.durationMs,
                     )
                 }
             }
@@ -203,7 +205,7 @@ fun HomeScreen(
             }
         }
         val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
-        var miniTrayRowIndex by remember { mutableStateOf<Int?>(null) }
+        var miniTrayTrack by remember { mutableStateOf<com.lastwave.app.data.repository.HomeTrack?>(null) }
 
         LaunchedEffect(listState, uiState.allTracks.size) {
             snapshotFlowNearEnd(listState) { viewModel.loadNextPage() }
@@ -345,7 +347,7 @@ fun HomeScreen(
                                             sourceLabel = "Stats",
                                         )
                                     },
-                                    onLongClick = { miniTrayRowIndex = rowIndex },
+                                    onLongClick = { miniTrayTrack = row.track },
                                     onMenuClick = { menuTrack = row.track },
                                 )
                                 is HomeRow.Album -> AlbumRow(
@@ -393,25 +395,43 @@ fun HomeScreen(
                     }
                 }
 
-                miniTrayRowIndex?.let { trayIndex ->
-                    (rows.getOrNull(trayIndex) as? HomeRow.Track)?.let { trayRow ->
-                        TrackMiniTraySheet(
-                            data = TrackMiniTrayData(
-                                title = trayRow.track.name,
-                                artist = trayRow.track.artist,
-                                artworkUrl = trayRow.track.artworkUrl,
-                                sourceLabel = "Stats",
-                                onPlay = {
+                miniTrayTrack?.let { selectedTrack ->
+                    TrackMiniTraySheet(
+                        data = TrackMiniTrayData(
+                            title = selectedTrack.name,
+                            artist = selectedTrack.artist,
+                            artworkUrl = selectedTrack.artworkUrl,
+                            sourceLabel = "Stats",
+                            onPlay = {
+                                val freshIdx = playbackQueue.indexOfFirst {
+                                    it.title == selectedTrack.name && it.artist == selectedTrack.artist
+                                }
+                                if (freshIdx >= 0) {
                                     musicPlayer.playQueue(
                                         tracks = playbackQueue,
-                                        startIndex = playbackIndexByRow.getOrElse(trayIndex) { 0 },
+                                        startIndex = freshIdx,
                                         sourceLabel = "Stats",
                                     )
-                                },
-                            ),
-                            onDismiss = { miniTrayRowIndex = null },
-                        )
-                    }
+                                } else {
+                                    musicPlayer.playQueue(
+                                        tracks = listOf(
+                                            com.lastwave.app.playback.PlayableTrack(
+                                                title = selectedTrack.name,
+                                                artist = selectedTrack.artist,
+                                                album = selectedTrack.album,
+                                                artworkUrl = selectedTrack.artworkUrl,
+                                                videoId = selectedTrack.videoId,
+                                                durationMs = selectedTrack.durationMs,
+                                            ),
+                                        ),
+                                        startIndex = 0,
+                                        sourceLabel = "Stats",
+                                    )
+                                }
+                            },
+                        ),
+                        onDismiss = { miniTrayTrack = null },
+                    )
                 }
             }
         }
@@ -462,6 +482,7 @@ fun HomeScreen(
                             artist = ev.artist,
                             album = ev.album.ifBlank { null },
                             artworkUrl = ev.artworkUrl,
+                            durationMs = ev.durationMs.takeIf { it > 0L && it != 210_000L },
                         ),
                     ),
                     startIndex = 0,

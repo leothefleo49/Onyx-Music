@@ -64,6 +64,7 @@ internal fun AmbienceSettingsDialog(
     onEdgeGlowEdges: (Int) -> Unit = {},
     onEdgeGlowStyle: (String) -> Unit = {},
     onAodLyrics: (Boolean) -> Unit,
+    onAodShowQuickToggles: (Boolean) -> Unit = {},
     onAodVisualizerMode: (String) -> Unit,
     onAodShowControls: (Boolean) -> Unit,
     onAodShowArtwork: (Boolean) -> Unit,
@@ -241,6 +242,11 @@ internal fun AmbienceSettingsDialog(
                     label = stringResource(R.string.settings_aod_lyrics),
                     checked = settings.aodShowLyrics,
                     onChange = onAodLyrics,
+                )
+                ToggleRow(
+                    label = "Show style & lyrics toggles in AOD",
+                    checked = settings.aodShowQuickToggles,
+                    onChange = onAodShowQuickToggles,
                 )
                 ToggleRow(
                     label = "Show playback controls in AOD",

@@ -203,6 +203,7 @@ class MusicPlayer @Inject constructor(
     private val loudnessPrefs: LoudnessPrefs,
     internal val previewQueueRepository: dagger.Lazy<com.lastwave.app.data.queue.PreviewQueueRepository>,
     private val headTracker: com.lastwave.app.playback.spatial.HeadTracker,
+    internal val iTunesSearchClient: com.lastwave.app.data.network.ITunesSearchClient,
 ) {
 
     private class VpnYoutubeLoginRequiredException(message: String) : java.io.IOException(message)
@@ -297,6 +298,8 @@ class MusicPlayer @Inject constructor(
     internal var activeUpgradeTargetQuality: Int? = null
     internal var activeUpgradeDeferred: Deferred<ResolvedStream?>? = null
     internal var beatVerifyJob: Job? = null
+    @Volatile private var lastBeatVerifySignature: String? = null
+    internal fun isStreamSwapInProgress(): Boolean = swappingMediaId != null || hotSwapActive
     /** Verified source-master offsets, so a repeat upgrade skips the silent probe. */
     private val swapOffsetCache = SwapOffsetCache()
     /**
@@ -707,10 +710,57 @@ class MusicPlayer @Inject constructor(
         ZeroVolumePlaybackObserver(
             context = appContext,
             audioManager = audioManager,
-            isPauseOnZeroVolumeEnabled = { pauseOnZeroVolumePref },
+            // Cars / Bluetooth sinks (Tesla) own their volume (absolute-volume AVRCP often reports 0
+            // while parked), so the zero-volume guard must never pause or block playback there.
+            isPauseOnZeroVolumeEnabled = { pauseOnZeroVolumePref && !isOnRemoteVolumeRoute() },
             isPlaying = { _state.value.isPlaying },
             onPausePlayback = { pauseInternal(focusInitiated = false, zeroVolumeInitiated = true) },
             onResumePlayback = { resume() },
+        )
+    }
+
+    /** True while audio goes to a Bluetooth sink (car head unit, speaker) that owns its own volume. */
+    internal fun isOnRemoteVolumeRoute(): Boolean = runCatching {
+        outputRouteMonitor.refresh()
+        outputRouteMonitor.activeOutput.value.routeKind == AudioRouteKind.BLUETOOTH
+    }.getOrDefault(false)
+
+    internal fun shouldBlockPlayForZeroVolume(): Boolean {
+        if (isOnRemoteVolumeRoute()) return false
+        return zeroVolumePlaybackObserver.shouldBlockPlayAction()
+    }
+
+    /**
+     * Hard recovery for "the car/UI says playing but nothing is rendering": tears the player down
+     * and restarts the current track from its current position on a fresh audio session, optionally
+     * skipping lossless/addon resolution (the usual cause of a resolve that never completes).
+     */
+    internal fun recoverStalledPlayback(reason: String, forceYouTube: Boolean) = onMain {
+        if (isCasting) return@onMain
+        val snap = _state.value
+        val track = snap.current ?: return@onMain
+        val queue = snap.queue.ifEmpty { listOf(track) }
+        val index = snap.currentIndex.takeIf { it in queue.indices }
+            ?: queue.indexOfFirst { it.mediaIdKey() == track.mediaIdKey() }.takeIf { it >= 0 }
+            ?: 0
+        val pos = currentPositionMs().takeIf { it > 0L } ?: snap.positionMs
+        android.util.Log.w(
+            "MusicPlayer",
+            "Recovering stalled playback ($reason) '${track.title}' at ${pos}ms forceYouTube=$forceYouTube",
+        )
+        pausedResolutionMediaId = null
+        resumeAfterStopPositionMs = null
+        focusPauseAwaitingRecovery = false
+        requestMediaAudioFocus()
+        startResolvedQueuePlayback(
+            tracks = queue,
+            selectedIndex = index,
+            startPositionMs = pos,
+            sourceLabel = snap.sourceLabel,
+            endlessDiscover = snap.isEndlessQueue,
+            startShuffled = snap.shuffleEnabled,
+            savedShuffleOrder = currentPlayOrder().takeIf { it.size == queue.size }.orEmpty(),
+            forceYouTube = forceYouTube,
         )
     }
     // ---- App-owned audio focus -------------------------------------------------
@@ -806,6 +856,7 @@ class MusicPlayer @Inject constructor(
     @Volatile private var lastPausedAtElapsedMs = 0L
     /** Audio output route signature captured at pause time (e.g., Speaker vs Tesla Bluetooth A2DP). */
     @Volatile private var lastPausedOutputRouteKey: String? = null
+    private var savedShuffleOrder: List<Int> = emptyList()
     internal val _signalPath = MutableStateFlow(SignalPathReport.initial())
     /** Verified signal-path report; BIT-PERFECT shows only when all checks pass. */
     val signalPath: StateFlow<SignalPathReport> = _signalPath.asStateFlow()
@@ -980,25 +1031,39 @@ class MusicPlayer @Inject constructor(
 
     /** Refused googlevideo URL -> the same-file replacement already minted for it. */
     private val refreshedYouTubeUrls = ConcurrentHashMap<String, ChunkedRangeDataSource.Replacement>()
+    /** Tracks YouTube stream metadata across multi-hop seamless URL replacements (url1 -> url2 -> url3). */
+    private val youtubeCandidateByUrl = ConcurrentHashMap<String, YouTubeAudioStream>()
+    @Volatile private var lastNetworkRouteChangeAtMs = 0L
+    @Volatile private var pausedForTransientOfflineAtMs = 0L
+    @Volatile private var lastNoisyPauseAtElapsedMs = 0L
+    @Volatile private var lastNoisyPauseDeviceKey: String? = null
+    private var btSwitchVerifyJob: Job? = null
 
     /**
      * Seamless mid-song URL swap, called on the loader thread when a chunk is
-     * refused (403/410). Re-resolves the same video on another client and
-     * accepts the result only if it is byte-identical in layout — same itag
-     * and same content length — so the read continues at the same offset with
-     * no error, no re-buffer and no gap. Anything else returns null and the
-     * normal error/retry path takes over.
+     * refused (403/410) or dropped across a Wi-Fi <-> Cellular route handoff.
+     * Re-resolves the same video and accepts the result if it is byte-identical
+     * in layout — same itag and same content length — so the read continues at
+     * the same offset with no error, no re-buffer and no gap.
      */
     private fun refreshRejectedYouTubeUrl(failedUri: Uri): ChunkedRangeDataSource.Replacement? {
         val failedUrl = failedUri.toString()
         refreshedYouTubeUrls[failedUrl]?.let { return it }
         val candidate = preparedStreams.values.firstOrNull { it.url == failedUrl }?.youtubeCandidate
+            ?: youtubeCandidateByUrl[failedUrl]
             ?: return null
         val itag = candidate.itag ?: return null
         val contentLength = candidate.contentLength?.takeIf { it > 0L } ?: return null
+        val recentRouteChange = SystemClock.elapsedRealtime() - lastNetworkRouteChangeAtMs <= 30_000L
         val fresh = runBlocking(Dispatchers.IO) {
             withTimeoutOrNull(SEAMLESS_URL_REFRESH_TIMEOUT_MS) {
-                runCatching {
+                // On a Wi-Fi <-> Cellular IP change, try re-minting on the SAME preferred client
+                // first so we get the exact same itag (e.g. 251 Opus) instead of cooling it down!
+                val sameClientAttempt = if (recentRouteChange) {
+                    runCatching { innerTube.resolveAudioStream(candidate.videoId) }.getOrNull()
+                        ?.takeIf { it.itag == itag && it.contentLength == contentLength && it.url != failedUrl }
+                } else null
+                sameClientAttempt ?: runCatching {
                     // Cools down the client that minted the refused URL, so the
                     // re-resolve lands on a different one.
                     innerTube.reportPlaybackFailure(candidate.videoId, candidate)
@@ -1023,7 +1088,9 @@ class MusicPlayer @Inject constructor(
             requestHeaders = fresh.requestHeaders + ("User-Agent" to fresh.userAgent),
         )
         if (refreshedYouTubeUrls.size > MAX_REFRESHED_URL_ENTRIES) refreshedYouTubeUrls.clear()
+        if (youtubeCandidateByUrl.size > MAX_REFRESHED_URL_ENTRIES * 2) youtubeCandidateByUrl.clear()
         refreshedYouTubeUrls[failedUrl] = replacement
+        youtubeCandidateByUrl[fresh.url] = fresh
         return replacement
     }
 
@@ -1246,6 +1313,8 @@ class MusicPlayer @Inject constructor(
                     unavailableMediaIds.remove(it)
                     unavailableAttemptCounts.remove(it)
                 }
+                lastPausedAtElapsedMs = 0L
+                lastPausedOutputRouteKey = null
                 resetRenderWatchdog()
             }
         }
@@ -1259,8 +1328,22 @@ class MusicPlayer @Inject constructor(
             // PauseTransiently's recovery path — the song paused for a call or
             // a notification ding and never resumed. restoreAfterAudioFocus()
             // drops the request itself on the user's own pause.
-            if (playWhenReady) requestMediaAudioFocus()
-            else if (!pausingForAudioFocus) abandonMediaAudioFocus()
+            if (playWhenReady) {
+                requestMediaAudioFocus()
+            } else {
+                if (!pausingForAudioFocus) abandonMediaAudioFocus()
+                // Record pause wall-clock and active audio route even for ExoPlayer-internal pauses
+                // (e.g. Bluetooth disconnect via ACTION_AUDIO_BECOMING_NOISY) so overnight pauses
+                // refresh expired streams and re-anchor AudioTrack on next-day resume.
+                if (lastPausedAtElapsedMs <= 0L) {
+                    lastPausedAtElapsedMs = SystemClock.elapsedRealtime()
+                    lastPausedOutputRouteKey = currentAudioRouteKey()
+                }
+                if (playWhenReadyChangeReason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                    lastNoisyPauseAtElapsedMs = SystemClock.elapsedRealtime()
+                    lastNoisyPauseDeviceKey = lastPausedOutputRouteKey
+                }
+            }
             // Every pause / play path (button, notification, headset, focus
             // loss, a new song) lands here: an AutoMix blend must pause and
             // resume with the transport instead of finishing on its own.
@@ -1378,7 +1461,7 @@ class MusicPlayer @Inject constructor(
                 )
             }
                 decodedSampleRateHz = 0
-                stream?.let { s ->
+                    stream?.let { s ->
                     publishResolvedQuality(s, expectedMediaId = mediaItem.mediaId)
                     applyDacRoutingFor(dacRateFor(s), s.audioCodec)
                     if (!s.isLossless && s.audioCodec != "DOLBY ATMOS") {
@@ -1389,6 +1472,12 @@ class MusicPlayer @Inject constructor(
                             currentStream = s,
                         )
                     }
+                    scheduleBeatVerification(
+                        track = currentTrack,
+                        resolved = s,
+                        activeVideoId = s.youtubeCandidate?.videoId ?: currentTrack.videoId.orEmpty(),
+                        generation = playRequestGeneration.get(),
+                    )
                 } ?: run {
                     applyDacRoutingFor(currentSourceRateHz())
                 }
@@ -1626,21 +1715,34 @@ class MusicPlayer @Inject constructor(
                                 logStreamEvent("player-retry", stream, retry = retry)
                                 cacheCurrentTrackStream(stream)
                                 learnQueueVideoId(failedIndex, updated, stream.youtubeCandidate?.videoId, stream.rematchedFromVideoId)
-                                replaceMediaItemPreservingShuffle(failedIndex, updated.toMediaItem(stream))
+                                val retryTrack = stream.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }?.let { vid ->
+                                    if (updated.videoId.isNullOrBlank() || updated.videoId == stream.rematchedFromVideoId) {
+                                        updated.copy(videoId = vid, internalTrackId = vid)
+                                    } else updated
+                                } ?: updated
+                                val retryItem = retryTrack.toMediaItem(stream)
+                                swappingMediaId = retryItem.mediaId
                                 lastSeekTargetMs = currentPos
                                 lastSeekAtElapsedMs = SystemClock.elapsedRealtime()
+                                replaceMediaItemPreservingShuffle(failedIndex, retryItem)
                                 player.seekTo(failedIndex, currentPos)
                                 player.prepare()
                                 player.play()
                                 preloadNextQueueItem(failedIndex)
                                 if (!stream.isLossless && stream.audioCodec != "DOLBY ATMOS") {
                                     scheduleQualityUpgrade(
-                                        track = updated,
-                                        expectedMediaId = failedMediaId ?: updated.mediaIdKey(),
+                                        track = retryTrack,
+                                        expectedMediaId = retryItem.mediaId,
                                         generation = generation,
                                         currentStream = stream,
                                     )
                                 }
+                                scheduleBeatVerification(
+                                    track = retryTrack,
+                                    resolved = stream,
+                                    activeVideoId = stream.youtubeCandidate?.videoId ?: retryTrack.videoId.orEmpty(),
+                                    generation = generation,
+                                )
                             }
                         }
                         return@launch
@@ -1882,6 +1984,12 @@ class MusicPlayer @Inject constructor(
                                                 currentStream = resolved,
                                             )
                                         }
+                                        scheduleBeatVerification(
+                                            track = track,
+                                            resolved = resolved,
+                                            activeVideoId = resolved.youtubeCandidate?.videoId ?: track.videoId.orEmpty(),
+                                            generation = playRequestGeneration.get(),
+                                        )
                                     }
                                     learnQueueVideoId(-1, track, resolved.youtubeCandidate?.videoId, resolved.rematchedFromVideoId)
                                 }
@@ -2360,7 +2468,10 @@ class MusicPlayer @Inject constructor(
         zeroVolumePlaybackObserver.register()
         applicationScope.launch {
             var lastOutputTier: Int? = null
+            var previousOutput: ActiveAudioOutput? = null
             outputRouteMonitor.activeOutput.collect { output ->
+                val prev = previousOutput
+                previousOutput = output
                 val settings = latestPlaybackSettings
                 if (settings.autoBestAudioOutput) {
                     if (settings.clarityPreset != output.recommendedClarityPreset) {
@@ -2377,6 +2488,62 @@ class MusicPlayer @Inject constructor(
                     }
                 } else {
                     lastOutputTier = output.recommendedQualityTier
+                }
+
+                if (prev != null && prev.deviceKey != output.deviceKey) {
+                    onMain {
+                        if (!playerDelegate.isInitialized() || isCasting) return@onMain
+                        applyDacRoutingFor(currentSourceRateHz())
+                        updateSignalPath()
+
+                        // 1) Multipoint / Output-Switcher BECOMING_NOISY recovery:
+                        // If Android emitted a brief BECOMING_NOISY pause while handing off from
+                        // Bluetooth Device A to Bluetooth Device B (NOT falling back to phone speakers!),
+                        // seamlessly resume onto the newly selected external sink.
+                        val noisyElapsed = SystemClock.elapsedRealtime() - lastNoisyPauseAtElapsedMs
+                        if (lastNoisyPauseAtElapsedMs > 0L &&
+                            noisyElapsed in 0L..1_800L &&
+                            output.routeKind != AudioRouteKind.SPEAKER &&
+                            output.deviceKey != lastNoisyPauseDeviceKey &&
+                            !player.playWhenReady
+                        ) {
+                            lastNoisyPauseAtElapsedMs = 0L
+                            lastNoisyPauseDeviceKey = null
+                            android.util.Log.i("MusicPlayer", "Seamless external audio handoff (${prev.deviceKey} -> ${output.deviceKey}); resuming playback")
+                            resume(fromExternalController = true)
+                            return@onMain
+                        }
+
+                        // 2) Active Bluetooth-to-Bluetooth (or Speaker/Wired -> Bluetooth) live handoff:
+                        // If playback was running across an A2DP device switch and the codec renegotiation
+                        // stalled the AudioTrack, re-anchor at the exact current millisecond cleanly.
+                        if (player.playWhenReady && !isTransitionRunning() && !hotSwapActive &&
+                            output.routeKind == AudioRouteKind.BLUETOOTH
+                        ) {
+                            val btToBtSwitch = prev.routeKind == AudioRouteKind.BLUETOOTH
+                            btSwitchVerifyJob?.cancel()
+                            btSwitchVerifyJob = applicationScope.launch(Dispatchers.Main.immediate) {
+                                delay(350L)
+                                if (!playerDelegate.isInitialized() || !player.playWhenReady || isTransitionRunning() || hotSwapActive) {
+                                    return@launch
+                                }
+                                val stalledAfterSwitch = !isAudioActuallyPlayingForSession(_state.value)
+                                if (btToBtSwitch || stalledAfterSwitch) {
+                                    val idx = player.currentMediaItemIndex
+                                    if (idx in 0 until player.mediaItemCount) {
+                                        val posMs = runCatching { player.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
+                                        android.util.Log.i("MusicPlayer", "Re-anchoring AudioTrack after Bluetooth device switch (${prev.deviceKey} -> ${output.deviceKey}, pos=${posMs}ms)")
+                                        resetRenderWatchdog()
+                                        runCatching {
+                                            player.seekTo(idx, posMs)
+                                            player.prepare()
+                                            player.play()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2857,6 +3024,20 @@ class MusicPlayer @Inject constructor(
         }
 
         applicationScope.launch(Dispatchers.Main.immediate) {
+            networkMonitor.isOnline.collect { online ->
+                if (!online) return@collect
+                val pausedAt = pausedForTransientOfflineAtMs
+                if (pausedAt <= 0L) return@collect
+                pausedForTransientOfflineAtMs = 0L
+                val offlineDurationMs = SystemClock.elapsedRealtime() - pausedAt
+                if (offlineDurationMs in 0L..45_000L && playerDelegate.isInitialized() && !player.playWhenReady) {
+                    android.util.Log.i("MusicPlayer", "Network restored after ${offlineDurationMs}ms transient drop; resuming playback automatically")
+                    resume()
+                }
+            }
+        }
+
+        applicationScope.launch(Dispatchers.Main.immediate) {
             var previousRoute: NetworkMonitor.ActiveRoute? = null
             networkMonitor.activeRoute.collectLatest { route ->
                 val previous = previousRoute
@@ -2974,7 +3155,7 @@ class MusicPlayer @Inject constructor(
         startPositionMs: Long = 0L,
         playWhenReady: Boolean = true,
     ) {
-        if (playWhenReady && zeroVolumePlaybackObserver.shouldBlockPlayAction()) return
+        if (playWhenReady && shouldBlockPlayForZeroVolume()) return
         zeroVolumePlaybackObserver.onManualAction()
         captureOutgoingQueueBeforeSwitch(incomingFirstTrack = track, incomingSize = 1)
         pendingRestoredSession = null
@@ -3184,8 +3365,9 @@ class MusicPlayer @Inject constructor(
         startShuffled: Boolean = false,
         playWhenReady: Boolean = true,
         savedShuffleOrder: List<Int> = emptyList(),
+        forceYouTube: Boolean = false,
     ) {
-        if (playWhenReady && zeroVolumePlaybackObserver.shouldBlockPlayAction()) return
+        if (playWhenReady && shouldBlockPlayForZeroVolume()) return
         if (playWhenReady) zeroVolumePlaybackObserver.onManualAction()
         val selectedTrack = tracks[selectedIndex].withYoutubeArtwork()
         PlaybackStartupLog.begin(
@@ -3212,6 +3394,8 @@ class MusicPlayer @Inject constructor(
         cancelStaleResolverWork("queue-playback")
         tracks.getOrNull(selectedIndex)?.playbackIdentity()?.let { streamResolver.playback.begin(it) }
         cancelActiveUpgrade()
+        beatVerifyJob?.cancel()
+        lastBeatVerifySignature = null
         preloadJob?.cancel()
         onMain {
             if (generation != playRequestGeneration.get()) return@onMain
@@ -3220,6 +3404,7 @@ class MusicPlayer @Inject constructor(
             autoMixCoordinator.get().cancelTransition(revertToPrimary = true)
             cancelCrossfade()
             losslessBypassMediaIds.clear()
+            if (forceYouTube) losslessBypassMediaIds += selectedTrack.mediaIdKey()
             errorRetryCount = 0
             retryMediaId = null
             if (playerDelegate.isInitialized()) {
@@ -3322,6 +3507,12 @@ class MusicPlayer @Inject constructor(
                                 currentStream = stream,
                             )
                         }
+                        scheduleBeatVerification(
+                            track = playbackTrack,
+                            resolved = stream,
+                            activeVideoId = stream.youtubeCandidate?.videoId ?: playbackTrack.videoId.orEmpty(),
+                            generation = generation,
+                        )
                     }
                     scheduleStartupFollowUp {
                         preloadNextQueueItem(selectedIndex)
@@ -3370,12 +3561,20 @@ class MusicPlayer @Inject constructor(
                         withContext(Dispatchers.Main.immediate) {
                             if (generation != playRequestGeneration.get()) return@withContext
                             val isShuffle = startShuffled
+                            val fallbackLearnedId = ytFallback.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
+                            val fallbackTrack = if (fallbackLearnedId != null && selectedTrack.videoId.isNullOrBlank()) {
+                                selectedTrack.copy(videoId = fallbackLearnedId, internalTrackId = fallbackLearnedId)
+                            } else {
+                                selectedTrack
+                            }
+                            learnQueueVideoId(selectedIndex, selectedTrack, fallbackLearnedId, ytFallback.rematchedFromVideoId)
                             registerPreparedStream(ytFallback)
-                            stagePendingQuality(selectedTrack.mediaIdKey(), ytFallback)
-                            publishResolvedQuality(ytFallback, expectedMediaId = selectedTrack.mediaIdKey())
+                            stagePendingQuality(fallbackTrack.mediaIdKey(), ytFallback)
+                            publishResolvedQuality(ytFallback, expectedMediaId = fallbackTrack.mediaIdKey())
                             cacheCurrentTrackStream(ytFallback)
                             val mediaItems = tracks.mapIndexed { index, track ->
-                                track.toMediaItem(if (index == selectedIndex) ytFallback else null)
+                                val itemTrack = if (index == selectedIndex) fallbackTrack else track
+                                itemTrack.toMediaItem(if (index == selectedIndex) ytFallback else null)
                             }
                             player.setMediaItems(mediaItems, selectedIndex, startPositionMs.coerceAtLeast(0L))
                             if (isShuffle) {
@@ -3403,10 +3602,16 @@ class MusicPlayer @Inject constructor(
                                 appendMissingDiscoverTracks(discoverRepository.getCachedFeed().map(GeneratedTrack::toPlayableTrack))
                             }
                             scheduleQualityUpgrade(
-                                track = selectedTrack,
-                                expectedMediaId = selectedTrack.mediaIdKey(),
+                                track = fallbackTrack,
+                                expectedMediaId = fallbackTrack.mediaIdKey(),
                                 generation = generation,
                                 currentStream = ytFallback,
+                            )
+                            scheduleBeatVerification(
+                                track = fallbackTrack,
+                                resolved = ytFallback,
+                                activeVideoId = ytFallback.youtubeCandidate?.videoId ?: fallbackTrack.videoId.orEmpty(),
+                                generation = generation,
                             )
                             scheduleDeferredRecommendations()
                             preloadNextQueueItem(selectedIndex)
@@ -3678,7 +3883,7 @@ class MusicPlayer @Inject constructor(
                 }
             }
         } else {
-            if (zeroVolumePlaybackObserver.shouldBlockPlayAction()) return@onMain
+            if (shouldBlockPlayForZeroVolume()) return@onMain
             zeroVolumePlaybackObserver.onManualAction()
         }
         // An explicit resume replaces any focus-induced pause we owed.
@@ -3831,7 +4036,12 @@ class MusicPlayer @Inject constructor(
         }
         // A deliberate pause supersedes a focus-induced one, so a later
         // AUDIOFOCUS_GAIN must not resurrect playback the user stopped.
-        if (!focusInitiated) focusPauseAwaitingRecovery = false
+        if (!focusInitiated) {
+            focusPauseAwaitingRecovery = false
+            pausedForTransientOfflineAtMs = 0L
+            lastNoisyPauseAtElapsedMs = 0L
+            lastNoisyPauseDeviceKey = null
+        }
         val selectedMediaId = _state.value.current?.mediaIdKey()
         pausedResolutionMediaId = selectedMediaId?.takeIf { mediaId ->
             resolvingMediaIds[mediaId] == playRequestGeneration.get()
@@ -4035,6 +4245,20 @@ class MusicPlayer @Inject constructor(
             return@onMain
         }
         val holdingUsb = exclusiveUsbOutput.isActive() && !exclusiveUsbOutput.isPaused()
+        // The UI/car believes it is playing, yet the engine is parked (IDLE/ENDED, or READY but not
+        // rendering) with no resolve in flight: a tap here used to flip "pause" on a dead player
+        // and then do nothing. It means "play now" — rebuild the session cleanly.
+        val engineDead = _state.value.isPlaying &&
+            !holdingUsb &&
+            playRequest?.isActive != true &&
+            playerDelegate.isInitialized() &&
+            (player.playbackState == Player.STATE_IDLE ||
+                player.playbackState == Player.STATE_ENDED ||
+                (player.playbackState == Player.STATE_READY && !player.isPlaying))
+        if (engineDead) {
+            recoverStalledPlayback("tap-on-dead-engine", forceYouTube = false)
+            return@onMain
+        }
         val isPlayerActive = playerDelegate.isInitialized() &&
             player.playbackState != Player.STATE_IDLE &&
             player.playbackState != Player.STATE_ENDED &&
@@ -4587,7 +4811,13 @@ class MusicPlayer @Inject constructor(
         if (player.shuffleModeEnabled == enabled && _state.value.shuffleEnabled == enabled) return@onMain
         cancelCrossfade()
         if (enabled && player.mediaItemCount > 1) {
-            reshuffleFrom(player.currentMediaItemIndex.takeIf { it in 0 until player.mediaItemCount } ?: 0)
+            if (savedShuffleOrder.size == player.mediaItemCount) {
+                player.setShuffleOrder(DefaultShuffleOrder(savedShuffleOrder.toIntArray(), Random.nextLong()))
+            } else {
+                reshuffleFrom(player.currentMediaItemIndex.takeIf { it in 0 until player.mediaItemCount } ?: 0)
+            }
+        } else if (!enabled && player.mediaItemCount > 1) {
+            savedShuffleOrder = currentPlayOrder()
         }
         player.shuffleModeEnabled = enabled
         preloadNextQueueItem(player.currentMediaItemIndex)
@@ -5037,16 +5267,15 @@ class MusicPlayer @Inject constructor(
         if (unindexedTracks.isNotEmpty()) {
             val generation = playRequestGeneration.get()
             applicationScope.launch(Dispatchers.IO) {
-                for ((queueIdx, track) in unindexedTracks) {
+                for ((_, track) in unindexedTracks) {
                     if (playRequestGeneration.get() != generation) break
                     val matchId = runCatching {
                         innerTube.findBestMatchOrNull(track.title, track.artist, prefetchStreams = false, expectedDurationMs = track.durationMs)?.videoId
                     }.getOrNull()?.takeIf(String::isNotBlank) ?: continue
-                    withContext(Dispatchers.Main.immediate) {
-                        if (playRequestGeneration.get() == generation) {
-                            learnQueueVideoId(queueIdx, track, matchId, null)
-                        }
-                    }
+                    // Warm the YouTube fallback stream in cache ONLY — NEVER stamp an unverified
+                    // lookahead videoId onto _state.queue or PlaylistRepository before playback/verification!
+                    // Previously, stamping here poisoned PersistedPlaybackSession while Lossless played
+                    // the right song yesterday, causing next-day resume to play the wrong YouTube song.
                     val stream = resolvePreloadYoutube(track.copy(videoId = matchId, internalTrackId = matchId), selectedStreamingQuality(latestPlaybackSettings))
                     if (stream != null && playRequestGeneration.get() == generation) {
                         withContext(Dispatchers.Main.immediate) {
@@ -5313,6 +5542,10 @@ class MusicPlayer @Inject constructor(
         // Record metadata for the upcoming item without changing the active
         // item's duration or the shared HTTP defaults.
         preparedStreams[stream.cacheKey] = stream
+        stream.youtubeCandidate?.let { yt ->
+            if (youtubeCandidateByUrl.size > MAX_REFRESHED_URL_ENTRIES * 2) youtubeCandidateByUrl.clear()
+            youtubeCandidateByUrl[stream.url] = yt
+        }
         rememberKnownDuration(stream.cacheKey, stream.durationMs)
         rememberTrackDuration(identified, stream.durationMs)
         stagePendingQuality(identified.mediaIdKey(), stream)
@@ -6451,9 +6684,11 @@ class MusicPlayer @Inject constructor(
                         applyDacRoutingFor(dacRateFor(stream))
                         cacheCurrentTrackStream(stream)
                         logStreamEvent("playback-recovery", stream, retry = attempt)
-                        replaceMediaItemPreservingShuffle(failedIndex, updated.toMediaItem(stream))
+                        val recoveryItem = updated.toMediaItem(stream)
+                        swappingMediaId = recoveryItem.mediaId
                         lastSeekTargetMs = resumePositionMs
                         lastSeekAtElapsedMs = SystemClock.elapsedRealtime()
+                        replaceMediaItemPreservingShuffle(failedIndex, recoveryItem)
                         player.seekTo(failedIndex, resumePositionMs)
                         player.prepare()
                         player.play()
@@ -6558,9 +6793,12 @@ class MusicPlayer @Inject constructor(
     ) {
         if (failure is CancellationException || expectedGeneration != playRequestGeneration.get()) return
         // Offline, every track fails the same way: skipping would burn the whole queue.
+        // Record transient offline pause so a brief Wi-Fi -> Cellular handoff gap auto-resumes
+        // the moment mobile data comes online instead of stranding playback paused.
         if (allowAutoSkip && failedMediaId?.startsWith("local:") != true && !isDeviceOnline()) {
+            pausedForTransientOfflineAtMs = SystemClock.elapsedRealtime()
             player.pause()
-            _state.update { it.copy(isPlaying = false, isBuffering = false, error = "No internet connection. Tap play to retry.") }
+            _state.update { it.copy(isPlaying = false, isBuffering = false, error = "No internet connection. Waiting to reconnect…") }
             return
         }
         if (!allowAutoSkip) {
@@ -7576,6 +7814,19 @@ class MusicPlayer @Inject constructor(
         } ?: return null
 
         if (stream.url.isBlank() || stream.url in excludedLosslessUrls) return null
+        val losslessCacheKey = "lossless:${track.mediaIdKey()}:${stream.formatId}:${stream.trackId}"
+        val beatTrackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(track.title, track.artist)
+        val beatRejected = com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(
+            track.previewUrl,
+            beatTrackKey,
+        )
+        if (losslessCacheKey in beatRejected || "lossless:${stream.trackId}" in beatRejected) {
+            android.util.Log.i(
+                "MusicPlayer",
+                "[LOSSLESS] skipping beat-rejected lossless stream '$losslessCacheKey' for '${track.title}'",
+            )
+            return null
+        }
         // 320 kbps and Data Saver are caps, not minimums. Some addons answer a
         // lower-tier request with a higher rendition; reject it so Wi-Fi and
         // cellular profiles never silently exceed the selected quality limit.
@@ -7800,8 +8051,10 @@ class MusicPlayer @Inject constructor(
     ): ResolvedStream {
         vpnYoutubeLoginRequiredExceptionOrNull()?.let { throw it }
         val previewUrl = track.previewUrl?.takeIf { it.isNotBlank() }
-        val rejectedIds = previewUrl?.let { com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(it) }.orEmpty()
-        val confirmedId = previewUrl?.let { com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(it) }
+        val beatTrackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(track.title, track.artist)
+        val rejectedIds = com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(previewUrl, beatTrackKey)
+        val confirmedId = com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(previewUrl, beatTrackKey)
+            ?.takeUnless { it.startsWith("lossless:") }
         val rawDirectId = confirmedId ?: videoId?.takeIf { it.isNotBlank() } ?: track.videoId?.takeIf { it.isNotBlank() }
         val directId = rawDirectId?.takeUnless { it in rejectedIds }
         if (directId != null) {
@@ -7816,6 +8069,31 @@ class MusicPlayer @Inject constructor(
                     throw failure
                 }
                 return resolveRematchedYoutubeStream(track, directId, claimPlayback, requestedQuality)
+            }
+            // Guard against poisoned videoIds persisted before audio verification:
+            // if the track has an authoritative catalog runtime and this unconfirmed YouTube stream
+            // is >12s shorter (snippet/sped-up/wrong song) or severely longer, discard and rematch cleanly.
+            val expectedDurMs = track.durationMs?.takeIf { it > 0L && it != 210_000L }
+                ?: iTunesSearchClient.peekCachedMatch(track.title, track.artist)?.trackTimeMillis?.takeIf { it > 0L }
+            val streamDurMs = entry.durationMs?.takeIf { it > 0L }
+            if (confirmedId == null && track.title.isNotBlank() && expectedDurMs != null && streamDurMs != null) {
+                val hasExternalOrigin = !track.spotifyId.isNullOrBlank() ||
+                    !track.isrc.isNullOrBlank() ||
+                    !track.previewUrl.isNullOrBlank()
+                val diffMs = streamDurMs - expectedDurMs
+                val maxPositiveDriftMs = if (hasExternalOrigin) 35_000L else 60_000L
+                if (diffMs < -12_000L || diffMs > maxPositiveDriftMs) {
+                    android.util.Log.w(
+                        "MusicPlayer",
+                        "Poisoned/mismatched stored videoId '$directId' (stream=${streamDurMs}ms vs catalog=${expectedDurMs}ms) for '${track.title}' — rematching",
+                    )
+                    innerTube.invalidateCache(directId)
+                    streamResolver.cache.invalidate(identity)
+                    val rematchResult = runCatching {
+                        resolveRematchedYoutubeStream(track, directId, claimPlayback, requestedQuality)
+                    }.getOrNull()
+                    if (rematchResult != null) return rematchResult
+                }
             }
             return acceptResolvedIdentity(
                 track = track,
@@ -7878,13 +8156,15 @@ class MusicPlayer @Inject constructor(
         excludedVideoIds: Set<String> = emptySet(),
     ): String? {
         val previewUrl = track.previewUrl?.takeIf { it.isNotBlank() }
-        val confirmed = previewUrl?.let { com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(it) }
+        val beatTrackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(track.title, track.artist)
+        val confirmed = com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(previewUrl, beatTrackKey)
+            ?.takeUnless { it.startsWith("lossless:") }
         if (!confirmed.isNullOrBlank() && confirmed !in excludedVideoIds) return confirmed
-        val allExcluded = if (previewUrl != null) {
-            excludedVideoIds + com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(previewUrl)
-        } else {
-            excludedVideoIds
-        }
+        val allExcluded = excludedVideoIds +
+            com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(previewUrl, beatTrackKey)
+        val expectedDurationMs = track.durationMs?.takeIf { it > 0L && it != 210_000L }
+            ?: findKnownDuration(track)?.takeIf { it > 0L && it != 210_000L }
+            ?: iTunesSearchClient.peekCachedMatch(track.title, track.artist)?.trackTimeMillis?.takeIf { it > 0L }
         if (logStartup) PlaybackStartupLog.videoIdLookupStart()
         return try {
             innerTube.findBestMatch(
@@ -7892,7 +8172,7 @@ class MusicPlayer @Inject constructor(
                 artist = track.artist,
                 prefetchStreams = false,
                 excludedVideoIds = allExcluded,
-                expectedDurationMs = track.durationMs,
+                expectedDurationMs = expectedDurationMs,
             ).videoId.takeIf { it.isNotBlank() }
         } finally {
             if (logStartup) PlaybackStartupLog.videoIdLookupEnd()
@@ -7976,131 +8256,430 @@ class MusicPlayer @Inject constructor(
                     "Rejected mismatched stream requested=$requestedId resolved=$resolvedId",
                 )
             }
-            if (claimPlayback && !track.previewUrl.isNullOrBlank()) {
-                scheduleBeatVerification(
-                    track = track,
-                    resolved = resolved,
-                    activeVideoId = resolvedId ?: identity.youtubeVideoId,
-                    generation = playRequestGeneration.get(),
-                )
-            }
         }
     }
 
+    private fun extractDirectDashAudioUrl(rawUrl: String): String? {
+        if (!rawUrl.startsWith("data:application/dash+xml")) return null
+        val b64 = rawUrl.substringAfter("base64,", "").trim()
+        if (b64.isEmpty()) return null
+        val xml = runCatching {
+            String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        if (xml.contains("<SegmentTemplate", ignoreCase = true)) return null
+        val baseUrl = Regex("<BaseURL>([^<]+)</BaseURL>", RegexOption.IGNORE_CASE)
+            .find(xml)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            ?.replace("&amp;", "&")
+        return baseUrl?.takeIf { it.startsWith("http", ignoreCase = true) }
+    }
+
     /**
-     * Verifies a newly resolved stream against the track's reference preview (e.g. Spotify 30s
-     * preview) using pause-tolerant, quality-invariant beat/onset correlation. Runs asynchronously
-     * so normal playback stays instant (0ms overhead); if an unmarked piano/lo-fi/relaxing cover
-     * slips through text matching, it automatically rejects that videoId and swaps to the real beat.
+     * Verifies a newly resolved stream against an official 30s reference preview (track previewUrl,
+     * Apple iTunes preview, or Deezer public preview — covering Spotify, Apple Music, YT Music,
+     * Last.fm, Stats -> List, CSV, and Lossless addons) using pause-tolerant multi-band spectral +
+     * onset correlation. Runs asynchronously with 0ms playback startup latency; if a wrong song,
+     * remix, piano/lofi cover, or poisoned videoId slips through, it rejects that stream, clears
+     * caches, and hot-swaps to an audio-verified master cleanly.
      */
-    private fun scheduleBeatVerification(
+    internal fun scheduleBeatVerification(
         track: PlayableTrack,
         resolved: ResolvedStream,
         activeVideoId: String,
         generation: Long,
     ) {
-        val previewUrl = track.previewUrl?.takeIf { it.isNotBlank() } ?: return
-        if (activeVideoId.isBlank()) return
+        if (track.title.isBlank() ||
+            track.mediaType != com.lastwave.app.playback.MediaType.SONG ||
+            !track.showId.isNullOrBlank() ||
+            track.isLocalTrack()
+        ) return
         if (resolved.cacheKey.startsWith("local:") || resolved.cacheKey.startsWith("offline:")) return
-        if (com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(previewUrl) == activeVideoId) return
+        if (resolved.segmentedDrm != null ||
+            resolved.mimeType.contains("mpegurl", ignoreCase = true)
+        ) return
+        val verifiableUrl = if (resolved.mimeType == MimeTypes.APPLICATION_MPD) {
+            extractDirectDashAudioUrl(resolved.url) ?: return
+        } else {
+            resolved.url
+        }
+        val streamId = if (resolved.isLossless || resolved.cacheKey.startsWith("lossless:")) {
+            resolved.cacheKey
+        } else {
+            activeVideoId.takeIf { it.isNotBlank() } ?: resolved.cacheKey
+        }
+        if (streamId.isBlank()) return
+        val beatTrackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(track.title, track.artist)
+        val initialPreview = track.previewUrl?.takeIf { it.isNotBlank() }
+            ?: com.lastwave.app.playback.resolve.BeatMatchVerifier.cachedPreviewUrlFor(beatTrackKey)
+        if (com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(initialPreview, beatTrackKey) == streamId) {
+            return
+        }
+        val signature = "$generation|$streamId|${resolved.cacheKey}"
+        if (lastBeatVerifySignature == signature && beatVerifyJob?.isActive == true) return
+        lastBeatVerifySignature = signature
 
         beatVerifyJob?.cancel()
         beatVerifyJob = applicationScope.launch(Dispatchers.IO) {
             try {
-                val cacheDir = File(appContext.cacheDir, "beat_match")
+                var previewUrl = initialPreview
+                var referenceDurationMs: Long? = track.durationMs?.takeIf { it > 0L && it != 210_000L }
+                if (previewUrl.isNullOrBlank()) {
+                    val durationSec = referenceDurationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 }
+                    val itunesSong = runCatching {
+                        iTunesSearchClient.searchBestMatch(
+                            title = track.title,
+                            artist = track.artist,
+                            durationSeconds = durationSec,
+                        )
+                    }.getOrNull()
+                    val foundPreview = itunesSong?.previewUrl?.takeIf { it.isNotBlank() }
+                    if (foundPreview != null) {
+                        previewUrl = foundPreview
+                        com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberPreviewUrl(beatTrackKey, foundPreview)
+                    }
+                    val itunesDur = itunesSong?.trackTimeMillis?.takeIf { it > 0L }
+                    if (itunesDur != null) {
+                        if (referenceDurationMs == null) referenceDurationMs = itunesDur
+                        if (track.durationMs == null || track.durationMs == 210_000L) {
+                            rememberTrackDuration(track, itunesDur)
+                        }
+                    }
+                    // Fallback to Deezer public 30s preview when Apple iTunes lacks a preview clip
+                    if (previewUrl.isNullOrBlank()) {
+                        val deezerHit = com.lastwave.app.playback.resolve.BeatMatchVerifier.fetchDeezerPreview(
+                            http = http,
+                            title = track.title,
+                            artist = track.artist,
+                            expectedDurationSeconds = referenceDurationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 },
+                        )
+                        if (deezerHit != null) {
+                            previewUrl = deezerHit.previewUrl
+                            com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberPreviewUrl(beatTrackKey, deezerHit.previewUrl)
+                            if (referenceDurationMs == null && deezerHit.durationMs != null && deezerHit.durationMs > 0L) {
+                                referenceDurationMs = deezerHit.durationMs
+                                if (track.durationMs == null || track.durationMs == 210_000L) {
+                                    rememberTrackDuration(track, deezerHit.durationMs)
+                                }
+                            }
+                        }
+                    }
+                }
+                val resolvedPreview = previewUrl?.takeIf { it.isNotBlank() } ?: return@launch
+                if (generation != playRequestGeneration.get()) return@launch
+                if (com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(resolvedPreview, beatTrackKey) == streamId) {
+                    return@launch
+                }
+
+                val isLosslessStream = resolved.isLossless || resolved.cacheKey.startsWith("lossless:")
+                val estimatedBitrateBps = com.lastwave.app.playback.resolve.BeatMatchVerifier.estimateCandidateBitrateBps(
+                    reportedBitrateKbps = resolved.bitrateKbps,
+                    isLossless = isLosslessStream,
+                    bitDepth = resolved.bitDepth,
+                    samplingRateKHz = resolved.samplingRateKHz,
+                )
+                val cacheDir = File(appContext.cacheDir, "beat_match").apply { mkdirs() }
                 val result = com.lastwave.app.playback.resolve.BeatMatchVerifier.verifyStreamAgainstPreview(
                     http = http,
                     cacheDir = cacheDir,
-                    previewUrl = previewUrl,
-                    candidateUrl = resolved.url,
+                    previewUrl = resolvedPreview,
+                    candidateUrl = verifiableUrl,
                     candidateHeaders = resolved.requestHeaders,
-                    candidateBitrateBps = (resolved.bitrateKbps ?: 128).coerceAtLeast(64) * 1_000,
+                    candidateBitrateBps = estimatedBitrateBps,
+                    candidateCacheKey = streamId,
+                    expectedCandidateDurationMs = referenceDurationMs ?: resolved.durationMs,
+                    isLosslessCandidate = isLosslessStream,
+                    isUnmeteredNetwork = networkMonitor.isUnmetered(),
                 ) ?: return@launch
 
-                com.lastwave.app.playback.resolve.BeatMatchVerifier.recordVerification(previewUrl, activeVideoId, result)
-                if (!result.isRejectedDifferentBeat) {
+                val activeDurMs = resolved.durationMs?.takeIf { it > 0L }
+                val severeDurationMismatch = referenceDurationMs != null &&
+                    activeDurMs != null &&
+                    kotlin.math.abs(activeDurMs - referenceDurationMs) > 35_000L
+                val isWrongSong = result.isRejectedDifferentBeat ||
+                    (severeDurationMismatch && !result.isConfirmedSameRecording && result.correlation < 0.36f)
+
+                val effectiveResult = if (isWrongSong && !result.isRejectedDifferentBeat) {
+                    result.copy(isRejectedDifferentBeat = true)
+                } else {
+                    result
+                }
+                com.lastwave.app.playback.resolve.BeatMatchVerifier.recordVerification(
+                    previewUrl = resolvedPreview,
+                    videoId = streamId,
+                    result = effectiveResult,
+                    trackKey = beatTrackKey,
+                )
+                if (!isWrongSong) {
                     android.util.Log.d(
                         "MusicPlayer",
-                        "BeatMatch accepted '$activeVideoId' for '${track.title}' (corr=${"%.2f".format(result.correlation)}, offset=${result.bestOffsetMs}ms)",
+                        "BeatMatch accepted '$streamId' for '${track.title}' by '${track.artist}' (corr=${"%.2f".format(result.correlation)}, spec=${"%.2f".format(result.spectralCorrelation)}, offset=${result.bestOffsetMs}ms)",
                     )
+                    // Persist videoId to saved playlists ONLY once audio-confirmed!
+                    if (result.isConfirmedSameRecording && !isLosslessStream && activeVideoId.isNotBlank()) {
+                        runCatching {
+                            playlistRepository.pinVideoIdForSong(
+                                GeneratedTrack(name = track.title, artist = track.artist),
+                                activeVideoId,
+                                replaceVideoId = track.videoId?.takeIf { it.isNotBlank() && it != activeVideoId },
+                            )
+                        }
+                    }
                     return@launch
                 }
 
                 android.util.Log.w(
                     "MusicPlayer",
-                    "BeatMatch REJECTED '$activeVideoId' for '${track.title}' (corr=${"%.2f".format(result.correlation)}) — finding beat-matched original",
+                    "BeatMatch REJECTED '$streamId' for '${track.title}' by '${track.artist}' (corr=${"%.2f".format(result.correlation)}, spec=${"%.2f".format(result.spectralCorrelation)}, durMismatch=$severeDurationMismatch) — finding audio-verified original",
                 )
-                innerTube.invalidateCache(activeVideoId)
-                streamResolver.cache.invalidate(TrackIdentity(activeVideoId, activeVideoId))
+                // Cancel any concurrent quality-upgrade job that was comparing against the wrong playing stream.
+                activeUpgradeJob?.cancel()
 
-                val excluded = com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(previewUrl) + activeVideoId
-                val candidates = runCatching {
-                    innerTube.findDownloadCandidates(
-                        title = track.title,
-                        artist = track.artist,
-                        excludedVideoIds = excluded,
-                        limit = 5,
+                if (isLosslessStream) {
+                    losslessBypassMediaIds += track.mediaIdKey()
+                    com.lastwave.app.playback.resolve.BeatMatchVerifier.recordVerification(
+                        previewUrl = resolvedPreview,
+                        videoId = resolved.cacheKey,
+                        result = effectiveResult,
+                        trackKey = beatTrackKey,
                     )
-                }.getOrDefault(emptyList())
+                } else if (activeVideoId.isNotBlank()) {
+                    innerTube.invalidateCache(activeVideoId)
+                    streamResolver.cache.invalidate(TrackIdentity(activeVideoId, activeVideoId))
+                }
+                preparedStreams.remove(resolved.cacheKey)
+                preparedStreams.entries.removeIf { (_, s) ->
+                    s.cacheKey == resolved.cacheKey ||
+                        (!isLosslessStream && activeVideoId.isNotBlank() && s.youtubeCandidate?.videoId == activeVideoId)
+                }
+                resolutionRequests.entries.removeIf { (k, _) ->
+                    k.contains(track.mediaIdKey()) || (!isLosslessStream && activeVideoId.isNotBlank() && k.contains(activeVideoId))
+                }
 
                 val requestedQuality = selectedStreamingQuality(latestPlaybackSettings)
                 var chosenId: String? = null
                 var chosenStream: ResolvedStream? = null
+                var chosenCorr = -1f
 
-                for (cand in candidates.take(4)) {
-                    if (generation != playRequestGeneration.get()) return@launch
-                    val candId = cand.videoId.takeIf { it.isNotBlank() && it !in excluded } ?: continue
-                    val candEntry = runCatching {
-                        resolveYoutubeEntry(TrackIdentity(candId, candId), track.durationMs, claimPlayback = false, requestedQuality = requestedQuality)
-                    }.getOrNull() ?: continue
-                    val candStream = candEntry.toPlayerStream()
-                    val candVerify = com.lastwave.app.playback.resolve.BeatMatchVerifier.verifyStreamAgainstPreview(
-                        http = http,
-                        cacheDir = cacheDir,
-                        previewUrl = previewUrl,
-                        candidateUrl = candStream.url,
-                        candidateHeaders = candStream.requestHeaders,
-                        candidateBitrateBps = (candStream.bitrateKbps ?: 128).coerceAtLeast(64) * 1_000,
-                    )
-                    if (candVerify != null) {
-                        com.lastwave.app.playback.resolve.BeatMatchVerifier.recordVerification(previewUrl, candId, candVerify)
-                        if (candVerify.isConfirmedSameRecording) {
-                            chosenId = candId
-                            chosenStream = candStream
-                            break
+                // If a wrong YouTube fallback was playing and the user's tier allows Lossless,
+                // try resolving and verifying the true Lossless catalog recording first!
+                if (!isLosslessStream &&
+                    requestedQuality >= LosslessMusicApi.QUALITY_CD_LOSSLESS &&
+                    track.mediaIdKey() !in losslessBypassMediaIds
+                ) {
+                    val expectedSec = (referenceDurationMs ?: track.durationMs)
+                        ?.takeIf { it > 0L && it != 210_000L }
+                        ?.let { ((it + 500L) / 1_000L).toInt() }
+                    val losslessCandidate = runCatching {
+                        resolveLosslessTrackAudioStream(
+                            track = track,
+                            misc = latestPlaybackSettings,
+                            excludedLosslessUrls = emptySet(),
+                            expectedDurationSeconds = expectedSec,
+                            requestedQuality = requestedQuality,
+                        )
+                    }.getOrNull()
+                    if (losslessCandidate != null && generation == playRequestGeneration.get()) {
+                        val losslessUrl = if (losslessCandidate.mimeType == MimeTypes.APPLICATION_MPD) {
+                            extractDirectDashAudioUrl(losslessCandidate.url)
+                        } else {
+                            losslessCandidate.url
                         }
-                        if (!candVerify.isRejectedDifferentBeat && chosenStream == null) {
-                            chosenId = candId
-                            chosenStream = candStream
+                        val losslessVerify = if (losslessUrl != null) {
+                            com.lastwave.app.playback.resolve.BeatMatchVerifier.verifyStreamAgainstPreview(
+                                http = http,
+                                cacheDir = cacheDir,
+                                previewUrl = resolvedPreview,
+                                candidateUrl = losslessUrl,
+                                candidateHeaders = losslessCandidate.requestHeaders,
+                                candidateBitrateBps = com.lastwave.app.playback.resolve.BeatMatchVerifier.estimateCandidateBitrateBps(
+                                    reportedBitrateKbps = losslessCandidate.bitrateKbps,
+                                    isLossless = true,
+                                    bitDepth = losslessCandidate.bitDepth,
+                                    samplingRateKHz = losslessCandidate.samplingRateKHz,
+                                ),
+                                candidateCacheKey = losslessCandidate.cacheKey,
+                                expectedCandidateDurationMs = referenceDurationMs ?: losslessCandidate.durationMs,
+                                isLosslessCandidate = true,
+                                isUnmeteredNetwork = networkMonitor.isUnmetered(),
+                            )
+                        } else null
+                        if (losslessVerify == null || !losslessVerify.isRejectedDifferentBeat) {
+                            if (losslessVerify != null) {
+                                com.lastwave.app.playback.resolve.BeatMatchVerifier.recordVerification(
+                                    previewUrl = resolvedPreview,
+                                    videoId = losslessCandidate.cacheKey,
+                                    result = losslessVerify,
+                                    trackKey = beatTrackKey,
+                                )
+                            }
+                            chosenStream = losslessCandidate
                         }
-                    } else if (chosenStream == null) {
-                        chosenId = candId
-                        chosenStream = candStream
                     }
                 }
 
-                val winnerId = chosenId ?: return@launch
-                val winnerStream = chosenStream ?: return@launch
+                var unverifiedFallbackId: String? = null
+                var unverifiedFallbackStream: ResolvedStream? = null
+                if (chosenStream == null) {
+                    val excluded = com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(resolvedPreview, beatTrackKey) +
+                        listOfNotNull(activeVideoId.takeIf { !isLosslessStream && it.isNotBlank() })
+                    val candidates = runCatching {
+                        innerTube.findDownloadCandidates(
+                            title = track.title,
+                            artist = track.artist,
+                            excludedVideoIds = excluded,
+                            limit = 6,
+                            expectedDurationMs = referenceDurationMs ?: track.durationMs,
+                        )
+                    }.getOrDefault(emptyList())
+
+                    for (cand in candidates.take(5)) {
+                        if (generation != playRequestGeneration.get()) return@launch
+                        val candId = cand.videoId.takeIf { it.isNotBlank() && it !in excluded } ?: continue
+                        val candEntry = runCatching {
+                            resolveYoutubeEntry(
+                                TrackIdentity(candId, candId),
+                                referenceDurationMs ?: track.durationMs,
+                                claimPlayback = false,
+                                requestedQuality = requestedQuality,
+                            )
+                        }.getOrNull() ?: continue
+                        val candStream = candEntry.toPlayerStream()
+                        val candVerify = com.lastwave.app.playback.resolve.BeatMatchVerifier.verifyStreamAgainstPreview(
+                            http = http,
+                            cacheDir = cacheDir,
+                            previewUrl = resolvedPreview,
+                            candidateUrl = candStream.url,
+                            candidateHeaders = candStream.requestHeaders,
+                            candidateBitrateBps = com.lastwave.app.playback.resolve.BeatMatchVerifier.estimateCandidateBitrateBps(
+                                reportedBitrateKbps = candStream.bitrateKbps,
+                                isLossless = false,
+                                bitDepth = candStream.bitDepth,
+                                samplingRateKHz = candStream.samplingRateKHz,
+                            ),
+                            candidateCacheKey = candId,
+                            expectedCandidateDurationMs = referenceDurationMs ?: candStream.durationMs,
+                            isLosslessCandidate = false,
+                            isUnmeteredNetwork = networkMonitor.isUnmetered(),
+                        )
+                        if (candVerify != null) {
+                            com.lastwave.app.playback.resolve.BeatMatchVerifier.recordVerification(
+                                previewUrl = resolvedPreview,
+                                videoId = candId,
+                                result = candVerify,
+                                trackKey = beatTrackKey,
+                            )
+                            if (candVerify.isConfirmedSameRecording) {
+                                chosenId = candId
+                                chosenStream = candStream
+                                break
+                            }
+                            if (!candVerify.isRejectedDifferentBeat && candVerify.correlation > chosenCorr) {
+                                chosenCorr = candVerify.correlation
+                                chosenId = candId
+                                chosenStream = candStream
+                            }
+                        } else if (unverifiedFallbackStream == null) {
+                            val candDurMs = candStream.durationMs
+                                ?: cand.durationSeconds?.takeIf { it > 0 }?.times(1_000L)
+                            val durationPlausible = referenceDurationMs == null ||
+                                candDurMs == null ||
+                                kotlin.math.abs(candDurMs - referenceDurationMs) <= 10_000L
+                            if (durationPlausible) {
+                                unverifiedFallbackId = candId
+                                unverifiedFallbackStream = candStream
+                            }
+                        }
+                    }
+                }
+
+                val winnerStream = chosenStream ?: unverifiedFallbackStream ?: return@launch
+                val winnerId = chosenId ?: unverifiedFallbackId
+                // Wait briefly if a standby crossfade/hot-swap is mid-flight so ExoPlayer items never collide.
+                var waitTicks = 0
+                while (hotSwapActive && waitTicks < 15 && generation == playRequestGeneration.get()) {
+                    delay(100L)
+                    waitTicks++
+                }
                 withContext(Dispatchers.Main.immediate) {
                     if (generation != playRequestGeneration.get() || !playerDelegate.isInitialized()) return@withContext
                     val currentIdx = player.currentMediaItemIndex
                     if (currentIdx !in 0 until player.mediaItemCount) return@withContext
                     val currentItem = player.getMediaItemAt(currentIdx)
                     val curTrack = currentItem.toPlayableTrack()
-                    if (!curTrack.title.equals(track.title, ignoreCase = true)) return@withContext
-                    val posMs = player.currentPosition.coerceAtLeast(0L)
+                    val sameSong = curTrack.title.equals(track.title, ignoreCase = true) &&
+                        (curTrack.artist.equals(track.artist, ignoreCase = true) ||
+                            curTrack.mediaIdKey() == track.mediaIdKey())
+                    if (!sameSong) return@withContext
+                    val curPosMs = player.currentPosition.coerceAtLeast(0L)
+                    val verifiedDurMs = winnerStream.durationMs?.takeIf { it > 0L }
+                        ?: referenceDurationMs
+                        ?: curTrack.durationMs
+                    // If we caught the wrong track near the start (or past the real song's length),
+                    // restart cleanly at 0:00 so the listener hears the real song cleanly.
+                    val targetPosMs = if (curPosMs < 15_000L || (verifiedDurMs != null && curPosMs >= verifiedDurMs - 3_000L)) {
+                        0L
+                    } else {
+                        curPosMs
+                    }
                     val wasPlaying = player.playWhenReady || player.isPlaying
-                    val updatedTrack = curTrack.copy(videoId = winnerId)
+                    val updatedTrack = if (winnerId != null) {
+                        curTrack.copy(
+                            videoId = winnerId,
+                            internalTrackId = winnerId,
+                            durationMs = verifiedDurMs ?: curTrack.durationMs,
+                        )
+                    } else {
+                        // Swapped from a poisoned YouTube fallback to a verified Lossless stream:
+                        // clear the rejected YouTube videoId so lyrics, canvas, and session persistence stay clean!
+                        val clearPoisonedYt = !isLosslessStream && activeVideoId.isNotBlank() && curTrack.videoId == activeVideoId
+                        if (clearPoisonedYt) {
+                            curTrack.copy(videoId = null, internalTrackId = null, durationMs = verifiedDurMs ?: curTrack.durationMs)
+                        } else {
+                            curTrack.copy(durationMs = verifiedDurMs ?: curTrack.durationMs)
+                        }
+                    }
+                    val updatedMediaItem = updatedTrack.toMediaItem(winnerStream)
+                    if (isLosslessStream) {
+                        losslessBypassMediaIds += updatedTrack.mediaIdKey()
+                        losslessBypassMediaIds += updatedMediaItem.mediaId
+                    }
                     registerPreparedStream(winnerStream)
+                    stagePendingQuality(updatedMediaItem.mediaId, winnerStream)
                     stagePendingQuality(updatedTrack.mediaIdKey(), winnerStream)
+                    winnerId?.let { stagePendingQuality(it, winnerStream) }
                     publishResolvedQuality(winnerStream, expectedMediaId = updatedTrack.mediaIdKey())
                     cacheCurrentTrackStream(winnerStream)
-                    player.replaceMediaItem(currentIdx, updatedTrack.toMediaItem(winnerStream))
-                    player.seekTo(currentIdx, posMs)
+                    if (winnerId != null) {
+                        learnQueueVideoId(
+                            index = currentIdx,
+                            track = curTrack,
+                            learnedVideoId = winnerId,
+                            rematchedFromVideoId = activeVideoId.takeIf { it.isNotBlank() },
+                            persistToPlaylists = chosenId != null,
+                        )
+                    }
+                    resetPlayhead(targetPosMs, updatedTrack.playheadKey())
+                    swappingMediaId = updatedMediaItem.mediaId
+                    lastSeekTargetMs = targetPosMs
+                    lastSeekAtElapsedMs = SystemClock.elapsedRealtime()
+                    replaceMediaItemPreservingShuffle(currentIdx, updatedMediaItem)
+                    player.seekTo(currentIdx, targetPosMs)
+                    player.prepare()
                     if (wasPlaying) player.play()
+                    _state.update { live ->
+                        if (live.currentIndex == currentIdx) {
+                            live.copy(
+                                current = updatedTrack,
+                                durationMs = verifiedDurMs?.takeIf { it > 0L } ?: live.durationMs,
+                                positionMs = targetPosMs,
+                            )
+                        } else live
+                    }
                     android.util.Log.i(
                         "MusicPlayer",
-                        "BeatMatch hot-replaced '$activeVideoId' -> '$winnerId' for '${track.title}'",
+                        "BeatMatch hot-replaced '$streamId' -> '${winnerId ?: winnerStream.cacheKey}' for '${track.title}' by '${track.artist}' at ${targetPosMs}ms",
                     )
                 }
             } catch (c: CancellationException) {
@@ -8301,6 +8880,7 @@ class MusicPlayer @Inject constructor(
      */
     @MainThread
     private fun onNetworkRouteChanged() {
+        lastNetworkRouteChangeAtMs = SystemClock.elapsedRealtime()
         runCatching { http.connectionPool.evictAll() }
         runCatching { mediaHttpClient.connectionPool.evictAll() }
         innerTube.onNetworkRouteChanged()
@@ -8315,6 +8895,35 @@ class MusicPlayer @Inject constructor(
         val live = player
         val currentIdx = live.currentMediaItemIndex
         val currentCacheKey = live.currentMediaItem?.localConfiguration?.customCacheKey
+        val activeStream = currentCacheKey?.let(preparedStreams::get)
+            ?: preparedStreams.values.firstOrNull { it.url == live.currentMediaItem?.localConfiguration?.uri?.toString() }
+
+        // Proactively mint a fresh same-itag YouTube stream URL on the NEW network IP while
+        // buffered audio keeps playing, so the next 512 KB chunk in ChunkedRangeDataSource swaps
+        // seamlessly in 0ms without hitting a 403 stall!
+        val activeYt = activeStream?.youtubeCandidate
+        val activeUrl = activeStream?.url
+        if (activeYt != null && !activeUrl.isNullOrBlank() && activeYt.itag != null && (activeYt.contentLength ?: 0L) > 0L) {
+            youtubeCandidateByUrl[activeUrl] = activeYt
+            applicationScope.launch(Dispatchers.IO) {
+                val fresh = withTimeoutOrNull(SEAMLESS_URL_REFRESH_TIMEOUT_MS) {
+                    runCatching { innerTube.resolveAudioStream(activeYt.videoId) }.getOrNull()
+                }
+                if (fresh != null &&
+                    fresh.itag == activeYt.itag &&
+                    fresh.contentLength == activeYt.contentLength &&
+                    fresh.url != activeUrl
+                ) {
+                    val replacement = ChunkedRangeDataSource.Replacement(
+                        uri = Uri.parse(fresh.url),
+                        requestHeaders = fresh.requestHeaders + ("User-Agent" to fresh.userAgent),
+                    )
+                    refreshedYouTubeUrls[activeUrl] = replacement
+                    youtubeCandidateByUrl[fresh.url] = fresh
+                    android.util.Log.i("MusicPlayer", "[SEAMLESS] Pre-warmed new-IP YouTube URL for ${activeYt.videoId} on route handoff")
+                }
+            }
+        }
         // Drop pre-resolved URLs for non-current items so they re-resolve on the new IP
         preparedStreams.entries.removeIf { (key, stream) ->
             key != currentCacheKey && !key.startsWith("local:") && !key.startsWith("offline:") && stream.youtubeCandidate != null
@@ -8632,29 +9241,96 @@ class MusicPlayer @Inject constructor(
                     if (playerDelegate.isInitialized()) player.duration.takeIf { it > 0L } else null
                 }
                 val upgradedDurationMs = upgraded.durationMs?.takeIf { it > 0L }
+
+                // If the currently playing stream was an unverified YouTube fallback that resolved
+                // to the WRONG song (e.g. cold resume using a poisoned videoId, or MV intro/outro mismatch),
+                // NEVER let SwapAlignment or playingDurationMs reject the genuine Lossless studio master!
+                val beatTrackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(track.title, track.artist)
+                val cachedPreview = track.previewUrl?.takeIf { it.isNotBlank() }
+                    ?: com.lastwave.app.playback.resolve.BeatMatchVerifier.cachedPreviewUrlFor(beatTrackKey)
+                val currentYtId = currentStream.youtubeCandidate?.videoId.orEmpty()
+                val isPlayingConfirmed = currentYtId.isNotBlank() &&
+                    com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(cachedPreview, beatTrackKey) == currentYtId
+                val catalogDurationMs = track.durationMs?.takeIf { it > 0L && it != 210_000L }
+                    ?: iTunesSearchClient.peekCachedMatch(track.title, track.artist)?.trackTimeMillis?.takeIf { it > 0L }
+
+                suspend fun canOverrideUnverifiedYoutubeFallback(candidate: ResolvedStream): Boolean {
+                    if (currentStream.youtubeCandidate == null || !candidate.isLossless || isPlayingConfirmed) return false
+                    if (currentYtId.isNotBlank() &&
+                        currentYtId in com.lastwave.app.playback.resolve.BeatMatchVerifier.rejectedVideoIdsFor(cachedPreview, beatTrackKey)
+                    ) return true
+                    val candDur = candidate.durationMs?.takeIf { it > 0L }
+                    val catalogMatchesCandidate = catalogDurationMs != null && candDur != null &&
+                        kotlin.math.abs(candDur - catalogDurationMs) <= 4_000L &&
+                        playingDurationMs != null &&
+                        kotlin.math.abs(playingDurationMs - catalogDurationMs) > 6_000L
+                    val previewToCheck = cachedPreview ?: run {
+                        val sec = catalogDurationMs?.div(1_000L)?.toInt()?.takeIf { it > 0 }
+                        iTunesSearchClient.searchBestMatch(track.title, track.artist, sec)?.previewUrl?.takeIf { it.isNotBlank() }
+                            ?.also { com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberPreviewUrl(beatTrackKey, it) }
+                    }
+                    if (!previewToCheck.isNullOrBlank()) {
+                        val candUrl = if (candidate.mimeType == MimeTypes.APPLICATION_MPD) {
+                            extractDirectDashAudioUrl(candidate.url)
+                        } else candidate.url
+                        if (candUrl != null) {
+                            val verify = com.lastwave.app.playback.resolve.BeatMatchVerifier.verifyStreamAgainstPreview(
+                                http = http,
+                                cacheDir = File(appContext.cacheDir, "beat_match").apply { mkdirs() },
+                                previewUrl = previewToCheck,
+                                candidateUrl = candUrl,
+                                candidateHeaders = candidate.requestHeaders,
+                                candidateBitrateBps = com.lastwave.app.playback.resolve.BeatMatchVerifier.estimateCandidateBitrateBps(
+                                    reportedBitrateKbps = candidate.bitrateKbps,
+                                    isLossless = true,
+                                    bitDepth = candidate.bitDepth,
+                                    samplingRateKHz = candidate.samplingRateKHz,
+                                ),
+                                candidateCacheKey = candidate.cacheKey,
+                                expectedCandidateDurationMs = catalogDurationMs ?: candDur,
+                                isLosslessCandidate = true,
+                                isUnmeteredNetwork = networkMonitor.isUnmetered(),
+                            )
+                            if (verify?.isRejectedDifferentBeat == true) return false
+                            if (verify?.isConfirmedSameRecording == true) return true
+                        }
+                    }
+                    return catalogMatchesCandidate
+                }
+
+                var overrideMismatchedYoutube = false
                 if (!aboveLimit && playingDurationMs != null && upgradedDurationMs != null &&
                     kotlin.math.abs(playingDurationMs - upgradedDurationMs) > HOT_SWAP_MAX_LENGTH_DRIFT_MS
                 ) {
-                    switchOutcome = "length-mismatch"
-                    android.util.Log.w(
-                        "MusicPlayer",
-                        "[STREAM UPGRADE] '${track.title}': candidate runs ${upgradedDurationMs}ms against " +
-                            "${playingDurationMs}ms playing; not the same recording, keeping the playing stream",
-                    )
-                    runCatching { preparedStreams.remove(upgraded.cacheKey) }
-                    return@launch
+                    if (canOverrideUnverifiedYoutubeFallback(upgraded)) {
+                        overrideMismatchedYoutube = true
+                        android.util.Log.i(
+                            "MusicPlayer",
+                            "[STREAM UPGRADE] '${track.title}': playing YouTube fallback (${playingDurationMs}ms) differs from verified lossless master (${upgradedDurationMs}ms); overriding onto lossless master",
+                        )
+                    } else {
+                        switchOutcome = "length-mismatch"
+                        android.util.Log.w(
+                            "MusicPlayer",
+                            "[STREAM UPGRADE] '${track.title}': candidate runs ${upgradedDurationMs}ms against " +
+                                "${playingDurationMs}ms playing; not the same recording, keeping the playing stream",
+                        )
+                        runCatching { preparedStreams.remove(upgraded.cacheKey) }
+                        return@launch
+                    }
                 }
 
                 // Skip the expensive 2x 4x-speed PCM alignment probe on cellular or
-                // when buffer runway is below 15s so background decoding never
-                // starves live playback or triggers an adaptive downshift.
+                // when buffer runway is below 15s (or when overriding a mismatched YouTube stream)
+                // so background decoding never starves live playback or vetoes a verified recovery.
                 val runwayMs = withContext(Dispatchers.Main.immediate) {
                     if (playerDelegate.isInitialized()) player.bufferedPosition - player.currentPosition else 0L
                 }
                 val isCellularRoute = networkMonitor.activeRoute.value.isCellular
                 val probeWanted = !isCellularRoute &&
                     runwayMs >= HOT_SWAP_PROBE_MIN_RUNWAY_MS &&
-                    !aboveLimit
+                    !aboveLimit &&
+                    !overrideMismatchedYoutube
 
                 // Validation (12 s buffered past the live edge) and the source
                 // offset probe are independent. On a normal-memory device they
@@ -8721,6 +9397,13 @@ class MusicPlayer @Inject constructor(
                         val measured = (verdict as? SwapAlignmentVerdict.Same)?.match
                         trace.markProbeEnd(measured?.lagMs, measured?.confidence, cacheHit = false)
                         if (!aboveLimit && verdict is SwapAlignmentVerdict.Different) {
+                            if (canOverrideUnverifiedYoutubeFallback(candidate)) {
+                                android.util.Log.i(
+                                    "MusicPlayer",
+                                    "[STREAM UPGRADE] '${track.title}': overriding mismatched YouTube fallback with verified lossless master",
+                                )
+                                return true to null
+                            }
                             logDifferentAudio(candidate)
                             return false to null
                         }
@@ -8755,6 +9438,13 @@ class MusicPlayer @Inject constructor(
                         val measured = (verdict as? SwapAlignmentVerdict.Same)?.match
                         trace.markProbeEnd(measured?.lagMs, measured?.confidence, cacheHit = false)
                         if (!aboveLimit && verdict is SwapAlignmentVerdict.Different) {
+                            if (canOverrideUnverifiedYoutubeFallback(candidate)) {
+                                android.util.Log.i(
+                                    "MusicPlayer",
+                                    "[STREAM UPGRADE] '${track.title}': overriding mismatched YouTube fallback with verified lossless master",
+                                )
+                                return@coroutineScope ok to null
+                            }
                             logDifferentAudio(candidate)
                             return@coroutineScope false to null
                         }
@@ -8924,9 +9614,9 @@ class MusicPlayer @Inject constructor(
                         switchOutcome = "aborted"
                         return@withContext
                     }
-                    replaceMediaItemPreservingShuffle(currentIndex, updatedMediaItem)
                     lastSeekTargetMs = swapTargetMs
                     lastSeekAtElapsedMs = SystemClock.elapsedRealtime()
+                    replaceMediaItemPreservingShuffle(currentIndex, updatedMediaItem)
                     player.seekTo(currentIndex, swapTargetMs)
                     player.prepare()
                     if (playWhenReady) {
@@ -9711,6 +10401,7 @@ class MusicPlayer @Inject constructor(
         track: PlayableTrack,
         learnedVideoId: String?,
         rematchedFromVideoId: String? = null,
+        persistToPlaylists: Boolean = false,
     ) {
         val videoId = learnedVideoId?.takeIf { it.isNotBlank() } ?: return
         val previousVideoId = track.videoId?.takeIf { it.isNotBlank() }
@@ -9730,13 +10421,17 @@ class MusicPlayer @Inject constructor(
                 current = if (state.current?.mediaIdKey() == track.mediaIdKey()) learned else state.current,
             )
         }
-        applicationScope.launch(Dispatchers.IO) {
-            runCatching {
-                playlistRepository.pinVideoIdForSong(
-                    GeneratedTrack(name = track.title, artist = track.artist),
-                    videoId,
-                    replaceVideoId = previousVideoId,
-                )
+        // Only permanently pin onto stored playlists once audio-verified (or when healing a dead stored ID
+        // whose runtime matches catalog metadata) so unverified fallbacks never poison user playlists!
+        if (persistToPlaylists || rematchedFromVideoId != null) {
+            applicationScope.launch(Dispatchers.IO) {
+                runCatching {
+                    playlistRepository.pinVideoIdForSong(
+                        GeneratedTrack(name = track.title, artist = track.artist),
+                        videoId,
+                        replaceVideoId = previousVideoId,
+                    )
+                }
             }
         }
     }
@@ -9777,6 +10472,10 @@ class MusicPlayer @Inject constructor(
     internal fun registerPreparedStream(stream: ResolvedStream) {
         preparedStreams.entries.removeIf { it.value.isExpired() }
         preparedStreams[stream.cacheKey] = stream
+        stream.youtubeCandidate?.let { yt ->
+            if (youtubeCandidateByUrl.size > MAX_REFRESHED_URL_ENTRIES * 2) youtubeCandidateByUrl.clear()
+            youtubeCandidateByUrl[stream.url] = yt
+        }
         val seedMs = stream.durationMs ?: stream.youtubeCandidate?.durationMs
             ?: _state.value.current?.durationMs ?: findKnownDuration(_state.value.current)
         rememberKnownDuration(stream.cacheKey, seedMs)

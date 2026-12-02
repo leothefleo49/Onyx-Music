@@ -136,19 +136,23 @@ class NetworkMonitor @Inject constructor(
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 defaultNetwork = network
+                val route = runCatching {
+                    cm.getNetworkCapabilities(network)?.toActiveRoute(network)
+                }.getOrNull() ?: readActiveRoute()
+                trySend(route)
             }
 
             override fun onLost(network: Network) {
                 if (defaultNetwork == network) {
-                    defaultNetwork = null
-                    trySend(ActiveRoute())
+                    val fallback = readActiveRoute()
+                    defaultNetwork = fallback.network
+                    trySend(fallback)
                 }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                if (defaultNetwork == network) {
-                    trySend(networkCapabilities.toActiveRoute(network))
-                }
+                defaultNetwork = network
+                trySend(networkCapabilities.toActiveRoute(network))
             }
         }
 

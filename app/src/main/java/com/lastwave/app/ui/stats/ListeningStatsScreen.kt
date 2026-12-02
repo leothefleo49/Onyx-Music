@@ -885,6 +885,7 @@ fun ListeningStatsScreen(
                             artist = ev.artist,
                             album = ev.album.ifBlank { null },
                             artworkUrl = ev.artworkUrl,
+                            durationMs = ev.durationMs.takeIf { it > 0L && it != 210_000L },
                         ),
                     ),
                     startIndex = 0,
@@ -1126,6 +1127,9 @@ fun ListeningStatsScreen(
             detail = trackDetail,
             onDismiss = viewModel::dismissTrackDetail,
             onPlay = {
+                val knownDurationMs = trackDetail.recentEvents.firstNotNullOfOrNull {
+                    it.durationMs.takeIf { d -> d > 0L && d != 210_000L }
+                }
                 musicPlayer.playQueue(
                     tracks = listOf(
                         PlayableTrack(
@@ -1133,6 +1137,7 @@ fun ListeningStatsScreen(
                             artist = trackDetail.artist,
                             album = trackDetail.album.ifBlank { null },
                             artworkUrl = trackDetail.artworkUrl,
+                            durationMs = knownDurationMs,
                         ),
                     ),
                     startIndex = 0,

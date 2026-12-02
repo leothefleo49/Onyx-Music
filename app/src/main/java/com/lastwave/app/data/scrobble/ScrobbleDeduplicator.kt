@@ -2,6 +2,7 @@ package com.lastwave.app.data.scrobble
 
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 
 /**
@@ -65,13 +66,22 @@ object ScrobbleDeduplicator {
 
     /** Physically impossible rapid double-scrobble window (e.g., 1–4s glitches); cleaned even all-time. */
     const val BROKEN_RAPID_DUPLICATE_MS = 15_000L
-    const val SAME_ORIGIN_GLITCH_MS = 30_000L
-    const val CROSS_ORIGIN_ALIGN_TOLERANCE_MS = 65_000L
+    const val SAME_ORIGIN_GLITCH_MS = 45_000L
+    const val CROSS_ORIGIN_ALIGN_TOLERANCE_MS = 120_000L
+    const val CROSS_ORIGIN_MIN_TOLERANCE_MS = 45_000L
+    const val CROSS_ORIGIN_SCROB_TO_START_TOLERANCE_MS = 65_000L
     const val SYNTHETIC_YT_DAY_TOLERANCE = 1L
     const val SYNTHETIC_YT_SELF_WINDOW_DAYS = 7L
 
     private const val DAY_MS = 86_400_000L
     private const val MAX_CONVERGENCE_PASSES = 8
+
+    /** Local-timezone calendar day index so synthetic YT buckets (anchored at local 20:00)
+     *  never drift across a UTC midnight boundary in Western/Eastern timezones. */
+    private fun localEpochDay(millis: Long): Long {
+        val offset = TimeZone.getDefault().getOffset(millis)
+        return Math.floorDiv(millis + offset, DAY_MS)
+    }
 
     fun originBucketOf(event: ScrobbleEventEntity, ownPackage: String): String {
         val pkg = event.sourcePackage.trim().lowercase(Locale.ROOT)
@@ -198,39 +208,47 @@ object ScrobbleDeduplicator {
         val originA = originBucketOf(a, ownPackage)
         val originB = originBucketOf(b, ownPackage)
 
-        // Synthetic YT Music FEmusic_history bucket rows only know the calendar bucket, not exact seconds.
+        // Synthetic YT Music FEmusic_history bucket rows only know the local calendar bucket, not exact seconds.
         val synA = originA == "ytm_synthetic"
         val synB = originB == "ytm_synthetic"
         if (synA != synB) {
-            val dayA = effectiveStartMs(a) / DAY_MS
-            val dayB = effectiveStartMs(b) / DAY_MS
+            val dayA = localEpochDay(effectiveStartMs(a))
+            val dayB = localEpochDay(effectiveStartMs(b))
             if (abs(dayA - dayB) <= SYNTHETIC_YT_DAY_TOLERANCE) {
                 return 1_000_000L + abs(a.scrobbledAtMs - b.scrobbledAtMs)
             }
             return null
         }
         if (synA && synB) {
-            val dayDiff = abs((effectiveStartMs(a) / DAY_MS) - (effectiveStartMs(b) / DAY_MS))
+            val dayDiff = abs(localEpochDay(effectiveStartMs(a)) - localEpochDay(effectiveStartMs(b)))
             if (dayDiff <= SYNTHETIC_YT_SELF_WINDOW_DAYS) {
                 return 2_000_000L + abs(a.scrobbledAtMs - b.scrobbledAtMs)
             }
             return null
         }
 
+        val minDur = minOf(
+            a.durationMs.takeIf { it > 0L } ?: 210_000L,
+            b.durationMs.takeIf { it > 0L } ?: 210_000L,
+        )
+
         if (originA == originB) {
             if (!allowSameOriginGlitch) return null
-            val minDur = minOf(
-                a.durationMs.takeIf { it > 0L } ?: 210_000L,
-                b.durationMs.takeIf { it > 0L } ?: 210_000L,
-            )
             val glitchLimit = minOf(SAME_ORIGIN_GLITCH_MS, (minDur * 0.35).toLong().coerceAtLeast(15_000L))
             val delta = abs(effectiveStartMs(a) - effectiveStartMs(b))
             return if (delta < glitchLimit) delta else null
         }
 
-        // Cross-origin real-timestamped play alignment (handles start-time vs 50%-mark vs end-time reporting).
-        val delta = crossOriginAlignmentDeltaMs(a, b)
-        return if (delta <= CROSS_ORIGIN_ALIGN_TOLERANCE_MS) delta else null
+        // Cross-origin real-timestamped play alignment:
+        // Scales tolerance to 60% of track duration (clamped to 45s..120s) for start-to-start
+        // comparisons so 50%-mark scrobblers and mid-song pauses collapse cleanly, while NEVER
+        // letting Play #1's 50%-mark scrobble time collide with Play #2's start time!
+        val crossToleranceMs = (minDur * 0.60).toLong().coerceIn(
+            CROSS_ORIGIN_MIN_TOLERANCE_MS,
+            CROSS_ORIGIN_ALIGN_TOLERANCE_MS,
+        )
+        val delta = crossOriginAlignmentDeltaMs(a, b, minDur)
+        return if (delta <= crossToleranceMs) delta else null
     }
 
     /**
@@ -326,6 +344,47 @@ object ScrobbleDeduplicator {
         )
     }
 
+    private fun groupByTrackCanonicalUnion(events: List<ScrobbleEventEntity>): List<List<ScrobbleEventEntity>> {
+        val n = events.size
+        if (n == 0) return emptyList()
+        val parent = IntArray(n) { it }
+        fun find(x: Int): Int {
+            var cur = x
+            while (parent[cur] != cur) {
+                parent[cur] = parent[parent[cur]]
+                cur = parent[cur]
+            }
+            return cur
+        }
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+
+        val firstIdxByKey = HashMap<String, Int>(n * 2)
+        val hasKey = BooleanArray(n)
+        for (i in 0 until n) {
+            val ev = events[i]
+            val keys = canonicalScrobbleKeys(ev.artist, ev.title).ifEmpty {
+                listOfNotNull(canonicalScrobbleKey(ev.artist, ev.title).takeIf { it.isNotBlank() })
+            }
+            if (keys.isEmpty()) continue
+            hasKey[i] = true
+            for (k in keys) {
+                val prev = firstIdxByKey.putIfAbsent(k, i)
+                if (prev != null) union(prev, i)
+            }
+        }
+
+        val grouped = LinkedHashMap<Int, MutableList<ScrobbleEventEntity>>()
+        for (i in 0 until n) {
+            if (!hasKey[i]) continue
+            grouped.getOrPut(find(i)) { mutableListOf() }.add(events[i])
+        }
+        return grouped.values.toList()
+    }
+
     private fun runSingleDedupPass(
         events: List<ScrobbleEventEntity>,
         ownPackage: String,
@@ -336,10 +395,10 @@ object ScrobbleDeduplicator {
         updatedById: MutableMap<Long, ScrobbleEventEntity>,
         pairBreakdown: MutableMap<String, Int>,
     ) {
-        val byTrack = events.groupBy { canonicalScrobbleKey(it.artist, it.title) }
+        val trackGroups = groupByTrackCanonicalUnion(events)
 
-        for ((cKey, group) in byTrack) {
-            if (cKey.isBlank() || group.size < 2) continue
+        for (group in trackGroups) {
+            if (group.size < 2) continue
 
             val clusters = ArrayList<EventCluster>(group.size)
             val sortedGroup = group.sortedBy { effectiveStartMs(it) }
@@ -568,21 +627,31 @@ object ScrobbleDeduplicator {
     private fun effectiveDurationMs(e: ScrobbleEventEntity): Long =
         maxOf(e.durationMs, e.listenedMs).takeIf { it > 0L } ?: 210_000L
 
-    private fun crossOriginAlignmentDeltaMs(a: ScrobbleEventEntity, b: ScrobbleEventEntity): Long {
+    private fun crossOriginAlignmentDeltaMs(
+        a: ScrobbleEventEntity,
+        b: ScrobbleEventEntity,
+        minDurationMs: Long,
+    ): Long {
         val startA = effectiveStartMs(a)
         val startB = effectiveStartMs(b)
         val scrobA = a.scrobbledAtMs.takeIf { it > 0L } ?: startA
         val scrobB = b.scrobbledAtMs.takeIf { it > 0L } ?: startB
 
-        // Compare start-to-start and scrobble-to-scrobble. Deliberately avoid comparing
-        // (startA + duration) vs startB because a legitimate back-to-back replay starts
-        // right when Play #1 ends!
-        var best = minOf(abs(startA - startB), abs(scrobA - scrobB))
+        val startGap = abs(startA - startB)
+        // Two starts at least ~one song apart are distinct plays, full stop. Never let one
+        // play's mid-song scrobble time collide with a back-to-back replay's scrobble/start.
+        val distinctPlayGap = (minDurationMs * 0.85).toLong().coerceAtLeast(60_000L)
+        if (startGap >= distinctPlayGap) return startGap
+
+        // Compare start-to-start and scrobble-to-scrobble.
+        var best = minOf(startGap, abs(scrobA - scrobB))
         if (scrobA > startA + 10_000L) {
-            best = minOf(best, abs(scrobA - startB))
+            val d = abs(scrobA - startB)
+            if (d <= CROSS_ORIGIN_SCROB_TO_START_TOLERANCE_MS) best = minOf(best, d)
         }
         if (scrobB > startB + 10_000L) {
-            best = minOf(best, abs(startA - scrobB))
+            val d = abs(startA - scrobB)
+            if (d <= CROSS_ORIGIN_SCROB_TO_START_TOLERANCE_MS) best = minOf(best, d)
         }
         return best
     }

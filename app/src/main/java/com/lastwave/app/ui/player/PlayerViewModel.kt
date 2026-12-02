@@ -616,6 +616,7 @@ class PlayerViewModel @Inject constructor(
     private var probeLyricsJob: Job? = null
 
     private var currentTrackLyricsKey: String? = null
+    private var currentTrackLyricsSongIdentity: String? = null
     private var lyricsJob: Job? = null
     private var spotLyricsOverride: Pair<com.lastwave.app.data.local.LyricsProvider?, Set<com.lastwave.app.data.local.LyricsProvider>> = Pair(null, emptySet())
 
@@ -658,16 +659,20 @@ class PlayerViewModel @Inject constructor(
                 settingsPreferences.settings.map { it.wordByWordLyrics }.distinctUntilChanged(),
             ) { track, wordByWord -> track to wordByWord }.collect { (track, wordByWord) ->
                 val key = track?.let { "${it.videoId ?: ""}|${it.artist}|${it.title}|$wordByWord" }
+                val songIdentity = track?.let { "${it.artist.trim().lowercase()}|${it.title.trim().lowercase()}" }
                 if (key != currentTrackLyricsKey) {
-                    // Only the last field (word-by-word) differs on a same-song refresh.
-                    val songChanged = key?.substringBeforeLast('|') != currentTrackLyricsKey?.substringBeforeLast('|')
+                    // Only treat genuinely different (artist, title) songs as a track change:
+                    // learning or swapping a videoId mid-song on the same recording must NOT
+                    // blank active synced lyrics into Loading or glitch AOD lyric animations!
+                    val songChanged = songIdentity != currentTrackLyricsSongIdentity
                     currentTrackLyricsKey = key
-                    spotLyricsOverride = Pair(null, emptySet())
-                    probeLyricsJob?.cancel()
-                    _lyricsProviderStatuses.value = emptyMap()
+                    currentTrackLyricsSongIdentity = songIdentity
+                    if (songChanged) {
+                        spotLyricsOverride = Pair(null, emptySet())
+                        probeLyricsJob?.cancel()
+                        _lyricsProviderStatuses.value = emptyMap()
+                    }
                     if (track != null) {
-                        // The fetch waits for audio plus a settle delay (up to ~11 s); the old
-                        // song's lines must not stay up meanwhile, where a tap seeks the new song.
                         if (songChanged) _lyricsState.value = LyricsUiState.Loading
                         loadLyrics(track, forceRefresh = false)
                     } else {

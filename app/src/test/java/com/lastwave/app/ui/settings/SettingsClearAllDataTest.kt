@@ -278,7 +278,9 @@ class SettingsClearAllDataTest {
         coVerify(exactly = 0) { playlistRepository.clearAll() }
         coVerify(exactly = 0) { discoverRepository.clearRecommendationExclusions() }
         assertThat(viewModel.uiState.value.toastMessage).isEqualTo("Couldn't clear saved data. Please try again.")
-        assertThat(viewModel.uiState.value.showClearAllConfirm).isTrue()
+        // The confirm sheet is dismissed up-front (it swaps for the busy state), so the
+        // toast — not the sheet — is what tells the user the clear did not happen.
+        assertThat(viewModel.uiState.value.showClearAllConfirm).isFalse()
         verify(exactly = 1) { musicPlayer.stopAndClear(clearSession = true) }
 
         order.clear()

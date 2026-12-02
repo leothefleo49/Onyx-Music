@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.4.5] - 2026-12-02
+
+### 🎯 Right Song, Every Time
+* **Strict title / remix / duration matching across every resolver** (`TextMatch`, `InnerTubeMusicApi*`, `LosslessMusicApi`, `LinkPlaybackResolver`, `InnerTubeMusicApiStreamResolver`): a remix, cover, sped-up, nightcore or same-artist-different-song result is rejected instead of being played — the candidate has to be the *take* you asked for, whatever service it originally came from.
+* **Multi-band spectral + onset audio verification** (`BeatMatchVerifier`, `AudioEnvelopeReader`): candidates are checked against the wanted audio in the background and only pass at a ~99.5 % match, so a wrong stream never wins the race for playback.
+* **videoId pinning, overnight resume and stream re-verification** (`MusicPlayer`, `MusicPlayerQueue`, `PlayerViewModel`): the selected video identity is pinned for the whole session, and a swapped or expired stream is re-verified before it keeps playing.
+* **No more phantom playlist songs** (`YtMusicLibraryManager.addTrack`): a track with no YouTube identity is never resolved by a fuzzy InnerTube guess any more — a wrong guess used to land in your real YouTube Music playlist and then get synced straight back into Onyx as a song you never added. Duplicate detection now also reports "not added" instead of a false success.
+
+### 🔊 Bluetooth & Network Handoff
+* **Exact active-device routing on Android 13+** plus BLE headset/speaker/broadcast and A2DP device callbacks (`AudioOutputRouteMonitor`), so switching between two connected Bluetooth sinks — or waking a sink out of sniff mode — is picked up immediately instead of leaving playback on the old route.
+* **Wi-Fi ↔ mobile handoff no longer drops the route** (`NetworkMonitor`): losing the default network now re-reads the real active route rather than emitting an empty one, and regaining it re-publishes immediately.
+* **AVRCP drift resync tuning + resync verification** (`MusicPlaybackService`): a Bluetooth progress bar that runs ahead of the real playhead is corrected without spamming resyncs, and an external Play command is re-verified at 1.1 s / 2 s so a car head unit never keeps counting up while audio is stalled.
+
+### ⬆️ Updater & AOD Quality of Life
+* **Deferred update prompt** (`MainActivity`, `AppUpdateManager`): Android's install permission dialog only appears when you next open Onyx, instead of popping up over your screen at any moment and interrupting whatever you are doing.
+* **New "AOD quick toggles" setting** (`SettingsPreferences`, `AmbienceSettings`, `SettingsScreen`): switch off the on-screen style cycler and the Lyrics On/Off pills inside the always-on display so it stays locked to your saved defaults — cleaner and consistent.
+
+### ✅ Verification
+* New `v145` regression suite (15 tests) covering wrong-song/remix rejection, audio-verification sizing, the deferred update prompt and the AOD toggle; full unit suite re-baselined and green.
+
 ## [1.3.5] - 2026-11-30
 
 ### ✨ Added

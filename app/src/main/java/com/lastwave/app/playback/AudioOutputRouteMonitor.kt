@@ -1,13 +1,19 @@
 package com.lastwave.app.playback
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.MediaRouter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,8 +42,9 @@ data class ActiveAudioOutput(
 )
 
 /**
- * Monitors the active hardware audio output route (Bluetooth A2DP/BLE, USB DAC,
- * Wired 3.5mm/USB-C analog headphones, or Built-in Speakers) and computes
+ * Monitors the active hardware audio output route (Bluetooth A2DP/BLE — including
+ * multipoint / Media Output switcher handoffs between two connected Bluetooth sinks,
+ * USB DAC, Wired 3.5mm/USB-C analog headphones, or Built-in Speakers) and computes
  * automatic optimal playback recommendations for Smart Auto-Best Output Mode.
  */
 @Singleton
@@ -45,6 +52,7 @@ class AudioOutputRouteMonitor @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val mediaRouter = context.getSystemService(Context.MEDIA_ROUTER_SERVICE) as? MediaRouter
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val _activeOutput = MutableStateFlow(detectCurrentOutput())
@@ -53,16 +61,61 @@ class AudioOutputRouteMonitor @Inject constructor(
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             refresh()
+            mainHandler.postDelayed({ refresh() }, 180L)
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
             refresh()
+            mainHandler.postDelayed({ refresh() }, 180L)
+        }
+    }
+
+    private val mediaRouterCallback = object : MediaRouter.SimpleCallback() {
+        override fun onRouteSelected(router: MediaRouter?, type: Int, info: MediaRouter.RouteInfo?) {
+            refresh()
+        }
+
+        override fun onRouteUnselected(router: MediaRouter?, type: Int, info: MediaRouter.RouteInfo?) {
+            refresh()
+        }
+
+        override fun onRouteChanged(router: MediaRouter?, info: MediaRouter.RouteInfo?) {
+            refresh()
+        }
+    }
+
+    private val btActiveDeviceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            refresh()
+            mainHandler.postDelayed({ refresh() }, 250L)
         }
     }
 
     init {
         runCatching {
             audioManager?.registerAudioDeviceCallback(deviceCallback, mainHandler)
+        }
+        mainHandler.post {
+            runCatching {
+                mediaRouter?.addCallback(
+                    MediaRouter.ROUTE_TYPE_LIVE_AUDIO,
+                    mediaRouterCallback,
+                    MediaRouter.CALLBACK_FLAG_UNFILTERED_EVENTS,
+                )
+            }
+        }
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction("android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED")
+                addAction("android.bluetooth.action.LE_AUDIO_ACTIVE_DEVICE_CHANGED")
+                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            }
+            ContextCompat.registerReceiver(
+                context,
+                btActiveDeviceReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
         }
     }
 
@@ -73,42 +126,86 @@ class AudioOutputRouteMonitor @Inject constructor(
         }
     }
 
+    private fun isUsbOutputType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+
+    private fun isWiredOutputType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+            type == AudioDeviceInfo.TYPE_AUX_LINE
+
+    private fun isBluetoothOutputType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+                type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                    type == AudioDeviceInfo.TYPE_BLE_BROADCAST
+                ))
+
     private fun detectCurrentOutput(): ActiveAudioOutput {
         val am = audioManager ?: return ActiveAudioOutput()
+
+        // 1. On Android 13+ (API 33+), AudioManager reports the exact device(s) actively routed
+        // for USAGE_MEDIA — catching Output Switcher changes between two connected BT sinks!
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val routed = runCatching {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                am.getAudioDevicesForAttributes(attrs)
+            }.getOrDefault(emptyList())
+            routed.firstOrNull { isUsbOutputType(it.type) }?.let { return buildOutputFor(it, AudioRouteKind.USB_DAC) }
+            routed.firstOrNull { isWiredOutputType(it.type) }?.let { return buildOutputFor(it, AudioRouteKind.WIRED) }
+            routed.firstOrNull { isBluetoothOutputType(it.type) }?.let { return buildOutputFor(it, AudioRouteKind.BLUETOOTH) }
+            routed.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.let {
+                return buildOutputFor(it, AudioRouteKind.SPEAKER)
+            }
+        }
+
         val devices = runCatching {
             am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         }.getOrDefault(emptyList())
 
-        // Priority: USB DAC > Wired Headphones > Bluetooth A2DP/BLE > Built-in Speaker
-        val usbDevice = devices.firstOrNull { info ->
-            info.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                info.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                info.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
-        }
-        if (usbDevice != null) {
+        val selectedRoute = runCatching {
+            mediaRouter?.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO)
+        }.getOrNull()
+        val selectedRouteName = runCatching {
+            selectedRoute?.getName(context)?.toString()?.trim().orEmpty()
+        }.getOrDefault("")
+        val selectedIsBluetooth = runCatching {
+            selectedRoute?.deviceType == MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH
+        }.getOrDefault(false)
+
+        // Priority: USB DAC > Wired Headphones > Active Bluetooth A2DP/BLE > Built-in Speaker
+        val usbDevice = devices.firstOrNull { isUsbOutputType(it.type) }
+        if (usbDevice != null && !selectedIsBluetooth) {
             return buildOutputFor(usbDevice, AudioRouteKind.USB_DAC)
         }
 
-        val wiredDevice = devices.firstOrNull { info ->
-            info.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                info.type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
-                info.type == AudioDeviceInfo.TYPE_AUX_LINE
-        }
-        if (wiredDevice != null) {
+        val wiredDevice = devices.firstOrNull { isWiredOutputType(it.type) }
+        if (wiredDevice != null && !selectedIsBluetooth) {
             return buildOutputFor(wiredDevice, AudioRouteKind.WIRED)
         }
 
-        val btDevice = devices.firstOrNull { info ->
-            info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
-                    info.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                        info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
-                        info.type == AudioDeviceInfo.TYPE_BLE_BROADCAST
-                    ))
-        }
-        if (btDevice != null) {
-            return buildOutputFor(btDevice, AudioRouteKind.BLUETOOTH)
+        val btCandidates = devices.filter { isBluetoothOutputType(it.type) }
+        if (btCandidates.isNotEmpty()) {
+            // When two Bluetooth devices are simultaneously connected (e.g. earbuds + car/speaker),
+            // match MediaRouter's active route name so switching devices emits a distinct deviceKey!
+            val matchedBt = if (selectedRouteName.isNotBlank()) {
+                btCandidates.firstOrNull { info ->
+                    val prod = runCatching { info.productName?.toString()?.trim().orEmpty() }.getOrDefault("")
+                    prod.isNotBlank() && (
+                        prod.equals(selectedRouteName, ignoreCase = true) ||
+                            selectedRouteName.contains(prod, ignoreCase = true) ||
+                            prod.contains(selectedRouteName, ignoreCase = true)
+                        )
+                }
+            } else null
+            return buildOutputFor(matchedBt ?: btCandidates.last(), AudioRouteKind.BLUETOOTH, selectedRouteName.takeIf { selectedIsBluetooth })
         }
 
         val speakerDevice = devices.firstOrNull { info ->
@@ -121,8 +218,13 @@ class AudioOutputRouteMonitor @Inject constructor(
         }
     }
 
-    private fun buildOutputFor(info: AudioDeviceInfo, kind: AudioRouteKind): ActiveAudioOutput {
-        val rawName = runCatching { info.productName?.toString()?.trim().orEmpty() }.getOrDefault("")
+    private fun buildOutputFor(
+        info: AudioDeviceInfo,
+        kind: AudioRouteKind,
+        preferredRouteName: String? = null,
+    ): ActiveAudioOutput {
+        val rawName = preferredRouteName?.takeIf { it.isNotBlank() }
+            ?: runCatching { info.productName?.toString()?.trim().orEmpty() }.getOrDefault("")
         val cleanName = if (rawName.isBlank() || rawName.equals(Build.MODEL, ignoreCase = true) && kind == AudioRouteKind.SPEAKER) {
             kind.label
         } else {

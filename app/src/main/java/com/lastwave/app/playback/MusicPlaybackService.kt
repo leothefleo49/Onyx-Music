@@ -176,6 +176,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     @Volatile internal var nowPlayingInFlight = false
     internal var accumulatedMs = 0L
     internal var lastPositionMs = 0L
+    internal var nearStartConfirmTicks = 0
     internal var startedAtEpochSec = 0L
     internal var submissionAttempted = false
     internal var retryCount = 0
@@ -228,6 +229,9 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     internal var lastSessionSpeed: Float = 0f
     private var avrcpVerifyJob: Job? = null
     private var avrcpSyncJob: Job? = null
+    private var headsetHookClickJob: Job? = null
+    private var headsetHookClickCount: Int = 0
+    @Volatile internal var lastExternalSkipAtMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -281,8 +285,24 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                         musicPlayer.pause()
                         publishSystemState(musicPlayer.state.value, force = true)
                     }
-                    override fun onSkipToNext() = musicPlayer.next()
-                    override fun onSkipToPrevious() = musicPlayer.previous()
+                    override fun onSkipToNext() {
+                        avrcpVerifyJob?.cancel()
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastExternalSkipAtMs < 250L) return
+                        lastExternalSkipAtMs = now
+                        promoteForPlayback()
+                        musicPlayer.next()
+                        publishSystemState(musicPlayer.state.value, force = true)
+                    }
+                    override fun onSkipToPrevious() {
+                        avrcpVerifyJob?.cancel()
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastExternalSkipAtMs < 250L) return
+                        lastExternalSkipAtMs = now
+                        promoteForPlayback()
+                        musicPlayer.previous()
+                        publishSystemState(musicPlayer.state.value, force = true)
+                    }
                     override fun onSeekTo(pos: Long) = musicPlayer.seekTo(pos)
                     override fun onFastForward() {
                         val st = musicPlayer.state.value
@@ -316,8 +336,31 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                             if (isHandledKey) {
                                 if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
                                     when (keyEvent.keyCode) {
-                                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                                         KeyEvent.KEYCODE_HEADSETHOOK -> {
+                                            // Support standard 1-tap Play/Pause, 2-tap Skip Next, 3-tap Skip Previous
+                                            // on Bluetooth earbuds, wired inline remotes, and steering-wheel buttons.
+                                            headsetHookClickCount = (headsetHookClickCount + 1).coerceAtMost(3)
+                                            headsetHookClickJob?.cancel()
+                                            if (headsetHookClickCount >= 3) {
+                                                headsetHookClickCount = 0
+                                                onSkipToPrevious()
+                                            } else {
+                                                headsetHookClickJob = scope.launch {
+                                                    delay(280L)
+                                                    val clicks = headsetHookClickCount
+                                                    headsetHookClickCount = 0
+                                                    when (clicks) {
+                                                        1 -> {
+                                                            val st = musicPlayer.state.value
+                                                            if (st.isPlaying || st.isBuffering) onPause() else onPlay()
+                                                        }
+                                                        2 -> onSkipToNext()
+                                                        else -> if (clicks >= 3) onSkipToPrevious()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                                             val st = musicPlayer.state.value
                                             if (st.isPlaying || st.isBuffering) onPause() else onPlay()
                                         }
@@ -345,7 +388,10 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                     // disappears and I have to reopen the app". The
                     // notification's own Stop action and ACTION_STOP still do
                     // the destructive stop.
-                    override fun onStop() = musicPlayer.pause()
+                    override fun onStop() {
+                        avrcpVerifyJob?.cancel()
+                        musicPlayer.pause()
+                    }
                     override fun onSkipToQueueItem(id: Long) = musicPlayer.seekToQueueItem(id.toInt())
                     override fun onSetShuffleMode(shuffleMode: Int) {
                         musicPlayer.setShuffleEnabled(shuffleMode != PlaybackStateCompat.SHUFFLE_MODE_NONE)
@@ -510,23 +556,26 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     private fun scheduleExternalPlayVerification() {
         avrcpVerifyJob?.cancel()
         avrcpVerifyJob = scope.launch {
-            delay(600L)
-            publishSystemState(musicPlayer.state.value, force = true)
-            delay(1_200L)
-            val st = musicPlayer.state.value
-            val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
-            if (st.isPlaying && !st.isBuffering && !actuallyPlaying) {
-                android.util.Log.w("MusicPlaybackService", "External Play did not reach live audio rendering — retrying resume & syncing AVRCP")
-                musicPlayer.resume(fromExternalController = true)
+            repeat(2) { attempt ->
+                // Allow 1.1s before the first check so Bluetooth A2DP / LE Audio sinks waking
+                // from sniff mode finish AVDTP START without being interrupted mid-handshake.
+                delay(if (attempt == 0) 1_100L else 2_000L)
+                publishSystemState(musicPlayer.state.value, force = true)
+                val st = musicPlayer.state.value
+                val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
+                if (st.isPlaying && !st.isBuffering && !actuallyPlaying) {
+                    android.util.Log.w("MusicPlaybackService", "External Play did not reach live audio rendering (attempt ${attempt + 1}) - retrying resume & syncing AVRCP")
+                    musicPlayer.resume(fromExternalController = true)
+                }
+                publishSystemState(musicPlayer.state.value, force = true)
             }
-            publishSystemState(musicPlayer.state.value, force = true)
         }
     }
 
     /**
      * Periodically checks whether an AVRCP head unit's extrapolated seek position has drifted
      * from the real audio playhead (e.g., transient stall or route handoff) and forces a clean
-     * PlaybackStateCompat resync whenever drift exceeds 1.5s or playing truth disagrees.
+     * PlaybackStateCompat resync whenever drift exceeds 3s or playing truth disagrees.
      */
     private fun startAvrcpDriftWatcher() {
         avrcpSyncJob?.cancel()

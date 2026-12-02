@@ -77,7 +77,7 @@ class SpotifyPlaylistWriter @Inject constructor(
             ?: return@withContext AddResult(false, errorMessage = "Connect Spotify to add tracks to Spotify playlists")
         val clientToken = spotifyAuthRepository.getClientToken()
 
-        val trackUri = resolveSpotifyTrackUri(track)
+        val trackUri = resolveSpotifyTrackUri(track, forceRefresh = true)
             ?: return@withContext AddResult(false, errorMessage = "Couldn't match '${track.title}' on Spotify")
 
         val playlistUri = "spotify:playlist:$cleanPlaylistId"
@@ -114,10 +114,10 @@ class SpotifyPlaylistWriter @Inject constructor(
      * Resolves a track to its `spotify:track:<id>` URI using direct metadata first,
      * falling back to [SpotifyTrackMatcher] (ISRC + catalog fuzzy match).
      */
-    suspend fun resolveSpotifyTrackUri(track: PlayableTrack): String? = withContext(Dispatchers.IO) {
+    suspend fun resolveSpotifyTrackUri(track: PlayableTrack, forceRefresh: Boolean = false): String? = withContext(Dispatchers.IO) {
         SpotifyTrackNormalizer.extractSpotifyUri(track)?.let { return@withContext it }
         try {
-            when (val match = spotifyTrackMatcher.resolveTrack(track)) {
+            when (val match = spotifyTrackMatcher.resolveTrack(track, forceRefresh = forceRefresh, minConfidence = 0.55f)) {
                 is SpotifyMatchResult.Matched -> {
                     SpotifyTrackNormalizer.extractSpotifyUri(match.entity.spotifyUri)
                 }

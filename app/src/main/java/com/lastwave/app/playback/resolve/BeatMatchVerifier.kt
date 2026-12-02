@@ -1,10 +1,15 @@
 package com.lastwave.app.playback.resolve
 
+import com.lastwave.app.data.music.TextMatch
 import com.lastwave.app.data.video.ALIGNMENT_HOP_MS
 import com.lastwave.app.data.video.AudioEnvelopeReader
+import com.lastwave.app.data.video.AudioFingerprint
 import com.lastwave.app.data.video.onsetEnvelope
 import java.io.File
+import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
@@ -12,17 +17,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 
 /**
- * Pause-tolerant and quality/bitrate-invariant beat & onset matcher.
+ * Pause-tolerant, codec-invariant multi-feature audio verifier (Onset + 3-Band Spectral Contour).
  *
- * Compares the positive log-energy onset derivative (50ms hop) of a reference
- * clip (e.g. a 30s Spotify preview MP3, even at 96 kbps) against a candidate
- * stream across arbitrary positive/negative lag offsets (handling extended
- * intros, outros, and silence padding). Piano covers, lo-fi flips, and relaxing
- * re-beats exhibit completely different transient spacing and fail correlation,
- * whereas lower-bitrate encodes or extended-intro cuts of the true master lock
- * onto the exact beat grid.
+ * Compares both the positive log-energy onset derivative AND the normalized sub-bass (<200 Hz),
+ * low-mid (200–850 Hz), and vocal/melodic (850–3200 Hz) contours (50ms hop) of an official 30s
+ * reference preview (Spotify / Apple iTunes / Deezer) against a candidate stream across all valid
+ * lag offsets.
+ *
+ * Unrelated songs, piano/acoustic/lofi covers, and DJ/club/phonk/sped-up remixes fail either
+ * rhythmic transient alignment or multi-band harmonic/spectral alignment, whereas genuine
+ * lossy/lossless/Hi-Res masters (including official videos with extended intros) lock onto the
+ * exact millisecond offset with high multi-band correlation.
  */
 internal object BeatMatchVerifier {
 
@@ -32,40 +41,201 @@ internal object BeatMatchVerifier {
         val bestOffsetMs: Long,
         val isConfirmedSameRecording: Boolean,
         val isRejectedDifferentBeat: Boolean,
+        val spectralCorrelation: Float = correlation,
+    )
+
+    data class ReferencePreviewHit(
+        val previewUrl: String,
+        val durationMs: Long?,
     )
 
     private const val MIN_OVERLAP_MS = 12_000
-    private const val CONFIRM_CORRELATION = 0.40f
-    private const val REJECT_CORRELATION = 0.22f
-    private const val MIN_PEAK_MARGIN = 1.12f
+    private const val MIN_CANDIDATE_COVERAGE_FOR_REJECT_MS = 75_000L
+    private const val CONFIRM_CORRELATION = 0.50f
+    private const val REJECT_CORRELATION = 0.30f
+    private const val MULTIBAND_CONFIRM_COMBINED = 0.48f
+    private const val MULTIBAND_CONFIRM_ONSET = 0.38f
+    private const val MULTIBAND_CONFIRM_SPECTRAL = 0.34f
+    private const val MULTIBAND_REJECT_COMBINED = 0.31f
+    private const val MULTIBAND_REJECT_SPECTRAL = 0.16f
+    private const val MIN_PEAK_MARGIN = 1.20f
+    private const val MULTIBAND_MIN_PEAK_MARGIN = 1.15f
     private const val PEAK_EXCLUSION_MS = 1_000
+    private const val DEFAULT_CANDIDATE_SECONDS = 150
+    private const val DEFAULT_TIMEOUT_MS = 10_000L
+    private const val LOSSLESS_TIMEOUT_MS = 16_000L
+    private const val MAX_LOSSY_CANDIDATE_BYTES = 6_000_000L
+    private const val MAX_LOSSLESS_CANDIDATE_BYTES = 22_000_000L
 
-    private val envelopeCache = Collections.synchronizedMap(
-        object : LinkedHashMap<String, FloatArray>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean = size > 96
+    private val fingerprintCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, AudioFingerprint>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AudioFingerprint>?): Boolean = size > 96
         },
     )
 
-    private val rejectedVideoIdsByPreview = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
-    private val confirmedVideoIdByPreview = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val rejectedVideoIdsByKey = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    private val confirmedVideoIdByKey = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val previewUrlByTrackKey = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    fun rejectedVideoIdsFor(previewUrl: String): Set<String> =
-        rejectedVideoIdsByPreview[previewUrl]?.toSet().orEmpty()
+    /** Canonical cache key for a (title, artist) pair when `previewUrl` is absent (e.g. Stats -> List). */
+    fun trackKey(title: String, artist: String): String {
+        val cleanTitle = title.trim().lowercase().replace(Regex("\\s+"), " ")
+        val cleanArtist = artist.trim().lowercase().replace(Regex("\\s+"), " ")
+        if (cleanTitle.isBlank()) return ""
+        return "track:$cleanTitle|$cleanArtist"
+    }
 
-    fun confirmedVideoIdFor(previewUrl: String): String? =
-        confirmedVideoIdByPreview[previewUrl]
+    fun rememberPreviewUrl(trackKey: String, previewUrl: String) {
+        if (trackKey.isNotBlank() && previewUrl.isNotBlank()) {
+            previewUrlByTrackKey[trackKey] = previewUrl
+        }
+    }
 
-    fun recordVerification(previewUrl: String, videoId: String, result: BeatMatchResult) {
-        if (previewUrl.isBlank() || videoId.isBlank()) return
-        if (result.isConfirmedSameRecording) {
-            confirmedVideoIdByPreview[previewUrl] = videoId
-            rejectedVideoIdsByPreview[previewUrl]?.remove(videoId)
-        } else if (result.isRejectedDifferentBeat) {
-            rejectedVideoIdsByPreview
-                .computeIfAbsent(previewUrl) { Collections.synchronizedSet(linkedSetOf()) }
-                .add(videoId)
-            if (confirmedVideoIdByPreview[previewUrl] == videoId) {
-                confirmedVideoIdByPreview.remove(previewUrl)
+    fun cachedPreviewUrlFor(trackKey: String): String? =
+        trackKey.takeIf { it.isNotBlank() }?.let(previewUrlByTrackKey::get)
+
+    /**
+     * Estimates realistic stream bitrate (bps) for prefix download sizing so 16-bit and
+     * 24-bit FLAC streams (where `bitrateKbps` is often null) download enough audio to
+     * reach chorus-centered 30s previews instead of starving at 128 kbps (~4-15s of intro).
+     */
+    fun estimateCandidateBitrateBps(
+        reportedBitrateKbps: Int?,
+        isLossless: Boolean,
+        bitDepth: Int?,
+        samplingRateKHz: Double?,
+    ): Int {
+        if (reportedBitrateKbps != null && reportedBitrateKbps > 0) {
+            return (reportedBitrateKbps * 1_000).coerceIn(64_000, 6_000_000)
+        }
+        if (!isLossless) return 160_000
+        val rate = samplingRateKHz ?: 44.1
+        val depth = bitDepth ?: 16
+        return when {
+            rate > 96.0 -> 4_600_000
+            rate > 48.0 || depth > 16 -> 2_600_000
+            else -> 1_050_000
+        }
+    }
+
+    /**
+     * Builds a collision-free cache key for a candidate stream's onset/spectral fingerprint.
+     * NEVER strips query strings from YouTube `googlevideo.com/videoplayback?...` URLs
+     * because the stream identity lives inside the query parameters.
+     */
+    internal fun envelopeCacheKey(url: String, explicitKey: String = ""): String {
+        if (explicitKey.isNotBlank()) return "id:$explicitKey"
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+        val hex = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            hex.append(String.format("%02x", b))
+        }
+        return "url:$hex"
+    }
+
+    fun rejectedVideoIdsFor(previewUrl: String?, trackKey: String = ""): Set<String> {
+        val out = linkedSetOf<String>()
+        previewUrl?.takeIf { it.isNotBlank() }?.let { rejectedVideoIdsByKey[it]?.let(out::addAll) }
+        trackKey.takeIf { it.isNotBlank() }?.let { rejectedVideoIdsByKey[it]?.let(out::addAll) }
+        return out
+    }
+
+    fun confirmedVideoIdFor(previewUrl: String?, trackKey: String = ""): String? {
+        previewUrl?.takeIf { it.isNotBlank() }?.let { confirmedVideoIdByKey[it] }?.let { return it }
+        trackKey.takeIf { it.isNotBlank() }?.let { confirmedVideoIdByKey[it] }?.let { return it }
+        return null
+    }
+
+    fun recordVerification(
+        previewUrl: String?,
+        videoId: String,
+        result: BeatMatchResult,
+        trackKey: String = "",
+    ) {
+        if (videoId.isBlank()) return
+        val keys = listOfNotNull(
+            previewUrl?.takeIf { it.isNotBlank() },
+            trackKey.takeIf { it.isNotBlank() },
+        )
+        if (keys.isEmpty()) return
+        for (key in keys) {
+            if (result.isConfirmedSameRecording) {
+                confirmedVideoIdByKey[key] = videoId
+                rejectedVideoIdsByKey[key]?.remove(videoId)
+            } else if (result.isRejectedDifferentBeat) {
+                rejectedVideoIdsByKey
+                    .computeIfAbsent(key) { Collections.synchronizedSet(linkedSetOf()) }
+                    .add(videoId)
+                if (confirmedVideoIdByKey[key] == videoId) {
+                    confirmedVideoIdByKey.remove(key)
+                }
+            }
+        }
+    }
+
+    /**
+     * Secondary unauthenticated reference preview lookup via Deezer public catalog API
+     * when neither the track itself nor Apple iTunes has a 30s preview clip.
+     */
+    suspend fun fetchDeezerPreview(
+        http: OkHttpClient,
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Int? = null,
+    ): ReferencePreviewHit? = withContext(Dispatchers.IO) {
+        if (title.isBlank()) return@withContext null
+        withTimeoutOrNull(4_000L) {
+            try {
+                val query = listOf(TextMatch.baseTitle(title).trim().ifBlank { title.trim() }, artist.trim())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val client = http.newBuilder()
+                    .connectTimeout(3, TimeUnit.SECONDS)
+                    .readTimeout(3, TimeUnit.SECONDS)
+                    .build()
+                val req = Request.Builder()
+                    .url("https://api.deezer.com/search?q=$encoded&limit=10")
+                    .header("Accept", "application/json")
+                    .build()
+                val body = client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    resp.body?.string()
+                } ?: return@withTimeoutOrNull null
+
+                val data = JSONObject(body).optJSONArray("data") ?: return@withTimeoutOrNull null
+                var bestPreview: String? = null
+                var bestDurationMs: Long? = null
+                var bestDiff = Int.MAX_VALUE
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val preview = item.optString("preview").trim()
+                    if (preview.isBlank() || !preview.startsWith("http")) continue
+                    val candTitle = item.optString("title").trim()
+                    val candArtist = item.optJSONObject("artist")?.optString("name")?.trim().orEmpty()
+                    val candAlbum = item.optJSONObject("album")?.optString("title")?.trim()
+                    val candDurSec = item.optInt("duration", 0)
+                    if (candTitle.isBlank()) continue
+                    if (artist.isNotBlank() && !TextMatch.isVerifiedArtistMatch(candArtist, artist, candTitle)) continue
+                    if (!TextMatch.isSameTake(candTitle, title, artist, candidateAlbum = candAlbum)) continue
+                    if (!TextMatch.isSafeTitleMatch(candTitle, title, artist)) continue
+                    val diff = if (expectedDurationSeconds != null && expectedDurationSeconds > 0 && candDurSec > 0) {
+                        val d = abs(candDurSec - expectedDurationSeconds)
+                        if (d > 10) continue
+                        d
+                    } else 0
+                    if (diff < bestDiff) {
+                        bestDiff = diff
+                        bestPreview = preview
+                        bestDurationMs = candDurSec.takeIf { it > 0 }?.times(1_000L)
+                        if (diff <= 1) break
+                    }
+                }
+                bestPreview?.let { ReferencePreviewHit(it, bestDurationMs) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                null
             }
         }
     }
@@ -128,6 +298,110 @@ internal object BeatMatchVerifier {
         )
     }
 
+    /**
+     * Joint onset + 3-band spectral/tonal contour correlation at aligned lags.
+     * Catches same-BPM remixes, piano/acoustic/lofi arrangements, and wrong songs while
+     * refusing to falsely reject a candidate when only a short prefix was downloaded.
+     */
+    fun computeMultiBandMatchConfidence(
+        reference: AudioFingerprint,
+        candidate: AudioFingerprint,
+        expectedCandidateDurationMs: Long? = null,
+    ): BeatMatchResult {
+        val refOnsets = onsetEnvelope(reference.rms)
+        val candOnsets = onsetEnvelope(candidate.rms)
+        val minOverlap = MIN_OVERLAP_MS / ALIGNMENT_HOP_MS
+        if (refOnsets.size < minOverlap || candOnsets.size < minOverlap) {
+            return BeatMatchResult(0f, 1f, 0L, isConfirmedSameRecording = false, isRejectedDifferentBeat = false, spectralCorrelation = 0f)
+        }
+
+        val minLag = -(refOnsets.size - minOverlap)
+        val maxLag = candOnsets.size - minOverlap
+        val totalLags = maxLag - minLag + 1
+        if (totalLags <= 0) {
+            return BeatMatchResult(0f, 1f, 0L, isConfirmedSameRecording = false, isRejectedDifferentBeat = false, spectralCorrelation = 0f)
+        }
+
+        val onsetCorrs = FloatArray(totalLags)
+        for (idx in 0 until totalLags) {
+            onsetCorrs[idx] = pearsonAtLag(refOnsets, candOnsets, minLag + idx)
+        }
+
+        // Evaluate full 3-band spectral contour around the top distinct onset peaks
+        val exclusion = PEAK_EXCLUSION_MS / ALIGNMENT_HOP_MS
+        val topPeakIndices = ArrayList<Int>(6)
+        repeat(6) {
+            var bestIdx = -1
+            var bestVal = -2f
+            for (idx in 0 until totalLags) {
+                if (topPeakIndices.any { abs(it - idx) <= exclusion }) continue
+                if (onsetCorrs[idx] > bestVal) {
+                    bestVal = onsetCorrs[idx]
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx >= 0) topPeakIndices += bestIdx
+        }
+
+        var chosenIdx = topPeakIndices.firstOrNull() ?: 0
+        var bestCombined = -1f
+        var bestOnset = 0f
+        var bestSpectral = 0f
+        for (peakIdx in topPeakIndices) {
+            for (delta in -2..2) {
+                val idx = (peakIdx + delta).coerceIn(0, totalLags - 1)
+                val lag = minLag + idx
+                val onsetC = onsetCorrs[idx]
+                val lowC = pearsonAtLag(reference.lowBand, candidate.lowBand, lag)
+                val midC = pearsonAtLag(reference.lowMidBand, candidate.lowMidBand, lag)
+                val vocalC = pearsonAtLag(reference.vocalBand, candidate.vocalBand, lag)
+                val specC = 0.30f * lowC + 0.35f * midC + 0.35f * vocalC
+                val combined = 0.55f * onsetC + 0.45f * specC
+                if (combined > bestCombined) {
+                    bestCombined = combined
+                    bestOnset = onsetC
+                    bestSpectral = specC
+                    chosenIdx = idx
+                }
+            }
+        }
+
+        var runnerUpOnset = 0f
+        for (idx in 0 until totalLags) {
+            if (abs(idx - chosenIdx) > exclusion && onsetCorrs[idx] > runnerUpOnset) {
+                runnerUpOnset = onsetCorrs[idx]
+            }
+        }
+        val margin = if (runnerUpOnset > 1e-4f) bestOnset / runnerUpOnset else if (bestOnset > 0f) 2f else 1f
+        val offsetMs = (minLag + chosenIdx).toLong() * ALIGNMENT_HOP_MS
+
+        val confirmed = bestCombined >= MULTIBAND_CONFIRM_COMBINED &&
+            bestOnset >= MULTIBAND_CONFIRM_ONSET &&
+            bestSpectral >= MULTIBAND_CONFIRM_SPECTRAL &&
+            margin >= MULTIBAND_MIN_PEAK_MARGIN
+
+        val decodedCandidateMs = candidate.rms.size.toLong() * ALIGNMENT_HOP_MS
+        val coveredEnoughForRejection = candidate.reachedEndOfStream ||
+            decodedCandidateMs >= MIN_CANDIDATE_COVERAGE_FOR_REJECT_MS ||
+            (expectedCandidateDurationMs != null && expectedCandidateDurationMs > 0L &&
+                decodedCandidateMs >= (expectedCandidateDurationMs * 3L) / 4L)
+
+        val rejected = !confirmed && coveredEnoughForRejection && (
+            bestCombined < MULTIBAND_REJECT_COMBINED ||
+                bestOnset < REJECT_CORRELATION ||
+                bestSpectral < MULTIBAND_REJECT_SPECTRAL
+            )
+
+        return BeatMatchResult(
+            correlation = bestCombined,
+            peakMargin = margin,
+            bestOffsetMs = offsetMs,
+            isConfirmedSameRecording = confirmed,
+            isRejectedDifferentBeat = rejected,
+            spectralCorrelation = bestSpectral,
+        )
+    }
+
     suspend fun verifyStreamAgainstPreview(
         http: OkHttpClient,
         cacheDir: File,
@@ -135,35 +409,52 @@ internal object BeatMatchVerifier {
         candidateUrl: String,
         candidateHeaders: Map<String, String> = emptyMap(),
         candidateBitrateBps: Int = 160_000,
-        timeoutMs: Long = 2_600L,
+        candidateCacheKey: String = "",
+        candidateSeconds: Int = DEFAULT_CANDIDATE_SECONDS,
+        expectedCandidateDurationMs: Long? = null,
+        isLosslessCandidate: Boolean = false,
+        isUnmeteredNetwork: Boolean = true,
+        timeoutMs: Long = if (isLosslessCandidate) LOSSLESS_TIMEOUT_MS else DEFAULT_TIMEOUT_MS,
     ): BeatMatchResult? = withContext(Dispatchers.IO) {
         if (previewUrl.isBlank() || candidateUrl.isBlank()) return@withContext null
         withTimeoutOrNull(timeoutMs) {
             try {
+                if (!cacheDir.exists()) cacheDir.mkdirs()
                 val reader = AudioEnvelopeReader(http, cacheDir)
-                val refOnsets = envelopeCache[previewUrl] ?: run {
-                    val rms = reader.read(
+                val refKey = envelopeCacheKey(previewUrl)
+                val refFp = fingerprintCache[refKey] ?: run {
+                    reader.readFingerprint(
                         url = previewUrl,
                         headers = emptyMap(),
                         bitrate = 128_000,
-                        seconds = 28,
-                    )
-                    onsetEnvelope(rms).also { if (it.isNotEmpty()) envelopeCache[previewUrl] = it }
+                        seconds = 30,
+                        maxBytesCap = 1_500_000L,
+                    ).also { if (!it.isEmpty) fingerprintCache[refKey] = it }
                 }
-                if (refOnsets.isEmpty()) return@withTimeoutOrNull null
+                if (refFp.isEmpty) return@withTimeoutOrNull null
 
-                val candKey = candidateUrl.substringBefore('?')
-                val candOnsets = envelopeCache[candKey] ?: run {
-                    val rms = reader.read(
+                val candKey = envelopeCacheKey(candidateUrl, candidateCacheKey)
+                val effectiveBitrate = candidateBitrateBps.coerceIn(64_000, 6_000_000)
+                val maxBytes = when {
+                    isLosslessCandidate && isUnmeteredNetwork -> MAX_LOSSLESS_CANDIDATE_BYTES
+                    isLosslessCandidate -> 10_000_000L
+                    else -> MAX_LOSSY_CANDIDATE_BYTES
+                }
+                val candFp = fingerprintCache[candKey] ?: run {
+                    reader.readFingerprint(
                         url = candidateUrl,
                         headers = candidateHeaders,
-                        bitrate = candidateBitrateBps.coerceIn(64_000, 1_500_000),
-                        seconds = 65,
-                    )
-                    onsetEnvelope(rms).also { if (it.isNotEmpty()) envelopeCache[candKey] = it }
+                        bitrate = effectiveBitrate,
+                        seconds = candidateSeconds.coerceIn(45, 180),
+                        maxBytesCap = maxBytes,
+                    ).also { if (!it.isEmpty) fingerprintCache[candKey] = it }
                 }
-                if (candOnsets.isEmpty()) return@withTimeoutOrNull null
-                computeBeatMatchConfidence(refOnsets, candOnsets)
+                if (candFp.isEmpty) return@withTimeoutOrNull null
+                computeMultiBandMatchConfidence(
+                    reference = refFp,
+                    candidate = candFp,
+                    expectedCandidateDurationMs = expectedCandidateDurationMs,
+                )
             } catch (c: CancellationException) {
                 throw c
             } catch (_: Throwable) {

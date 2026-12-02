@@ -101,60 +101,116 @@ sealed interface HomeRow {
     data class Artist(val artist: HomeArtistItem, val badge: String?) : HomeRow
 }
 
+private fun canonicalHomeTrackKey(track: HomeTrack): String =
+    com.lastwave.app.data.scrobble.canonicalScrobbleKey(track.artist, track.name)
+        .ifBlank { track.key }
+
+private fun aggregateFallbackTopTracks(tracks: List<HomeTrack>): List<HomeTrack> {
+    if (tracks.isEmpty()) return emptyList()
+    val grouped = LinkedHashMap<String, MutableList<HomeTrack>>()
+    for (t in tracks) {
+        if (t.isNowPlaying) continue
+        grouped.getOrPut(canonicalHomeTrackKey(t)) { mutableListOf() }.add(t)
+    }
+    return grouped.values.map { list ->
+        val first = list.first()
+        val bestArtwork = list.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
+        val bestAlbum = list.firstNotNullOfOrNull { it.album?.takeIf(String::isNotBlank) }
+        val bestDuration = list.firstNotNullOfOrNull { it.durationMs?.takeIf { d -> d > 0L && d != 210_000L } }
+        val summedCount = list.maxOf { it.playCount }.takeIf { it > list.size } ?: list.size
+        first.copy(
+            playCount = summedCount,
+            artworkUrl = bestArtwork ?: first.artworkUrl,
+            album = bestAlbum ?: first.album,
+            durationMs = bestDuration ?: first.durationMs,
+        )
+    }.sortedByDescending { it.playCount }
+}
+
 /** Derives the display list for the current tab — instant, smooth, and accurate. */
 fun HomeUiState.visibleRows(): List<HomeRow> {
     return when (sortMode) {
         HomeSortMode.RECENT -> {
             val dated = allTracks.filter { it.timestampMillis != null }.sortedByDescending { it.timestampMillis }
             val rows = mutableListOf<HomeRow>()
-            nowPlaying?.let { rows += HomeRow.Track(it, badge = null) }
+            val activeNp = nowPlaying
+            activeNp?.let { rows += HomeRow.Track(it, badge = null) }
+            val activeNpKey = activeNp?.let(::canonicalHomeTrackKey)
+            val nowMs = System.currentTimeMillis()
+            val todayCal = Calendar.getInstance()
 
             val dayGroups = dated.groupBy { dateKeyOf(it.timestampMillis ?: 0L) }
             dayGroups.forEach { (_, tracksInDay) ->
                 val firstTrackInDay = tracksInDay.firstOrNull()
-                if (firstTrackInDay != null && firstTrackInDay.timestampMillis != null) {
-                    dateLabelOf(firstTrackInDay.timestampMillis)?.let { rows += HomeRow.DateHeader(it) }
-                }
+                val isTodayGroup = firstTrackInDay?.timestampMillis?.let {
+                    isSameDay(Calendar.getInstance().apply { timeInMillis = it }, todayCal)
+                } == true
                 val seenKeysInDay = mutableSetOf<String>()
-                val countMap = tracksInDay.groupingBy { it.key }.eachCount()
+                val countMap = tracksInDay.groupingBy(::canonicalHomeTrackKey).eachCount()
+                val dayRows = mutableListOf<HomeRow.Track>()
                 tracksInDay.forEach { t ->
-                    if (seenKeysInDay.add(t.key)) {
-                        val count = countMap[t.key] ?: 1
-                        rows += HomeRow.Track(t, badge = if (count > 1) "${count}\u00d7" else null)
+                    val cKey = canonicalHomeTrackKey(t)
+                    if (seenKeysInDay.add(cKey)) {
+                        val count = countMap[cKey] ?: 1
+                        // Avoid showing the exact song currently spinning under Now Playing a
+                        // second time right below it while its single live scrobble just landed.
+                        val isLiveNowPlayingEcho = isTodayGroup &&
+                            activeNpKey != null &&
+                            cKey == activeNpKey &&
+                            count == 1 &&
+                            t.timestampMillis != null &&
+                            kotlin.math.abs(nowMs - t.timestampMillis) <= 8 * 60_000L
+                        if (!isLiveNowPlayingEcho) {
+                            dayRows += HomeRow.Track(t, badge = if (count > 1) "${count}\u00d7" else null)
+                        }
                     }
+                }
+                if (dayRows.isNotEmpty()) {
+                    if (firstTrackInDay != null && firstTrackInDay.timestampMillis != null) {
+                        dateLabelOf(firstTrackInDay.timestampMillis)?.let { rows += HomeRow.DateHeader(it) }
+                    }
+                    rows += dayRows
                 }
             }
             rows
         }
         HomeSortMode.MOST_PLAYED -> {
-            val candidateList = if (topTracksOverall.isNotEmpty()) topTracksOverall else allTracks
+            val candidateList = if (topTracksOverall.isNotEmpty()) {
+                topTracksOverall.filter { !it.isNowPlaying }.sortedByDescending { it.playCount }
+            } else {
+                aggregateFallbackTopTracks(allTracks)
+            }
             val rows = mutableListOf<HomeRow>()
             nowPlaying?.let { rows += HomeRow.Track(it, badge = null) }
-            candidateList.filter { !it.isNowPlaying }.sortedByDescending { it.playCount }.forEach { t ->
+            candidateList.forEach { t ->
                 rows += HomeRow.Track(t, badge = playCountBadge(t.playCount))
             }
             rows
         }
         HomeSortMode.LAST_7_DAYS -> {
-            val candidateList = if (topTracks7Days.isNotEmpty()) topTracks7Days else {
+            val candidateList = if (topTracks7Days.isNotEmpty()) {
+                topTracks7Days.filter { !it.isNowPlaying }.sortedByDescending { it.playCount }
+            } else {
                 val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
-                allTracks.filter { it.timestampMillis != null && it.timestampMillis >= cutoff }
+                aggregateFallbackTopTracks(allTracks.filter { it.timestampMillis != null && it.timestampMillis >= cutoff })
             }
             val rows = mutableListOf<HomeRow>()
             nowPlaying?.let { rows += HomeRow.Track(it, badge = null) }
-            candidateList.filter { !it.isNowPlaying }.sortedByDescending { it.playCount }.forEach { t ->
+            candidateList.forEach { t ->
                 rows += HomeRow.Track(t, badge = playCountBadge(t.playCount))
             }
             rows
         }
         HomeSortMode.LAST_30_DAYS -> {
-            val candidateList = if (topTracks30Days.isNotEmpty()) topTracks30Days else {
+            val candidateList = if (topTracks30Days.isNotEmpty()) {
+                topTracks30Days.filter { !it.isNowPlaying }.sortedByDescending { it.playCount }
+            } else {
                 val cutoff = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000
-                allTracks.filter { it.timestampMillis != null && it.timestampMillis >= cutoff }
+                aggregateFallbackTopTracks(allTracks.filter { it.timestampMillis != null && it.timestampMillis >= cutoff })
             }
             val rows = mutableListOf<HomeRow>()
             nowPlaying?.let { rows += HomeRow.Track(it, badge = null) }
-            candidateList.filter { !it.isNowPlaying }.sortedByDescending { it.playCount }.forEach { t ->
+            candidateList.forEach { t ->
                 rows += HomeRow.Track(t, badge = playCountBadge(t.playCount))
             }
             rows
@@ -275,6 +331,85 @@ class HomeViewModel @Inject constructor(
             localMusic != null &&
                 localMusic.scrobbles > 0L &&
                 (lastFm == null || localMusic.scrobbles > lastFm.scrobbles)
+
+        /**
+         * Merges local Room recent plays with remote Last.fm recent plays using strict 1-to-1
+         * closest-pair canonical matching within a ±180s window.
+         *
+         * Fixes calendar-minute boundary splits (`12:00:59` vs `12:01:01`), millisecond vs
+         * whole-second mismatches, 50%-mark vs start-time skew, and artist/title formatting
+         * differences — while ALWAYS preserving genuine back-to-back replays of the same song!
+         */
+        internal fun mergeUnifiedRecentTracks(
+            localRecent: List<HomeTrack>,
+            remoteRecent: List<HomeTrack>,
+            cap: Int = HOME_TRACK_HISTORY_CAP,
+        ): List<HomeTrack> {
+            if (remoteRecent.isEmpty()) {
+                return localRecent.sortedByDescending { it.timestampMillis ?: 0L }.take(cap)
+            }
+            if (localRecent.isEmpty()) {
+                return remoteRecent.sortedByDescending { it.timestampMillis ?: 0L }.take(cap)
+            }
+
+            val mergedLocal = localRecent.toMutableList()
+            val localKeySets = mergedLocal.map { t ->
+                com.lastwave.app.data.scrobble.canonicalScrobbleKeys(t.artist, t.name)
+                    .ifEmpty { setOf(t.key) }
+            }
+            val localIndicesByKey = HashMap<String, MutableList<Int>>(mergedLocal.size * 2)
+            localKeySets.forEachIndexed { idx, keys ->
+                for (k in keys) {
+                    localIndicesByKey.getOrPut(k) { mutableListOf() }.add(idx)
+                }
+            }
+            val matchedLocal = BooleanArray(mergedLocal.size)
+            val unmatchedRemote = mutableListOf<HomeTrack>()
+
+            for (remote in remoteRecent) {
+                val remoteTs = remote.timestampMillis
+                val remoteKeys = com.lastwave.app.data.scrobble.canonicalScrobbleKeys(remote.artist, remote.name)
+                    .ifEmpty { setOf(remote.key) }
+
+                var bestIdx = -1
+                var bestDelta = Long.MAX_VALUE
+                if (remoteTs != null) {
+                    val candidateIndices = LinkedHashSet<Int>()
+                    for (k in remoteKeys) {
+                        localIndicesByKey[k]?.let(candidateIndices::addAll)
+                    }
+                    for (idx in candidateIndices) {
+                        if (matchedLocal[idx]) continue
+                        val localTs = mergedLocal[idx].timestampMillis ?: continue
+                        val delta = kotlin.math.abs(localTs - remoteTs)
+                        if (delta <= UNIFIED_RECENT_MERGE_WINDOW_MS && delta < bestDelta) {
+                            bestDelta = delta
+                            bestIdx = idx
+                        }
+                    }
+                }
+
+                if (bestIdx >= 0) {
+                    matchedLocal[bestIdx] = true
+                    val local = mergedLocal[bestIdx]
+                    mergedLocal[bestIdx] = local.copy(
+                        playCount = maxOf(local.playCount, remote.playCount),
+                        artworkUrl = local.artworkUrl?.takeIf(String::isNotBlank) ?: remote.artworkUrl,
+                        album = local.album?.takeIf(String::isNotBlank) ?: remote.album,
+                        durationMs = local.durationMs?.takeIf { it > 0L && it != 210_000L } ?: remote.durationMs,
+                        videoId = local.videoId?.takeIf(String::isNotBlank) ?: remote.videoId,
+                    )
+                } else {
+                    unmatchedRemote += remote
+                }
+            }
+
+            return (mergedLocal + unmatchedRemote)
+                .sortedByDescending { it.timestampMillis ?: 0L }
+                .take(cap)
+        }
+
+        private const val UNIFIED_RECENT_MERGE_WINDOW_MS = 180_000L
     }
 
     private val _uiState = MutableStateFlow(HomeUiState())
@@ -290,6 +425,7 @@ class HomeViewModel @Inject constructor(
     private var cachedTopTracks: List<HomeTrack> = emptyList()
     private var latestLastFmStats: HomeStats? = null
     private var latestLocalMusicStats: com.lastwave.app.data.repository.LocalStatsRepository.LocalStats? = null
+    private var latestRemoteRecentTracks: List<HomeTrack> = emptyList()
     private var profileLoadJob: Job? = null
     private var fallbackForcedMostPlayed: Boolean = false
 
@@ -391,10 +527,11 @@ class HomeViewModel @Inject constructor(
                             val unifiedStats = mergeUnifiedHomeStats(remoteBase, localMusic.stats)
                             if (shouldUseUnifiedLocalCharts(remoteBase, localMusic.stats)) {
                                 cachedTopTracks = localMusic.topTracks
-                                val mergedRecent = (localMusic.recentTracks + state.allTracks)
-                                    .distinctBy { it.key to (it.timestampMillis?.div(60_000L)) }
-                                    .sortedByDescending { it.timestampMillis ?: 0L }
-                                    .take(HOME_TRACK_HISTORY_CAP)
+                                val mergedRecent = mergeUnifiedRecentTracks(
+                                    localRecent = localMusic.recentTracks,
+                                    remoteRecent = latestRemoteRecentTracks,
+                                    cap = HOME_TRACK_HISTORY_CAP,
+                                )
                                 base.copy(
                                     stats = unifiedStats,
                                     allTracks = mergedRecent.ifEmpty { state.allTracks },
@@ -590,11 +727,15 @@ class HomeViewModel @Inject constructor(
         val effectiveStats = if (isFriend) data.stats else (mergeUnifiedHomeStats(data.stats, localMusic?.stats) ?: data.stats)
         cachedTopTracks = if (useUnifiedLocal && !localMusic?.topTracks.isNullOrEmpty()) localMusic!!.topTracks else data.topTracks
         val (lastFmNowPlaying, merged) = mergeRecentWithTop(data.recent.nowPlaying, data.recent.tracks, cachedTopTracks)
+        if (!isFriend) {
+            latestRemoteRecentTracks = merged
+        }
         val finalTracks = if (useUnifiedLocal && localMusic != null && localMusic.recentTracks.isNotEmpty()) {
-            (localMusic.recentTracks + merged)
-                .distinctBy { it.key to (it.timestampMillis?.div(60_000L)) }
-                .sortedByDescending { it.timestampMillis ?: 0L }
-                .take(HOME_TRACK_HISTORY_CAP)
+            mergeUnifiedRecentTracks(
+                localRecent = localMusic.recentTracks,
+                remoteRecent = merged,
+                cap = HOME_TRACK_HISTORY_CAP,
+            )
         } else {
             merged
         }
@@ -819,13 +960,17 @@ class HomeViewModel @Inject constructor(
                             latestLastFmStats = freshStats
                         }
                         val localMusic = if (_uiState.value.isViewingFriend) null else latestLocalMusicStats
+                        if (!_uiState.value.isViewingFriend) {
+                            latestRemoteRecentTracks = merged
+                        }
                         val useUnifiedLocal = !_uiState.value.isViewingFriend &&
                             shouldUseUnifiedLocalCharts(freshStats ?: latestLastFmStats, localMusic?.stats)
                         val finalMerged = if (useUnifiedLocal && localMusic != null && localMusic.recentTracks.isNotEmpty()) {
-                            (localMusic.recentTracks + merged)
-                                .distinctBy { it.key to (it.timestampMillis?.div(60_000L)) }
-                                .sortedByDescending { it.timestampMillis ?: 0L }
-                                .take(HOME_TRACK_HISTORY_CAP)
+                            mergeUnifiedRecentTracks(
+                                localRecent = localMusic.recentTracks,
+                                remoteRecent = merged,
+                                cap = HOME_TRACK_HISTORY_CAP,
+                            )
                         } else {
                             merged
                         }
@@ -877,11 +1022,28 @@ class HomeViewModel @Inject constructor(
             try {
                 homeRepository.fetchRecentTracks(page = current.page + 1, username = current.viewingUsername).onSuccess { page ->
                     val (_, merged) = mergeRecentWithTop(null, page.tracks, cachedTopTracks)
+                    if (!current.isViewingFriend) {
+                        val existingRemote = latestRemoteRecentTracks.map { it.key to it.timestampMillis }.toSet()
+                        val newRemote = merged.filter { (it.key to it.timestampMillis) !in existingRemote }
+                        latestRemoteRecentTracks = latestRemoteRecentTracks + newRemote
+                    }
                     _uiState.update { state ->
-                        val existingKeys = state.allTracks.map { it.key to it.timestampMillis }.toSet()
-                        val newOnes = merged.filter { (it.key to it.timestampMillis) !in existingKeys }
+                        val localMusic = if (state.isViewingFriend) null else latestLocalMusicStats
+                        val useUnifiedLocal = !state.isViewingFriend &&
+                            shouldUseUnifiedLocalCharts(latestLastFmStats ?: state.stats, localMusic?.stats)
+                        val updatedTracks = if (useUnifiedLocal && localMusic != null && localMusic.recentTracks.isNotEmpty()) {
+                            mergeUnifiedRecentTracks(
+                                localRecent = localMusic.recentTracks,
+                                remoteRecent = latestRemoteRecentTracks,
+                                cap = maxOf(HOME_TRACK_HISTORY_CAP, state.allTracks.size + merged.size),
+                            )
+                        } else {
+                            val existingKeys = state.allTracks.map { it.key to it.timestampMillis }.toSet()
+                            val newOnes = merged.filter { (it.key to it.timestampMillis) !in existingKeys }
+                            state.allTracks + newOnes
+                        }
                         state.copy(
-                            allTracks = state.allTracks + newOnes,
+                            allTracks = updatedTracks,
                             page = page.page,
                             totalPages = page.totalPages,
                         )
@@ -1081,15 +1243,30 @@ class HomeViewModel @Inject constructor(
                     val (lastFmNp, merged) = mergeRecentWithTop(page.nowPlaying, page.tracks, cachedTopTracks)
                     val resolvedNp = if (_uiState.value.isViewingFriend) lastFmNp else deriveOwnNowPlaying()
                     notifyNowPlayingArtwork(resolvedNp)
+                    if (!_uiState.value.isViewingFriend) {
+                        latestRemoteRecentTracks = merged
+                    }
                     _uiState.update { state ->
                         val baseStats = state.stats
                         val resolvedStats = if (baseStats != null && baseStats.scrobbles <= 0L && page.totalScrobbles > 0L) {
                             baseStats.copy(scrobbles = page.totalScrobbles)
                         } else baseStats
+                        val localMusic = if (state.isViewingFriend) null else latestLocalMusicStats
+                        val useUnifiedLocal = !state.isViewingFriend &&
+                            shouldUseUnifiedLocalCharts(latestLastFmStats ?: resolvedStats, localMusic?.stats)
+                        val unifiedTracks = if (useUnifiedLocal && localMusic != null && localMusic.recentTracks.isNotEmpty()) {
+                            mergeUnifiedRecentTracks(
+                                localRecent = localMusic.recentTracks,
+                                remoteRecent = merged,
+                                cap = HOME_TRACK_HISTORY_CAP,
+                            )
+                        } else {
+                            merged
+                        }
                         state.copy(
                             stats = resolvedStats,
                             nowPlaying = resolvedNp,
-                            allTracks = merged,
+                            allTracks = unifiedTracks,
                             page = page.page,
                             totalPages = page.totalPages,
                         )

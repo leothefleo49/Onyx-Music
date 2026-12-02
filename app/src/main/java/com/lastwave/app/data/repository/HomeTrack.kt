@@ -19,8 +19,10 @@ data class HomeTrack(
     /** YouTube id pinned at list time by [HomeRepository.filterPlayable], so
      *  home taps resolve directly instead of searching at play time. */
     val videoId: String? = null,
+    val album: String? = null,
+    val durationMs: Long? = null,
 ) {
-    val key: String get() = "${name.lowercase()}|${artist.lowercase()}"
+    val key: String get() = "${name.trim().lowercase()}|${artist.trim().lowercase()}"
 }
 
 enum class HomeSortMode { RECENT, MOST_PLAYED, LAST_7_DAYS, LAST_30_DAYS, TOP_ALBUMS, TOP_ARTISTS }

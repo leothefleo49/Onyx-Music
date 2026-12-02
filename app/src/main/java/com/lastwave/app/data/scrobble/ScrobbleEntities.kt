@@ -41,6 +41,14 @@ fun normalizeScrobbleTrackKey(artist: String, title: String): String =
 fun canonicalScrobbleKey(artist: String, title: String): String =
     com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer.canonicalTrackKey(title, artist)
 
+/**
+ * Full set of cross-platform canonical keys for a track (primary artist + every
+ * collaborator and sorted collaborator tuple), so collaborator-order differences
+ * across Onyx, Spotify, YouTube Music, and Last.fm still collapse reliably.
+ */
+fun canonicalScrobbleKeys(artist: String, title: String): Set<String> =
+    com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer.canonicalTrackKeys(title, artist)
+
 @Entity(
     tableName = "scrobble_events",
     indices = [

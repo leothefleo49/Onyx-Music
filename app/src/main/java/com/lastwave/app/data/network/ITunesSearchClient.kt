@@ -39,6 +39,7 @@ data class ITunesSong(
     val discNumber: Int? = null,
     val discCount: Int? = null,
     val contentAdvisoryRating: String? = null,
+    val previewUrl: String? = null,
     @SerialName("isStreamable") val isStreamable: Boolean? = null,
 )
 
@@ -48,6 +49,8 @@ private data class ITunesSearchResponse(
     val results: List<ITunesSong> = emptyList(),
 )
 
+private data class CachedITunesMatch(val song: ITunesSong?)
+
 @Singleton
 class ITunesSearchClient @Inject constructor(
     private val okHttpClient: OkHttpClient,
@@ -56,6 +59,27 @@ class ITunesSearchClient @Inject constructor(
         ignoreUnknownKeys = true
         isLenient = true
         coerceInputValues = true
+    }
+
+    private val bestMatchCache = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, CachedITunesMatch>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, CachedITunesMatch>?,
+            ): Boolean = size > BEST_MATCH_CACHE_CAPACITY
+        },
+    )
+
+    private fun cacheKey(title: String, artist: String, country: String?): String =
+        "${title.trim().lowercase()}|${artist.trim().lowercase()}|${country?.trim()?.lowercase().orEmpty()}"
+
+    /** Zero-latency read of a previously resolved iTunes match (used for duration/preview hints). */
+    fun peekCachedMatch(
+        title: String,
+        artist: String,
+        country: String? = null,
+    ): ITunesSong? {
+        if (title.isBlank()) return null
+        return bestMatchCache[cacheKey(title, artist, country)]?.song
     }
 
     suspend fun searchSongs(
@@ -99,8 +123,18 @@ class ITunesSearchClient @Inject constructor(
         country: String? = null,
     ): ITunesSong? = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext null
+        val key = cacheKey(title, artist, country)
+        bestMatchCache[key]?.let { cached ->
+            val song = cached.song
+            val expectedMs = durationSeconds?.takeIf { it > 0 }?.times(1_000L)
+            if (song == null || expectedMs == null || song.trackTimeMillis == null ||
+                abs(song.trackTimeMillis - expectedMs) <= MAX_DURATION_DIFF_MS
+            ) {
+                return@withContext song
+            }
+        }
 
-        findBest(title, artist, durationSeconds, country)
+        val resolved = findBest(title, artist, durationSeconds, country)
             ?: run {
                 val cleanedTitle = LrclibLyricsApi.cleanTrackTitle(title)
                 val cleanedArtist = LrclibLyricsApi.cleanArtistName(artist)
@@ -108,6 +142,8 @@ class ITunesSearchClient @Inject constructor(
                     findBest(cleanedTitle, cleanedArtist, durationSeconds, country)
                 } else null
             }
+        bestMatchCache[key] = CachedITunesMatch(resolved)
+        resolved
     }
 
     private suspend fun findBest(
@@ -117,7 +153,7 @@ class ITunesSearchClient @Inject constructor(
         country: String?,
     ): ITunesSong? {
         val query = if (artist.isNotBlank()) "$title $artist" else title
-        val results = searchSongs(query = query, limit = 5, country = country)
+        val results = searchSongs(query = query, limit = 8, country = country)
         if (results.isEmpty()) return null
 
         val expectedMs = durationSeconds?.takeIf { it > 0 }?.times(1_000L)
@@ -131,7 +167,8 @@ class ITunesSearchClient @Inject constructor(
                 compareBy<ITunesSong>(
                     { !it.trackName.equals(title, ignoreCase = true) && !LrclibLyricsApi.cleanTrackTitle(it.trackName.orEmpty()).equals(cleanReqTitle, ignoreCase = true) },
                     { artist.isNotBlank() && !it.artistName.equals(artist, ignoreCase = true) && !LrclibLyricsApi.cleanArtistName(it.artistName.orEmpty()).equals(cleanReqArtist, ignoreCase = true) },
-                    { durationDiff(it.trackTimeMillis, expectedMs) }
+                    { durationDiff(it.trackTimeMillis, expectedMs) },
+                    { it.previewUrl.isNullOrBlank() },
                 )
             )
     }
@@ -214,5 +251,6 @@ class ITunesSearchClient @Inject constructor(
     companion object {
         private const val USER_AGENT = "LastWave"
         private const val MAX_DURATION_DIFF_MS = 12_000L
+        private const val BEST_MATCH_CACHE_CAPACITY = 256
     }
 }

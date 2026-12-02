@@ -77,6 +77,8 @@ class LocalStatsRepository @Inject constructor(
                     artworkUrl = ev.artworkUrl,
                     timestampMillis = ev.scrobbledAtMs,
                     playCount = countByKey[ev.trackKey] ?: 1,
+                    album = ev.album.ifBlank { null },
+                    durationMs = ev.durationMs.takeIf { it > 0L && it != 210_000L },
                 )
             }
 
@@ -134,6 +136,8 @@ class LocalStatsRepository @Inject constructor(
                     artworkUrl = list.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl,
                     timestampMillis = latest.scrobbledAtMs,
                     playCount = list.size,
+                    album = list.firstOrNull { it.album.isNotBlank() }?.album,
+                    durationMs = list.firstNotNullOfOrNull { it.durationMs.takeIf { d -> d > 0L && d != 210_000L } },
                 )
             }
     }
@@ -173,6 +177,8 @@ class LocalStatsRepository @Inject constructor(
                     artworkUrl = track.artworkUrl,
                     timestampMillis = null,
                     playCount = count,
+                    album = track.album?.takeIf { it.isNotBlank() },
+                    durationMs = track.durationMs?.takeIf { it > 0L },
                 )
             }
 

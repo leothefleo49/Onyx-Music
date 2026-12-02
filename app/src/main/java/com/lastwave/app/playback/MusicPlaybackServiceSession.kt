@@ -114,13 +114,74 @@ internal fun MusicPlaybackService.cleanTrackMetadata(title: String, artist: Stri
         ).also { cleanedMetadata = it }
     }
 
+private const val SCROBBLE_STATE_PREFS = "onyx_scrobble_state"
+private const val KEY_LAST_SCROBBLE_CANONICAL = "last_canonical_key"
+private const val KEY_LAST_SCROBBLE_STARTED_SEC = "last_started_sec"
+private const val KEY_LAST_SCROBBLE_DURATION_MS = "last_duration_ms"
+private const val KEY_LAST_SCROBBLE_SAVED_MS = "last_saved_ms"
+
+private data class PersistedScrobbleState(
+    val canonicalKey: String,
+    val startedAtSec: Long,
+    val durationMs: Long,
+    val savedAtMs: Long,
+)
+
+private fun MusicPlaybackService.persistLastScrobbledPlay(
+    canonicalKey: String,
+    startedAtSec: Long,
+    durationMs: Long,
+) {
+    if (canonicalKey.isBlank() || startedAtSec <= 0L) return
+    runCatching {
+        getSharedPreferences(SCROBBLE_STATE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_SCROBBLE_CANONICAL, canonicalKey)
+            .putLong(KEY_LAST_SCROBBLE_STARTED_SEC, startedAtSec)
+            .putLong(KEY_LAST_SCROBBLE_DURATION_MS, durationMs)
+            .putLong(KEY_LAST_SCROBBLE_SAVED_MS, System.currentTimeMillis())
+            .apply()
+    }
+}
+
+private fun MusicPlaybackService.loadPersistedScrobbledPlay(): PersistedScrobbleState? =
+    runCatching {
+        val prefs = getSharedPreferences(SCROBBLE_STATE_PREFS, Context.MODE_PRIVATE)
+        val key = prefs.getString(KEY_LAST_SCROBBLE_CANONICAL, null)?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val started = prefs.getLong(KEY_LAST_SCROBBLE_STARTED_SEC, 0L)
+        val dur = prefs.getLong(KEY_LAST_SCROBBLE_DURATION_MS, 0L)
+        val saved = prefs.getLong(KEY_LAST_SCROBBLE_SAVED_MS, 0L)
+        if (started <= 0L || saved <= 0L) null else PersistedScrobbleState(key, started, dur, saved)
+    }.getOrNull()
+
 internal fun MusicPlaybackService.detectTransition(state: MusicPlayerState) {
-        val track = state.current ?: return
+        val track = state.current
+        if (track == null) {
+            // Queue cleared/stopped: finalize any pending track cleanly and reset session state so
+            // restarting the same track later starts fresh without leaking stale counters.
+            finalizePendingPreviousTrack()
+            detectedKey = ""
+            pendingPreviousTrack = null
+            pendingPreviousStartedAt = 0L
+            nowPlayingAnnouncedKey = ""
+            accumulatedMs = 0L
+            lastPositionMs = 0L
+            nearStartConfirmTicks = 0
+            retryCount = 0
+            startedAtEpochSec = 0L
+            submissionAttempted = false
+            return
+        }
         val isEpisode = track.mediaType != com.lastwave.app.playback.MediaType.SONG ||
             !track.showId.isNullOrBlank() ||
             track.artist.equals("Podcast", ignoreCase = true)
         val (cleanTitle, cleanArtist) = cleanTrackMetadata(track.title, track.artist)
-        val key = if (isEpisode) "podcast:${track.videoId.orEmpty()}" else "${cleanArtist.lowercase()}|${cleanTitle.lowercase()}"
+        val canonicalKey = com.lastwave.app.data.scrobble.canonicalScrobbleKey(cleanArtist, cleanTitle)
+        val key = if (isEpisode) {
+            "podcast:${track.videoId.orEmpty()}"
+        } else {
+            canonicalKey.ifBlank { "${cleanArtist.lowercase()}|${cleanTitle.lowercase()}" }
+        }
         if (key == detectedKey) {
             if (state.isPlaying && key != nowPlayingAnnouncedKey) {
                 announceNowPlaying(state)
@@ -129,59 +190,95 @@ internal fun MusicPlaybackService.detectTransition(state: MusicPlayerState) {
         }
 
         // Finalize or submit deferred scrobble for the previous track before switching.
-        val prev = pendingPreviousTrack
-        if (prev != null) {
-            val (prevTitle, prevArtist) = cleanTrackMetadata(prev.title, prev.artist)
-            val prevStartedAt = pendingPreviousStartedAt
-            val prevListened = accumulatedMs
-            val prevDuration = prev.durationMs?.takeIf { it > 0L } ?: 180_000L
-            val percent = if (settings.scrobblePercent in 25..90) settings.scrobblePercent else 50
-            val threshold = minOf(prevDuration * percent / 100, 4 * 60_000L).coerceAtLeast(30_000L)
-            val completedNaturally = prevListened >= (prevDuration * 0.85).toLong()
-            if (submissionAttempted) {
-                // Update the already-scrobbled event with full listened time & completion/skip status.
-                scope.launch(Dispatchers.IO) {
-                    runCatching {
-                        scrobbleRepository.finalizeScrobblePlayback(
-                            artist = prevArtist,
-                            track = prevTitle,
-                            startedAtSec = prevStartedAt,
-                            finalListenedMs = prevListened,
-                            durationMs = prevDuration,
-                            completedNaturally = completedNaturally,
-                        )
-                    }
-                }
-            } else if (prevListened >= threshold) {
-                scope.launch(Dispatchers.IO) {
-                    runCatching {
-                        scrobbleRepository.scrobble(
-                            artist = prevArtist,
-                            track = prevTitle,
-                            album = prev.album,
-                            timestampSec = prevStartedAt,
-                            durationMs = prevDuration,
-                            listenedMs = prevListened,
-                        )
-                    }.onFailure { error ->
-                        android.util.Log.e("MusicPlaybackService", "Deferred scrobble failed", error)
-                    }
+        finalizePendingPreviousTrack()
+
+        val nowMs = System.currentTimeMillis()
+        // If starting playback mid-song (e.g. external app handoff from Spotify/YT Music at 1:45
+        // or resuming after service restart), back-anchor startedAtEpochSec by positionMs so our
+        // timestamp aligns with the external app's play start time instead of double-counting!
+        val effDur = state.durationMs.takeIf { it > 0L } ?: (track.durationMs?.takeIf { it > 0L } ?: 600_000L)
+        val clampedResumePos = state.positionMs.coerceIn(0L, effDur)
+        val initialStartedAtSec = if (clampedResumePos > 5_000L) {
+            (nowMs - clampedResumePos) / 1000L
+        } else {
+            nowMs / 1000L
+        }
+
+        // Guard against service death / notification swipe / pause-resume re-scrobbling the
+        // second half of a track that was already scrobbled in this ongoing play.
+        var restoredAlreadyScrobbled = false
+        var restoredStartedAtSec = initialStartedAtSec
+        if (!isEpisode && clampedResumePos > 12_000L) {
+            val saved = loadPersistedScrobbledPlay()
+            if (saved != null && saved.canonicalKey == key) {
+                val maxAgeMs = maxOf(saved.durationMs + 5 * 60_000L, 15 * 60_000L)
+                val maxStartSkewSec = maxOf((saved.durationMs / 1000L) + 120L, 300L)
+                if ((nowMs - saved.savedAtMs) in 0L..maxAgeMs &&
+                    abs(initialStartedAtSec - saved.startedAtSec) <= maxStartSkewSec
+                ) {
+                    restoredAlreadyScrobbled = true
+                    restoredStartedAtSec = saved.startedAtSec
                 }
             }
         }
 
         detectedKey = key
         pendingPreviousTrack = if (isEpisode) null else track
-        pendingPreviousStartedAt = System.currentTimeMillis() / 1000
+        pendingPreviousStartedAt = restoredStartedAtSec
         nowPlayingAnnouncedKey = ""
-        accumulatedMs = 0
-        lastPositionMs = 0
+        accumulatedMs = 0L
+        lastPositionMs = clampedResumePos
+        nearStartConfirmTicks = 0
         retryCount = 0
-        startedAtEpochSec = System.currentTimeMillis() / 1000
-        submissionAttempted = false
+        startedAtEpochSec = restoredStartedAtSec
+        submissionAttempted = restoredAlreadyScrobbled
 
         if (state.isPlaying) {
             announceNowPlaying(state)
+        }
+    }
+
+private fun MusicPlaybackService.finalizePendingPreviousTrack() {
+        val prev = pendingPreviousTrack ?: return
+        val (prevTitle, prevArtist) = cleanTrackMetadata(prev.title, prev.artist)
+        val prevStartedAt = pendingPreviousStartedAt
+        val prevListened = accumulatedMs
+        val prevDuration = prev.durationMs?.takeIf { it > 0L } ?: 180_000L
+        val percent = if (settings.scrobblePercent in 25..90) settings.scrobblePercent else 50
+        val threshold = minOf(prevDuration * percent / 100, 4 * 60_000L).coerceAtLeast(30_000L)
+        val completedNaturally = prevListened >= (prevDuration * 0.85).toLong()
+        if (submissionAttempted) {
+            // Update the already-scrobbled event with full listened time & completion/skip status.
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    scrobbleRepository.finalizeScrobblePlayback(
+                        artist = prevArtist,
+                        track = prevTitle,
+                        startedAtSec = prevStartedAt,
+                        finalListenedMs = prevListened,
+                        durationMs = prevDuration,
+                        completedNaturally = completedNaturally,
+                    )
+                }
+            }
+        } else if (prevListened >= threshold) {
+            val prevKey = com.lastwave.app.data.scrobble.canonicalScrobbleKey(prevArtist, prevTitle)
+                .ifBlank { "${prevArtist.lowercase()}|${prevTitle.lowercase()}" }
+            persistLastScrobbledPlay(prevKey, prevStartedAt, prevDuration)
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    scrobbleRepository.scrobble(
+                        artist = prevArtist,
+                        track = prevTitle,
+                        album = prev.album,
+                        timestampSec = prevStartedAt,
+                        durationMs = prevDuration,
+                        listenedMs = prevListened,
+                    )
+                }.onFailure { error ->
+                    android.util.Log.e("MusicPlaybackService", "Deferred scrobble failed", error)
+                }
+            }
         }
     }
 
@@ -198,7 +295,8 @@ internal fun MusicPlaybackService.announceNowPlaying(state: MusicPlayerState) {
         // all fire once the cooldown clears.
         if (nowPlayingInFlight) return
         val (cleanTitle, cleanArtist) = cleanTrackMetadata(track.title, track.artist)
-        val key = "${cleanArtist.lowercase()}|${cleanTitle.lowercase()}"
+        val key = com.lastwave.app.data.scrobble.canonicalScrobbleKey(cleanArtist, cleanTitle)
+            .ifBlank { "${cleanArtist.lowercase()}|${cleanTitle.lowercase()}" }
         nowPlayingAnnouncedKey = key
         nowPlayingInFlight = true
         scope.launch(Dispatchers.IO) {
@@ -287,7 +385,8 @@ internal fun MusicPlaybackService.startDetector() {
                 }
 
                 val (cleanTitle, cleanArtist) = cleanTrackMetadata(track.title, track.artist)
-                val key = "${cleanArtist.lowercase()}|${cleanTitle.lowercase()}"
+                val key = com.lastwave.app.data.scrobble.canonicalScrobbleKey(cleanArtist, cleanTitle)
+                    .ifBlank { "${cleanArtist.lowercase()}|${cleanTitle.lowercase()}" }
 
                 // Announce Now Playing when transitioning to playing or if not yet announced
                 if (state.isPlaying && (!wasPlaying || key != nowPlayingAnnouncedKey)) {
@@ -300,34 +399,54 @@ internal fun MusicPlaybackService.startDetector() {
                 }
                 wasPlaying = state.isPlaying
 
-                if (!state.isPlaying || state.isBuffering) continue
+                if (!state.isPlaying || state.isBuffering || musicPlayer.isStreamSwapInProgress()) {
+                    nearStartConfirmTicks = 0
+                    continue
+                }
 
-                // Check for track replay / restart
-                if (state.positionMs in 1..4_000 && lastPositionMs > 20_000L && accumulatedMs > 15_000L) {
-                    if (submissionAttempted) {
-                        val doneListened = accumulatedMs
-                        val doneStarted = startedAtEpochSec
-                        val doneDur = state.durationMs.takeIf { it > 0L } ?: (track.durationMs ?: 180_000L)
-                        scope.launch(Dispatchers.IO) {
-                            runCatching {
-                                scrobbleRepository.finalizeScrobblePlayback(
-                                    artist = cleanArtist,
-                                    track = cleanTitle,
-                                    startedAtSec = doneStarted,
-                                    finalListenedMs = doneListened,
-                                    durationMs = doneDur,
-                                    completedNaturally = doneListened >= (doneDur * 0.85).toLong(),
-                                )
+                // Calculate effective duration once for restart and threshold checks.
+                val effectiveDuration = state.durationMs.takeIf { it > 0L }
+                    ?: (track.durationMs?.takeIf { it > 0L } ?: 180_000L)
+                val minPriorPosMs = maxOf(20_000L, (effectiveDuration * 0.35).toLong().coerceAtMost(75_000L))
+
+                // Check for genuine track replay / restart (requires 2 consecutive playing ticks near
+                // 0:00..0:05 so a single-tick stream swap, quality upgrade, or seek glitch NEVER resets
+                // submissionAttempted and double-scrobbles the same play!).
+                if (state.positionMs in 0L..5_000L && lastPositionMs >= minPriorPosMs && accumulatedMs >= 20_000L) {
+                    nearStartConfirmTicks++
+                    if (nearStartConfirmTicks >= 2) {
+                        if (submissionAttempted) {
+                            val doneListened = accumulatedMs
+                            val doneStarted = startedAtEpochSec
+                            val doneDur = effectiveDuration
+                            scope.launch(Dispatchers.IO) {
+                                runCatching {
+                                    scrobbleRepository.finalizeScrobblePlayback(
+                                        artist = cleanArtist,
+                                        track = cleanTitle,
+                                        startedAtSec = doneStarted,
+                                        finalListenedMs = doneListened,
+                                        durationMs = doneDur,
+                                        completedNaturally = doneListened >= (doneDur * 0.85).toLong(),
+                                    )
+                                }
                             }
                         }
+                        val restartedAtSec = System.currentTimeMillis() / 1000L
+                        accumulatedMs = 0L
+                        startedAtEpochSec = restartedAtSec
+                        pendingPreviousStartedAt = restartedAtSec
+                        submissionAttempted = false
+                        retryCount = 0
+                        nearStartConfirmTicks = 0
+                        lastPositionMs = state.positionMs
+                        announceNowPlaying(state)
                     }
-                    accumulatedMs = 0L
-                    startedAtEpochSec = System.currentTimeMillis() / 1000
-                    submissionAttempted = false
-                    retryCount = 0
-                    announceNowPlaying(state)
+                    // On tick #1 keep lastPositionMs intact so tick #2 can confirm the genuine restart.
+                } else {
+                    nearStartConfirmTicks = 0
+                    lastPositionMs = state.positionMs
                 }
-                lastPositionMs = state.positionMs
 
                 accumulatedMs += 1_000
 
@@ -337,29 +456,32 @@ internal fun MusicPlaybackService.startDetector() {
 
                 if (submissionAttempted) continue
 
-                // Calculate threshold with fallback for streaming tracks where duration is not yet reported
-                val effectiveDuration = if (state.durationMs > 0) state.durationMs else 180_000L
                 val percent = if (settings.scrobblePercent in 25..90) settings.scrobblePercent else 50
                 val threshold = minOf(effectiveDuration * percent / 100, 4 * 60_000L).coerceAtLeast(30_000L)
 
                 if (accumulatedMs < threshold) continue
 
                 submissionAttempted = true
+                val snapStartedAtSec = startedAtEpochSec
+                val snapListenedMs = accumulatedMs
+                val snapDurationMs = effectiveDuration
+                val snapAlbum = track.album
+                persistLastScrobbledPlay(key, snapStartedAtSec, snapDurationMs)
                 scope.launch(Dispatchers.IO) {
                     runCatching {
                         when (val result = scrobbleRepository.scrobble(
                             artist = cleanArtist,
                             track = cleanTitle,
-                            album = track.album,
-                            timestampSec = startedAtEpochSec,
-                            durationMs = effectiveDuration,
-                            listenedMs = accumulatedMs,
+                            album = snapAlbum,
+                            timestampSec = snapStartedAtSec,
+                            durationMs = snapDurationMs,
+                            listenedMs = snapListenedMs,
                         )) {
                             ScrobbleRepository.Result.Success -> {
 
                                 // Re-announce now playing so Last.fm keeps active status during ongoing playback
                                 if (musicPlayer.state.value.isPlaying) {
-                                    scrobbleRepository.updateNowPlaying(cleanArtist, cleanTitle, track.album)
+                                    scrobbleRepository.updateNowPlaying(cleanArtist, cleanTitle, snapAlbum)
                                 }
                             }
                             ScrobbleRepository.Result.NoSessionKey -> {
@@ -411,7 +533,7 @@ internal fun hasAvrcpPositionDrifted(
     lastPublishedSpeed: Float,
     actualPosMs: Long,
     nowElapsedMs: Long,
-    thresholdMs: Long = 1_500L,
+    thresholdMs: Long = 3_000L,
 ): Boolean {
     if (lastPublishedElapsedMs <= 0L || lastPublishedSpeed <= 0f) return false
     val deltaMs = (nowElapsedMs - lastPublishedElapsedMs).coerceAtLeast(0L)

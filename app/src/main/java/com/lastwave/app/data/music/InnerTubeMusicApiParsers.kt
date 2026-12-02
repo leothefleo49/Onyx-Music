@@ -552,21 +552,29 @@ internal fun InnerTubeMusicApi.directWatchVideoId(renderer: JsonObject): String?
             ?: renderer.obj("doubleTapCommand")?.obj("watchEndpoint")?.string("videoId")
 
 internal fun InnerTubeMusicApi.parseCardShelfSong(renderer: JsonObject): YouTubeMusicTrack? {
-        val videoId = directWatchVideoId(renderer)
+        val subRuns = renderer.obj("subtitle")?.array("runs")?.mapNotNull { it.asObject() }.orEmpty()
+        val subtitleText = subRuns.mapNotNull { it.string("text")?.trim()?.lowercase() }
+        val isNonSongCard = subtitleText.any {
+            it == "artist" || it == "album" || it == "ep" || it == "playlist" ||
+                it == "channel" || it == "profile" || it == "podcast"
+        }
+        val directId = directWatchVideoId(renderer)
             ?: renderer.obj("title")?.array("runs")?.firstOrNull()?.asObject()
                 ?.obj("navigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
             ?: renderer.obj("onTap")?.obj("watchEndpoint")?.string("videoId")
-            ?: findString(renderer, "videoId")
+        if (isNonSongCard && directId == null) return null
+        val videoId = directId
+            ?: (if (!isNonSongCard) findString(renderer, "videoId") else null)
             ?: return null
         val titleRuns = renderer.obj("title")?.array("runs")
         val title = titleRuns?.joinToString("") { it.asObject()?.string("text").orEmpty() }?.trim()?.takeIf(String::isNotBlank)
             ?: renderer.obj("title")?.string("simpleText")?.trim()?.takeIf(String::isNotBlank)
             ?: return null
-        val subRuns = renderer.obj("subtitle")?.array("runs")?.mapNotNull { it.asObject() }.orEmpty()
-        val artist = subRuns.firstOrNull { run ->
+        val artistRuns = subRuns.filter { run ->
             run.obj("navigationEndpoint")?.obj("browseEndpoint")?.string("browseId")?.startsWith("UC") == true
-        }?.string("text") ?: subRuns.mapNotNull { it.string("text") }
-            .firstOrNull { it.isLikelyArtistDetail() }
+        }.mapNotNull { it.string("text")?.trim()?.takeIf(String::isNotBlank) }.distinct()
+        val artist = artistRuns.joinToString(", ").takeIf(String::isNotBlank)
+            ?: subRuns.mapNotNull { it.string("text") }.firstOrNull { it.isLikelyArtistDetail() }
             ?: "Unknown artist"
         val album = subRuns.firstOrNull { run ->
             run.obj("navigationEndpoint")?.obj("browseEndpoint")?.string("browseId")?.startsWith("MPRE") == true
@@ -740,10 +748,11 @@ internal fun InnerTubeMusicApi.parseSong(renderer: JsonObject): YouTubeMusicTrac
         }.orEmpty()
         val allDetailRuns = detailRuns + fixedRuns + (renderer.obj("subtitle")?.array("runs")?.mapNotNull { it.asObject() }.orEmpty())
 
-        val artist = allDetailRuns.firstOrNull { run ->
+        val artistRuns = allDetailRuns.filter { run ->
             run.obj("navigationEndpoint")?.obj("browseEndpoint")?.string("browseId")?.startsWith("UC") == true
-        }?.string("text") ?: allDetailRuns.mapNotNull { it.string("text") }
-            .firstOrNull { it.isLikelyArtistDetail() }
+        }.mapNotNull { it.string("text")?.trim()?.takeIf(String::isNotBlank) }.distinct()
+        val artist = artistRuns.joinToString(", ").takeIf(String::isNotBlank)
+            ?: allDetailRuns.mapNotNull { it.string("text") }.firstOrNull { it.isLikelyArtistDetail() }
             ?: "Unknown artist"
         val album = allDetailRuns.firstOrNull { run ->
             run.obj("navigationEndpoint")?.obj("browseEndpoint")?.string("browseId")?.startsWith("MPRE") == true

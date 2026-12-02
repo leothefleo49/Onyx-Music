@@ -58,7 +58,22 @@ class ArtworkAccentPickTest {
             ),
         )!!
         assertThat(accent.seed).isEqualTo("#1E3A8A")
-        assertThat(accent.second).isEqualTo("#D08020")
+        // The theme is driven by ONE dominant colour (see Md3SchemeBuilder.buildArtworkSchemes):
+        // the orange swatch is not promoted to a second accent, so a stray logo or a
+        // second cover colour can never pull the palette off the seed hue.
+        assertThat(accent.second).isNull()
+    }
+
+    @Test
+    fun secondColourIsNeverPickedEvenWhenADifferentHueCoversRealArea() {
+        val accent = pickArtworkAccent(
+            listOf(
+                rgb(0x1E3A8A) to 3000, // blue
+                rgb(0xD08020) to 2500, // orange, nearly as large
+            ),
+        )!!
+        assertThat(accent.seed).isEqualTo("#1E3A8A")
+        assertThat(accent.second).isNull()
     }
 
     @Test

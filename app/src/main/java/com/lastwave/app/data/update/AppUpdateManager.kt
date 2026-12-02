@@ -298,6 +298,27 @@ class AppUpdateManager @Inject constructor(
             return
         }
 
+        // An update was staged silently while the app was closed and Android would need a
+        // confirmation tap (not the update owner). This is the one moment we show that prompt:
+        // the user just opened Onyx, so it never pops over another app. Once per version.
+        val stagedForPrompt = existingStagedApk()
+        val stagedTarget = stagedVersion ?: _updateInfo.value.latestVersion
+        if (stagedForPrompt != null && activity != null && !activity.isFinishing &&
+            shouldPromptStagedUpdateOnOpen(
+                isAutoInstallEnabled = isAutoInstallEnabled(),
+                isSelfOwned = isSelfOwnedInstaller(),
+                hasInstallPermission = hasInstallPermission(),
+                isNewer = isNewerVersion(stagedTarget, getCurrentVersion()),
+                alreadyPromptedVersion = prefs.getString(KEY_PROMPTED_ON_OPEN_VERSION, null),
+                targetVersion = stagedTarget,
+                isInstalling = _updateInfo.value.isInstalling,
+            )
+        ) {
+            prefs.edit().putString(KEY_PROMPTED_ON_OPEN_VERSION, stagedTarget).apply()
+            applyStagedUpdateNow(activity)
+            return
+        }
+
         // Throttled resume check (10 min cooldown, zero GitHub quota cost via ETag 304).
         val now = SystemClock.elapsedRealtime()
         if (lastCheckElapsedMs == 0L || now - lastCheckElapsedMs >= RESUME_CHECK_COOLDOWN_MS) {
@@ -316,6 +337,9 @@ class AppUpdateManager @Inject constructor(
         val targetVer = stagedVersion ?: _updateInfo.value.latestVersion
         if (!isNewerVersion(targetVer, getCurrentVersion())) return
         if (!hasInstallPermission()) return
+        // Not the update owner: Android would answer a background commit with a confirmation
+        // prompt over whatever app is in front. Keep the APK staged; prompt on next open.
+        if (!isSelfOwnedInstaller()) return
         if (isMusicActivelyPlaying()) {
             watchForIdlePlaybackAndCommit(staged, targetVer)
             return
@@ -364,6 +388,8 @@ class AppUpdateManager @Inject constructor(
             notifyPreDownloadedUpdateOnce(targetVer, needsPermission = true)
             return@withContext true
         }
+        // Staged and verified; the confirmation prompt waits for the next app open.
+        if (!isSelfOwnedInstaller()) return@withContext true
         if (isMusicActivelyPlaying() || AppVisibility.isVisible) {
             watchForIdlePlaybackAndCommit(apkFile, targetVer)
             return@withContext true
@@ -968,6 +994,21 @@ class AppUpdateManager @Inject constructor(
             return
         }
 
+        if (silentBackground && !isSelfOwnedInstaller()) {
+            // Android would show a confirmation prompt for this commit, so never commit from the
+            // background. The verified APK stays staged and onAppForegrounded() prompts on open.
+            _updateInfo.update {
+                it.copy(
+                    isInstalling = false,
+                    installProgress = 1f,
+                    isStagedReady = true,
+                    installMessage = "v$targetVersion downloaded — it will ask to install the next time you open Onyx Music.",
+                )
+            }
+            stagedVersion = targetVersion
+            return
+        }
+
         val playerState = runCatching { musicPlayer.get().state.value }.getOrNull()
         val commitNow = shouldAutoCommitNow(
             silentBackground = silentBackground,
@@ -1003,6 +1044,8 @@ class AppUpdateManager @Inject constructor(
             while (isActive) {
                 delay(1_500L)
                 if (!apkFile.isFile || !isAutoInstallEnabled() || !hasInstallPermission()) return@launch
+                // Without update ownership the commit shows a system prompt; never from the background.
+                if (!isSelfOwnedInstaller()) return@launch
                 if (!isMusicActivelyPlaying() && !AppVisibility.isVisible) {
                     if (idleSinceMs == 0L) {
                         idleSinceMs = SystemClock.elapsedRealtime()
@@ -1294,6 +1337,7 @@ class AppUpdateManager @Inject constructor(
     }
 
     internal fun onInstallerPendingUserAction(confirmIntent: Intent?) {
+        val userStartedInstall = manualSessionAwaitingCallback
         manualSessionAwaitingCallback = false
         manualFallbackJob?.cancel()
         pendingConfirmationIntent = confirmIntent
@@ -1323,8 +1367,10 @@ class AppUpdateManager @Inject constructor(
             return
         }
 
-        // App is backgrounded — post a single clean notification so tapping finishes install in 1 tap.
-        postUpdateConfirmationNotification(context, confirmIntent)
+        // App is backgrounded. Only a install the user started by tapping Update may post a
+        // notification; an automatic one keeps the intent pending and shows it on next app open
+        // (onAppForegrounded delivers pendingConfirmationIntent) instead of interrupting the screen.
+        if (userStartedInstall) postUpdateConfirmationNotification(context, confirmIntent)
     }
 
     internal fun onInstallerStatus(status: Int, statusText: String) {
@@ -1380,6 +1426,7 @@ class AppUpdateManager @Inject constructor(
         internal const val KEY_PENDING_TARGET_VERSION = "pending_target_version"
         internal const val KEY_JUST_AUTO_UPDATED_TO = "just_auto_updated_to"
         internal const val KEY_LAST_NOTIFIED_VERSION = "last_notified_version"
+        internal const val KEY_PROMPTED_ON_OPEN_VERSION = "prompted_on_open_version"
         internal const val UPDATES_DIR_NAME = "updates"
         internal const val STAGED_APK_PREFIX = "onyx_staged_update_"
         internal const val UPDATE_CHANNEL_ID = "onyx_updates_v1"
@@ -1447,6 +1494,24 @@ class AppUpdateManager @Inject constructor(
             isPlaying: Boolean,
             isBuffering: Boolean,
         ): Boolean = !silentBackground || (!isPlaying && !isBuffering)
+
+        /**
+         * A background commit is only invisible when Onyx is the update owner. Otherwise
+         * Android answers it with a confirmation prompt over whatever app is in front.
+         */
+        fun canCommitUpdateInBackground(isSelfOwned: Boolean): Boolean = isSelfOwned
+
+        /** True once per version, when the user opens the app with a staged update that needs a confirmation tap. */
+        fun shouldPromptStagedUpdateOnOpen(
+            isAutoInstallEnabled: Boolean,
+            isSelfOwned: Boolean,
+            hasInstallPermission: Boolean,
+            isNewer: Boolean,
+            alreadyPromptedVersion: String?,
+            targetVersion: String,
+            isInstalling: Boolean,
+        ): Boolean = isAutoInstallEnabled && !isSelfOwned && hasInstallPermission && isNewer &&
+            !isInstalling && targetVersion.isNotBlank() && alreadyPromptedVersion != targetVersion
 
         fun isSelfOwnedInstallerResult(
             sdkInt: Int,

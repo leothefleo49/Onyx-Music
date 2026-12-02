@@ -1176,13 +1176,20 @@ internal suspend fun InnerTubeMusicApi.findBestMatchImpl(
         val isCandidateMatch: (YouTubeMusicTrack) -> Boolean = { candidate ->
             val cleanCandArtist = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
             val notCoverChannel = !TextMatch.isCoverOrDerivativeArtist(candidate.artist, cleanArtist)
-            val strongArtistMatch = cleanArtist.isNotBlank() && notCoverChannel && (
+            val verifiedArtist = cleanArtist.isBlank() ||
+                TextMatch.isVerifiedArtistMatch(candidate.artist, cleanArtist, candidate.title)
+            val strongArtistMatch = cleanArtist.isNotBlank() && notCoverChannel && verifiedArtist && (
                 similarity(cleanCandArtist, cleanArtist) >= 80 ||
                     normalize(cleanCandArtist) == normalize(cleanArtist)
                 )
-            // Hard vetoes first: never pass `candidate.artist` into `isSameTake` (which used to
-            // erase "lofi" / "piano" / "cover" whenever the cover channel's own name contained them),
-            // reject cover/lofi/relaxing channels, and verify album take markers too.
+            // Only allow runtime-only artist override when the requested artist is missing or a generic label.
+            val labelRuntimeOverride = !verifiedArtist &&
+                TextMatch.isGenericOrLabelArtist(cleanArtist) &&
+                TextMatch.isRuntimeConfirmedTitleMatch(candidate.title, title, expectedDurationMs, candidate.durationSeconds)
+            // Hard vetoes first: never pass `candidate.artist` into `isSameTake`,
+            // reject cover/lofi/relaxing channels, verify album take markers,
+            // enforce strict title match (blocking 1-word "clouds" -> "Dark Clouds"),
+            // and enforce strict artist verification (blocking blank/1-char substring accidents).
             notCoverChannel &&
                 TextMatch.isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
                 !TextMatch.isSevereDurationMismatch(
@@ -1190,21 +1197,16 @@ internal suspend fun InnerTubeMusicApi.findBestMatchImpl(
                     candidateSec = candidate.durationSeconds,
                     hasVerifiedArtistMatch = strongArtistMatch,
                 ) &&
-                (maxOf(
-                    similarity(candidate.title, title),
-                    similarity(baseTitle(candidate.title), baseTitle(title)),
-                ) >= 60 || TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist)) &&
-                (cleanArtist.isBlank() ||
-                    similarity(cleanCandArtist, cleanArtist) >= 40 ||
-                    normalize(cleanCandArtist).contains(normalize(cleanArtist)) ||
-                    normalize(cleanArtist).contains(normalize(cleanCandArtist)) ||
-                    (notCoverChannel && normalize(candidate.title).contains(normalize(cleanArtist))) ||
-                    TextMatch.isRuntimeConfirmedTitleMatch(candidate.title, title, expectedDurationMs, candidate.durationSeconds))
+                TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist) &&
+                (verifiedArtist || labelRuntimeOverride)
         }
         fun pick(found: List<YouTubeMusicTrack>): YouTubeMusicTrack? = found.asSequence()
             .filter { it.videoId.isNotBlank() && it.videoId != excludedVideoId && it.videoId !in excludedVideoIds }
             .filter(isCandidateMatch)
-            .maxByOrNull { candidate -> TextMatch.matchScore(candidate, title, cleanArtist, expectedDurationMs) }
+            .map { candidate -> candidate to TextMatch.matchScore(candidate, title, cleanArtist, expectedDurationMs) }
+            .filter { (_, score) -> score >= MIN_RELIABLE_MATCH_SCORE }
+            .maxByOrNull { (_, score) -> score }
+            ?.first
         // Like other YTM clients, retry with looser queries: the full title, then the
         // title alone (a wrong artist credit in the query can push the song out of the results).
         val fallbackQueries = listOf(
@@ -1248,6 +1250,7 @@ internal suspend fun InnerTubeMusicApi.findDownloadCandidatesImpl(
         artist: String,
         excludedVideoIds: Set<String> = emptySet(),
         limit: Int = 6,
+        expectedDurationMs: Long? = null,
     ): List<YouTubeMusicTrack> = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext emptyList()
         val cleanArtist = artist.takeUnless {
@@ -1256,11 +1259,30 @@ internal suspend fun InnerTubeMusicApi.findDownloadCandidatesImpl(
         val cleanTitle = baseTitle(title).trim().ifBlank { title.trim() }
         val queries = linkedSetOf(
             listOf(title.trim(), cleanArtist).filter { it.isNotBlank() }.joinToString(" "),
-            title.trim(),
             listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" "),
+            title.trim(),
             cleanTitle,
         ).filter { it.isNotBlank() }.take(4)
         val merged = linkedMapOf<String, YouTubeMusicTrack>()
+        fun isVerifiedCandidate(candidate: YouTubeMusicTrack): Boolean {
+            val cleanCandArtist = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+            val notCoverChannel = !TextMatch.isCoverOrDerivativeArtist(candidate.artist, cleanArtist)
+            val verifiedArtist = cleanArtist.isBlank() ||
+                TextMatch.isVerifiedArtistMatch(candidate.artist, cleanArtist, candidate.title)
+            val strongArtistMatch = cleanArtist.isNotBlank() && notCoverChannel && verifiedArtist && (
+                similarity(cleanCandArtist, cleanArtist) >= 80 ||
+                    normalize(cleanCandArtist) == normalize(cleanArtist)
+                )
+            return notCoverChannel &&
+                TextMatch.isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
+                !TextMatch.isSevereDurationMismatch(
+                    expectedMs = expectedDurationMs,
+                    candidateSec = candidate.durationSeconds,
+                    hasVerifiedArtistMatch = strongArtistMatch,
+                ) &&
+                TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist) &&
+                verifiedArtist
+        }
         for (query in queries) {
             try {
                 val results = searchSongs(query = query, limit = 15, prefetchStreams = false)
@@ -1272,17 +1294,14 @@ internal suspend fun InnerTubeMusicApi.findDownloadCandidatesImpl(
                 throw cancellation
             } catch (_: Exception) {
             }
-            // Enough to try: downloads resolve candidates serially, so a
-            // huge list only burns the per-track budget. Ten ranked
-            // candidates across the query variants is plenty.
-            if (merged.size >= 10) break
+            val verifiedCount = merged.values.count(::isVerifiedCandidate)
+            if (verifiedCount >= limit.coerceIn(1, 10)) break
         }
         if (merged.isEmpty()) return@withContext emptyList()
-        val ranked = merged.values.sortedByDescending { matchScore(it, title, cleanArtist) }
+        val ranked = merged.values.sortedByDescending { TextMatch.matchScore(it, title, cleanArtist, expectedDurationMs) }
         val plausible = ranked.filter { candidate ->
-            !TextMatch.isCoverOrDerivativeArtist(candidate.artist, cleanArtist) &&
-                TextMatch.isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
-                TextMatch.isSafeTitleMatch(candidate.title, title, cleanArtist)
+            isVerifiedCandidate(candidate) &&
+                TextMatch.matchScore(candidate, title, cleanArtist, expectedDurationMs) >= MIN_RELIABLE_MATCH_SCORE
         }
         plausible.take(limit.coerceIn(1, 10))
     }
@@ -1302,6 +1321,7 @@ internal suspend fun InnerTubeMusicApi.preWarmPlaybackImpl() {
         runCatching { BotGuardTokenGenerator.preWarm(visitor) }
     }
 
+private const val MIN_RELIABLE_MATCH_SCORE = 350
 private const val BOTGUARD_PREWARM_DELAY_MS = 1_200L
 private const val PARALLEL_CLIENT_WAVE_SIZE = 3
 private const val FAST_STREAM_PROBE_TIMEOUT_MS = 900L

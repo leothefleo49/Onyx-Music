@@ -17,16 +17,28 @@ internal object TextMatch {
         Regex("\\bbossa[\\s\\-_]+nova\\b") to "bossanova",
         Regex("\\btype[\\s\\-_]+beats?\\b") to "typebeat",
         Regex("\\bsped[\\s\\-_]+up\\b") to "spedup",
+        Regex("\\bspeed[\\s\\-_]+up\\b") to "spedup",
+        Regex("\\bslowed[\\s\\-_]+down\\b") to "slowed",
         Regex("\\bbass[\\s\\-_]+boosted\\b") to "bassboosted",
+        Regex("\\ba[\\s\\-_]+capp?ella\\b") to "acapella",
+        Regex("\\bday[\\s\\-_]*core\\b") to "daycore",
+        Regex("\\bclub[\\s\\-_]+mix\\b") to "clubmix",
+        Regex("\\bdub[\\s\\-_]+mix\\b") to "dubmix",
+        Regex("\\boriginal[\\s\\-_]+mix\\b") to "original",
+        Regex("\\bdrum[\\s\\-_]*(?:and|&|n)[\\s\\-_]*bass\\b") to "dnb",
     )
 
     val VARIANT_WORDS = setOf(
         "live", "remix", "remixes", "rmx", "karaoke", "cover", "covers", "instrumental",
-        "slowed", "sped", "nightcore", "acoustic", "demo", "edit", "remaster", "remastered",
-        "mono", "stereo", "version", "deluxe", "bonus", "mix", "extended", "radio", "clean",
-        "explicit", "original", "orchestral", "unplugged", "rerecorded", "anniversary", "edition",
+        "slowed", "slow", "sped", "speed", "speedup", "nightcore", "daycore", "pitched", "acoustic", "demo", "edit", "remaster", "remastered",
+        "mono", "stereo", "version", "deluxe", "bonus", "mix", "clubmix", "dubmix", "extended", "radio", "clean",
+        "explicit", "original", "orchestral", "orchestra", "quartet", "choir", "organ", "unplugged", "rerecorded", "anniversary", "edition",
         "vip", "8d", "boosted", "bassboosted", "lofi", "phonk", "spedup", "reverb",
-        "hardstyle", "techno", "rework", "bootleg", "flip", "mashup", "reprise",
+        "hardstyle", "techno", "amapiano", "afrobeat", "afrobeats", "dubstep", "dnb", "ukg",
+        "rework", "bootleg", "flip", "mashup", "reprise", "acapella", "acappella", "cappella", "redux", "rescore",
+        "tiktok", "unreleased", "leak", "loop", "hour", "stripped", "intro", "outro",
+        "interlude", "reaction", "tutorial", "drill", "trap", "jersey", "chopped", "screwed",
+        "freestyle", "snippet",
         // Instrument, chill/sleep/relaxing, and cover/rendition markers that previously
         // slipped past variant & take checks and allowed piano/lofi covers to replace originals:
         "piano", "pianoversion", "lofiversion", "coverversion", "relaxing", "relax",
@@ -51,10 +63,14 @@ internal object TextMatch {
      */
     val TAKE_WORDS = setOf(
         "live", "remix", "remixes", "rmx", "karaoke", "cover", "covers", "instrumental",
-        "slowed", "sped", "spedup", "nightcore", "acoustic", "demo", "extended", "unplugged",
-        "rerecorded", "vip", "8d", "boosted", "bassboosted", "lofi", "reverb", "rework",
-        "bootleg", "flip", "mashup", "medley", "reprise", "acapella", "acappella",
-        "orchestral", "symphonic", "concert",
+        "slowed", "slow", "sped", "speed", "speedup", "spedup", "nightcore", "daycore", "pitched", "acoustic", "demo", "mix",
+        "clubmix", "dubmix", "extended", "unplugged", "rerecorded", "vip", "8d", "boosted", "bassboosted", "lofi",
+        "phonk", "hardstyle", "techno", "amapiano", "afrobeat", "afrobeats", "dubstep", "dnb", "ukg",
+        "reverb", "rework", "bootleg", "flip", "mashup", "medley", "redux", "rescore",
+        "reprise", "acapella", "acappella", "cappella", "orchestral", "orchestra", "quartet", "choir", "organ", "symphonic", "concert",
+        "tiktok", "unreleased", "leak", "loop", "hour", "stripped", "intro", "outro",
+        "interlude", "reaction", "tutorial", "drill", "trap", "jersey", "chopped", "screwed",
+        "freestyle", "snippet",
         "piano", "pianoversion", "lofiversion", "coverversion", "relaxing", "relax",
         "chill", "chillout", "sleep", "sleeping", "lullaby", "study", "studying",
         "ambient", "meditation", "beat", "beats", "typebeat",
@@ -68,6 +84,22 @@ internal object TextMatch {
         "लाइव", "कवर", "रीमिक्स",
         "现场", "翻唱", "混音", "钢琴",
         "лайв", "кавер", "ремикс", "пианино",
+    )
+
+    private val ARTIST_STOP_WORDS = setOf(
+        "the", "a", "an", "and", "of", "dj", "lil", "young", "big", "mc", "mr", "ms", "mrs", "dr",
+        "feat", "ft", "featuring", "with", "x", "topic", "vevo", "official", "music", "records",
+    )
+
+    private val ARTIST_CREDIT_SPLIT = Regex(
+        """\s*(?:[,&/;·|]|\band\b|\bx\b|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val GENERIC_LABEL_ARTISTS = setOf(
+        "unknown artist", "various artists", "soundtrack", "t series", "tseries",
+        "sony music", "sony music india", "zee music", "zee music company", "yrf",
+        "tips official", "saregama", "universal music", "warner music",
     )
 
     /** Channel / uploader branding words that expose cover/lofi/piano accounts (e.g. "Lofi Girl", "Relaxing Piano Covers"). */
@@ -163,6 +195,9 @@ internal object TextMatch {
         "official", "audio", "video", "visualizer", "lyrics", "lyric", "hd", "hq", "4k", "track", "music",
         "ost", "soundtrack", "lyrical", "full",
     )
+    /** Release-format suffixes ("Song - Single", "Song - EP") that never change the recording. */
+    private val PACKAGING_WORDS = setOf("single", "ep", "album")
+
     private val FEATURING_CLAUSE = Regex("(?i)[(\\[]\\s*(feat(?:uring)?|ft)\\.?\\s+.*?[)\\]]")
     private val SOUNDTRACK_OR_OST_CLAUSE =
         Regex("(?i)[(\\[]\\s*(from\\s+[\"']?|ost\\b|original\\s+(?:motion\\s+picture\\s+)?soundtrack)[^)\\]]*[)\\]]")
@@ -269,21 +304,151 @@ internal object TextMatch {
         val candidateTokens = tokens(cleanCandidate)
         if (wantedTokens.isEmpty() || candidateTokens.isEmpty()) return false
 
+        val artistTokens = if (artist.isNotBlank()) tokens(artist) else emptySet()
+        val allAllowedNoise = (VARIANT_WORDS - TAKE_WORDS) + MATCH_NOISE_WORDS + artistTokens + PACKAGING_WORDS
         val common = wantedTokens.intersect(candidateTokens)
         if (common.size == wantedTokens.size || common.size == candidateTokens.size) {
             val extraWords = (wantedTokens + candidateTokens) - common
-            val artistTokens = if (artist.isNotBlank()) tokens(artist) else emptySet()
-            val allAllowedNoise = (VARIANT_WORDS - TAKE_WORDS) + MATCH_NOISE_WORDS + artistTokens
-            if (extraWords.all { it in allAllowedNoise || it.all(Char::isDigit) }) {
+            if (extraWords.all { it in allAllowedNoise || (wantedTokens.size >= 2 && it.all(Char::isDigit)) }) {
                 return true
             }
+        }
+
+        // Hyphenated vs closed compounds ("Anti-Hero" vs "Antihero", "Spider-Man" vs "Spiderman")
+        val joinedWanted = baseWanted.replace(" ", "")
+        val joinedCandidate = baseCandidate.replace(" ", "")
+        if (joinedWanted.length >= 4 && joinedWanted == joinedCandidate) {
+            return true
+        }
+
+        // Single-word titles (like "clouds", "her", "stay") must NOT match unrelated 2-word songs
+        // (like "Dark Clouds" or "Clouds Above") merely because Dice(1, 2) == 66 >= 65.
+        if (wantedTokens.size == 1 && candidateTokens.size > 1) {
+            return false
+        }
+        if (candidateTokens.size == 1 && wantedTokens.size > 1) {
+            return false
         }
 
         val sim = maxOf(
             similarity(cleanCandidate, wantedTitle),
             similarity(baseCandidate, baseWanted),
         )
-        return sim >= 65
+        if (hasNonLatinLetter(baseWanted) || hasNonLatinLetter(baseCandidate)) {
+            return sim >= 75
+        }
+
+        // Block same-artist different-song collisions that share generic stop words
+        // (e.g. "In My Head" vs "In My Mind", "Back To You" vs "Back To Me",
+        // "Don't Let Me Down" vs "Don't Let Me Go", or unlabeled DJ remixes "Latch (Jamie Jones)"):
+        // every distinctive core token must match exactly or within strict 1-2 char typo tolerance on >=5-char words.
+        val coreWanted = tokens(baseWanted).filterNot { it in allAllowedNoise }
+        val coreCandidate = tokens(baseCandidate).filterNot { it in allAllowedNoise }
+        if (coreWanted.isEmpty() || coreCandidate.isEmpty()) return false
+
+        fun tokenMatches(a: String, b: String): Boolean {
+            if (a == b) return true
+            val minLen = minOf(a.length, b.length)
+            if (minLen < 5) return false
+            val maxDist = if (minLen >= 9) 2 else 1
+            if (kotlin.math.abs(a.length - b.length) > maxDist) return false
+            return editDistance(a, b) <= maxDist
+        }
+
+        val allWantedPresent = coreWanted.all { w -> coreCandidate.any { c -> tokenMatches(w, c) } }
+        val allCandidatePresent = coreCandidate.all { c -> coreWanted.any { w -> tokenMatches(w, c) } }
+        return allWantedPresent && allCandidatePresent && sim >= 75
+    }
+
+    private fun editDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(minOf(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+            }
+            for (j in 0..b.length) prev[j] = curr[j]
+        }
+        return prev[b.length]
+    }
+
+    fun isGenericOrLabelArtist(artist: String): Boolean {
+        val norm = normalize(artist)
+        if (norm.isBlank()) return true
+        return norm in GENERIC_LABEL_ARTISTS || GENERIC_LABEL_ARTISTS.any { it.length >= 6 && norm.contains(it) }
+    }
+
+    /**
+     * Strict artist verification that blocks empty-string containment (`"jvke".contains("")`),
+     * 1-2 char substring accidents (`"jvke".contains("v")`), stop-word collisions
+     * (`"The Weeknd"` vs `"The Neighbourhood"`, `"Lil Baby"` vs `"Lil Uzi"`), and cover channels.
+     */
+    fun isVerifiedArtistMatch(
+        candidateArtist: String,
+        wantedArtist: String,
+        candidateTitle: String = "",
+    ): Boolean {
+        val cleanWantedRaw = wantedArtist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val normWanted = normalize(cleanWantedRaw)
+        if (normWanted.isBlank()) return true
+        if (isCoverOrDerivativeArtist(candidateArtist, wantedArtist)) return false
+
+        val cleanCandRaw = candidateArtist
+            .replace(Regex("(?i)\\s*-\\s*topic$"), "")
+            .replace(Regex("(?i)vevo$"), "")
+            .trim()
+        val normCand = normalize(cleanCandRaw)
+
+        fun creditsOf(raw: String): List<String> = raw
+            .split(ARTIST_CREDIT_SPLIT)
+            .map { normalize(it) }
+            .filter { it.isNotBlank() && it != "unknown artist" }
+            .distinct()
+
+        fun creditNamesMatch(a: String, b: String): Boolean {
+            if (a.isBlank() || b.isBlank()) return false
+            if (a == b) return true
+            val shorter = if (a.length <= b.length) a else b
+            val longer = if (a.length <= b.length) b else a
+            if (shorter.length >= 3) {
+                val wholeWord = " $longer ".contains(" $shorter ")
+                val ratio = shorter.length.toDouble() / longer.length.toDouble()
+                if (wholeWord && (ratio >= 0.50 || shorter.split(' ').size >= 2)) return true
+                if (longer.contains(shorter) && ratio >= 0.72) return true
+            }
+            val aSig = a.split(' ').filter { it.isNotBlank() && it !in ARTIST_STOP_WORDS }.toSet()
+            val bSig = b.split(' ').filter { it.isNotBlank() && it !in ARTIST_STOP_WORDS }.toSet()
+            if (aSig.isEmpty() || bSig.isEmpty()) return false
+            val inter = aSig.intersect(bSig).size
+            if (inter == 0) return false
+            val dice = (200 * inter) / (aSig.size + bSig.size)
+            return dice >= 75
+        }
+
+        if (normCand.isNotBlank() && normCand != "unknown artist") {
+            if (creditNamesMatch(normCand, normWanted)) return true
+            val candCredits = creditsOf(cleanCandRaw)
+            val wantCredits = creditsOf(cleanWantedRaw)
+            if (candCredits.any { cc -> wantCredits.any { wc -> creditNamesMatch(cc, wc) } }) {
+                return true
+            }
+        }
+
+        // Only allow title-contains-artist fallback for whole-word matches on real artist names (>= 3 chars)
+        // when the channel itself isn't a cover/derivative account.
+        if (candidateTitle.isNotBlank()) {
+            val normTitle = normalize(candidateTitle)
+            val wantCredits = creditsOf(cleanWantedRaw).ifEmpty { listOf(normWanted) }
+            for (wc in wantCredits) {
+                if (wc.length >= 3 && " $normTitle ".contains(" $wc ")) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fun matchScore(candidate: YouTubeMusicTrack, title: String, artist: String, expectedDurationMs: Long?): Int {
@@ -339,11 +504,8 @@ internal object TextMatch {
         }
 
         if (wantedArtist.isNotBlank()) {
-            val artistContains = candidateArtist.contains(wantedArtist) || wantedArtist.contains(candidateArtist)
-            // Do NOT let a cover channel pass artist verification merely by putting "- The Weeknd" in the video title!
-            val titleContainsArtist = candidateTitle.contains(wantedArtist) && !isCoverOrDerivativeArtist(candidate.artist, artist)
-            if (artistSim < 40 && !artistContains && !titleContainsArtist) {
-                score -= 1_400
+            if (!isVerifiedArtistMatch(candidate.artist, artist, candidate.title)) {
+                score -= 1_800
             }
         }
         if (titleSim < 50) {

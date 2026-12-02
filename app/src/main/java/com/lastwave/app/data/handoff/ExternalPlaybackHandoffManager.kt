@@ -678,8 +678,11 @@ class ExternalPlaybackHandoffManager @Inject constructor(
             if (working.upcomingTracks.isEmpty() && working.id == SESSION_ID_YTMUSIC) {
                 val videoId = working.currentTrack.videoId?.takeIf { it.isNotBlank() }
                     ?: runCatching {
-                        val q = "${working.currentTrack.title} ${working.currentTrack.artist}".trim()
-                        innerTube.searchSongs(q, limit = 1).firstOrNull()?.videoId
+                        innerTube.findBestMatchOrNull(
+                            title = working.currentTrack.title,
+                            artist = working.currentTrack.artist,
+                            expectedDurationMs = working.currentTrack.durationMs.takeIf { it > 0L },
+                        )?.videoId
                     }.getOrNull()
                 if (!videoId.isNullOrBlank()) {
                     val radio = runCatching { innerTube.fetchRadio(videoId) }.getOrNull()

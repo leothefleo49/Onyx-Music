@@ -40,17 +40,29 @@ class TeslaBluetoothAndQueueReplayTest {
 
     @Test
     fun `hasAvrcpPositionDrifted catches Tesla bar running ahead while app is stuck`() {
-        // Tesla received pos=60_000 at t=10_000 with speed=1.0 -> at t=13_000 Tesla shows 63_000.
-        // App actually stayed frozen at 60_000 -> 3_000ms drift > 1_500ms threshold!
+        // Tesla received pos=60_000 at t=10_000 with speed=1.0 -> at t=14_000 Tesla shows 64_000.
+        // App actually stayed frozen at 60_000 -> 4_000ms drift > the 3_000ms default threshold!
         assertThat(
             hasAvrcpPositionDrifted(
                 lastPublishedPosMs = 60_000L,
                 lastPublishedElapsedMs = 10_000L,
                 lastPublishedSpeed = 1.0f,
                 actualPosMs = 60_000L,
-                nowElapsedMs = 13_000L,
+                nowElapsedMs = 14_000L,
             ),
         ).isTrue()
+
+        // Ordinary Bluetooth jitter below the threshold must NOT force a resync —
+        // that is what made the head-unit progress bar jump around.
+        assertThat(
+            hasAvrcpPositionDrifted(
+                lastPublishedPosMs = 60_000L,
+                lastPublishedElapsedMs = 10_000L,
+                lastPublishedSpeed = 1.0f,
+                actualPosMs = 60_000L,
+                nowElapsedMs = 12_000L,
+            ),
+        ).isFalse()
 
         // Healthy playback: app actually advanced to 62_950ms -> 50ms delta -> no drift.
         assertThat(

@@ -443,6 +443,8 @@ data class MiscSettings(
     val edgeGlowStyle: String = "glow",
     /** Always-on display: show the current lyric line. */
     val aodShowLyrics: Boolean = true,
+    /** Show the on-screen style cycler and Lyrics On/Off pills inside AOD. Off keeps AOD locked to the saved defaults. */
+    val aodShowQuickToggles: Boolean = true,
     /** AOD edge animation: glow, wave, bars, aurora or off. */
     val aodVisualizerMode: String = "glow",
     val aodShowControls: Boolean = true,
@@ -660,6 +662,7 @@ class SettingsPreferences @Inject constructor(
         val EDGE_GLOW_EDGES = intPreferencesKey("lw_edge_glow_edges")
         val EDGE_GLOW_STYLE = stringPreferencesKey("lw_edge_glow_style")
         val AOD_SHOW_LYRICS = booleanPreferencesKey("lw_aod_show_lyrics")
+        val AOD_SHOW_QUICK_TOGGLES = booleanPreferencesKey("lw_aod_show_quick_toggles")
         val AOD_VISUALIZER_MODE = stringPreferencesKey("lw_aod_visualizer_mode")
         val AOD_SHOW_CONTROLS = booleanPreferencesKey("lw_aod_show_controls")
         val AOD_SHOW_ARTWORK = booleanPreferencesKey("lw_aod_show_artwork")
@@ -874,6 +877,7 @@ class SettingsPreferences @Inject constructor(
                 edgeGlowEdges = (p.readSafely(Keys.EDGE_GLOW_EDGES) ?: EdgeGlowEdgeMask.ALL).let { if (it and EdgeGlowEdgeMask.ALL == 0) EdgeGlowEdgeMask.ALL else it and EdgeGlowEdgeMask.ALL },
                 edgeGlowStyle = p.readSafely(Keys.EDGE_GLOW_STYLE) ?: "glow",
                 aodShowLyrics = p.readSafely(Keys.AOD_SHOW_LYRICS) ?: true,
+                aodShowQuickToggles = p.readSafely(Keys.AOD_SHOW_QUICK_TOGGLES) ?: true,
                 aodVisualizerMode = p.readSafely(Keys.AOD_VISUALIZER_MODE) ?: "glow",
                 aodShowControls = p.readSafely(Keys.AOD_SHOW_CONTROLS) ?: true,
                 aodShowArtwork = p.readSafely(Keys.AOD_SHOW_ARTWORK) ?: true,
@@ -1625,6 +1629,10 @@ class SettingsPreferences @Inject constructor(
 
     suspend fun setAodShowLyrics(enabled: Boolean) {
         dataStore.edit { it[Keys.AOD_SHOW_LYRICS] = enabled }
+    }
+
+    suspend fun setAodShowQuickToggles(enabled: Boolean) {
+        dataStore.edit { it[Keys.AOD_SHOW_QUICK_TOGGLES] = enabled }
     }
 
     suspend fun setAodVisualizerMode(mode: String) {

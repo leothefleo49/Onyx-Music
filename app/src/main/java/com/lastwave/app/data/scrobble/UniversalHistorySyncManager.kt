@@ -100,9 +100,11 @@ class UniversalHistorySyncManager @Inject constructor(
     private val spotifyHistoryBackoffUntilMs = AtomicLong(0L)
 
     /**
-     * One-time upgrade pass (gated by SharedPreferences) that moves previously-imported
-     * non-music YouTube videos out of Music stats into the dedicated Videos tab without
-     * ever overwriting future manual user overrides.
+     * One-time upgrade pass (gated by SharedPreferences) that:
+     *  1. Moves previously-imported non-music YouTube videos out of Music stats into the
+     *     dedicated Videos tab without overwriting future manual user overrides.
+     *  2. Runs a safe 1-to-1 origin-aware deduplication pass so any duplicate rows accrued
+     *     under older versions are cleaned up automatically while preserving all real replays.
      */
     fun ensureYouTubeVideoReclassificationOnce() {
         if (!videoReclassifyTriggered.compareAndSet(false, true)) return
@@ -114,6 +116,13 @@ class UniversalHistorySyncManager @Inject constructor(
                     prefs.edit().putBoolean("yt_video_reclassify_v132_done", true).apply()
                     if (moved > 0) {
                         Log.i(TAG, "Auto-moved $moved non-music YouTube videos out of Music into Videos tab")
+                    }
+                }
+                if (!prefs.getBoolean("scrobble_dedup_v136_done", false)) {
+                    val removed = scrobbleSyncEngine.deduplicateDatabase(DedupScope.ALL_SAFE_OVERLAPS)
+                    prefs.edit().putBoolean("scrobble_dedup_v136_done", true).apply()
+                    if (removed > 0) {
+                        Log.i(TAG, "Post-upgrade v1.3.6 auto-dedup cleaned $removed duplicate plays")
                     }
                 }
             }
@@ -147,6 +156,7 @@ class UniversalHistorySyncManager @Inject constructor(
     }
 
     suspend fun runAutoSyncOnce(force: Boolean = false) {
+        if (activeJob?.isActive == true) return
         val settings = runCatching { scrobblerPreferences.settings.first() }.getOrNull() ?: return
         if (!force && !settings.autoSyncHistoryEnabled) return
         val now = System.currentTimeMillis()

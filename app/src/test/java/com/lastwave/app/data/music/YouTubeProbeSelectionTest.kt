@@ -18,7 +18,9 @@ class YouTubeProbeSelectionTest {
                 "Referer" to "https://www.youtube.com/watch?v=abc",
             ),
         )
-        assertEquals("bytes=0-1048575", request.header("Range"))
+        // Bounded ranges are capped at 512 KB for token-free clients, so the window
+        // is 256 KB — wide enough to expose a media 403, small enough to be served.
+        assertEquals("bytes=0-262143", request.header("Range"))
         assertEquals("audio/*,*/*;q=0.8", request.header("Accept"))
         assertEquals("identity", request.header("Accept-Encoding"))
         assertEquals("LastWave", request.header("User-Agent"))
@@ -27,15 +29,15 @@ class YouTubeProbeSelectionTest {
     @Test
     fun playbackProbeReadsPastTheFirstMebibyteWhenTheFileReachesIt() {
         val long = playbackProbeRequest("https://example.test/videoplayback?itag=140&clen=3000000", emptyMap())
-        assertEquals("bytes=1048576-2097151", long.header("Range"))
+        assertEquals("bytes=1048576-1310719", long.header("Range"))
 
         // Window clipped to the last byte of the file.
         val medium = playbackProbeRequest("https://example.test/videoplayback?itag=140&clen=1500000", emptyMap())
-        assertEquals("bytes=1048576-1499999", medium.header("Range"))
+        assertEquals("bytes=1048576-1310719", medium.header("Range"))
 
         // Too short to have a boundary to test: the opening, clipped to the file.
         val short = playbackProbeRequest("https://example.test/videoplayback?itag=140&clen=500000", emptyMap())
-        assertEquals("bytes=0-499999", short.header("Range"))
+        assertEquals("bytes=0-262143", short.header("Range"))
     }
 
     @Test

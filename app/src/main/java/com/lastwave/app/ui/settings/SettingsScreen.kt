@@ -3636,6 +3636,7 @@ fun SettingsScreen(
             onEdgeGlowEdges = viewModel::setEdgeGlowEdges,
             onEdgeGlowStyle = viewModel::setEdgeGlowStyle,
             onAodLyrics = viewModel::setAodShowLyrics,
+            onAodShowQuickToggles = viewModel::setAodShowQuickToggles,
             onAodVisualizerMode = viewModel::setAodVisualizerMode,
             onAodShowControls = viewModel::setAodShowControls,
             onAodShowArtwork = viewModel::setAodShowArtwork,

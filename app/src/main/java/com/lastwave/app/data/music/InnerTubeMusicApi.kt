@@ -152,8 +152,14 @@ class InnerTubeMusicApi @Inject constructor(
         expectedDurationMs: Long? = null,
     ): YouTubeMusicTrack? =
         findBestMatchOrNullImpl(title, artist, prefetchStreams, expectedDurationMs)
-    suspend fun findDownloadCandidates(title: String, artist: String, excludedVideoIds: Set<String> = emptySet(), limit: Int = 6): List<YouTubeMusicTrack> =
-        findDownloadCandidatesImpl(title, artist, excludedVideoIds, limit)
+    suspend fun findDownloadCandidates(
+        title: String,
+        artist: String,
+        excludedVideoIds: Set<String> = emptySet(),
+        limit: Int = 6,
+        expectedDurationMs: Long? = null,
+    ): List<YouTubeMusicTrack> =
+        findDownloadCandidatesImpl(title, artist, excludedVideoIds, limit, expectedDurationMs)
     suspend fun isPlayable(title: String, artist: String): Boolean = isPlayableImpl(title, artist)
     suspend fun preWarmPlayback() = preWarmPlaybackImpl()
     /** Last wall-clock attempt to (re)bootstrap visitor data: the fast path

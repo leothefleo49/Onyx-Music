@@ -279,10 +279,18 @@ class LinkPlaybackResolver @Inject constructor(
     }
 
     private suspend fun resolveGenericQuery(query: String) {
-        val tracks = innerTube.searchSongs(query, limit = 1)
-        val first = tracks.firstOrNull() ?: return
+        val clean = query.trim()
+        val parsedPair = when {
+            clean.contains(" - ") -> clean.substringBefore(" - ").trim() to clean.substringAfter(" - ").trim()
+            clean.contains(" — ") -> clean.substringBefore(" — ").trim() to clean.substringAfter(" — ").trim()
+            clean.contains(" by ") -> clean.substringBefore(" by ").trim() to clean.substringAfter(" by ").trim()
+            else -> null
+        }
+        val matched = parsedPair?.let { (title, artist) ->
+            innerTube.findBestMatchOrNull(title = title, artist = artist)
+        } ?: innerTube.searchSongs(clean, limit = 5).firstOrNull() ?: return
         withContext(Dispatchers.Main) {
-            musicPlayer.play(first.toPlayable(), sourceLabel = "Shared Song", startRadio = true)
+            musicPlayer.play(matched.toPlayable(), sourceLabel = "Shared Song", startRadio = true)
         }
     }
 

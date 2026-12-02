@@ -941,8 +941,9 @@ fun PlayerHost(
                     onPlayPause = viewModel.player::togglePlayPause,
                     onPrevious = viewModel.player::previous,
                     onNext = viewModel.player::next,
-                    onChangeVisualizerMode = viewModel::setAodVisualizerMode,
-                    onToggleShowLyrics = viewModel::setAodShowLyrics,
+                    // Hidden pills keep AOD locked to the saved lyrics/animation defaults.
+                    onChangeVisualizerMode = viewModel::setAodVisualizerMode.takeIf { settings.aodShowQuickToggles },
+                    onToggleShowLyrics = viewModel::setAodShowLyrics.takeIf { settings.aodShowQuickToggles },
                     visualizerMode = settings.aodVisualizerMode,
                     showControls = settings.aodShowControls,
                     showArtwork = settings.aodShowArtwork,

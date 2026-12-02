@@ -427,6 +427,14 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                     currentStream = playing,
                 )
             }
+            if (playing != null) {
+                scheduleBeatVerification(
+                    track = track,
+                    resolved = playing,
+                    activeVideoId = playing.youtubeCandidate?.videoId ?: track.videoId.orEmpty(),
+                    generation = generation,
+                )
+            }
             return
         }
 
@@ -484,25 +492,40 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                     // Staged so the transition reset fired by takeOverPlayback's
                     // seek hands the resolved depth straight back instead of
                     // blanking the pill.
+                    val learnedVideoId = resolved.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
+                    val identifiedTrack = if (learnedVideoId != null &&
+                        (track.videoId.isNullOrBlank() || track.videoId == resolved.rematchedFromVideoId)
+                    ) {
+                        track.copy(videoId = learnedVideoId, internalTrackId = learnedVideoId)
+                    } else {
+                        track
+                    }
                     stagePendingQuality(expectedMediaId, resolved)
-                    stagePendingQuality(track.mediaIdKey(), resolved)
-                    track.videoId?.let { stagePendingQuality(it, resolved) }
+                    stagePendingQuality(identifiedTrack.mediaIdKey(), resolved)
+                    identifiedTrack.videoId?.let { stagePendingQuality(it, resolved) }
                     publishResolvedQuality(resolved, expectedMediaId = expectedMediaId)
                     applyDacRoutingFor(resolved)
                     logStreamEvent("queue-prepare", resolved, retry = 0)
                     cacheCurrentTrackStream(resolved)
-                    learnQueueVideoId(index, track, resolved.youtubeCandidate?.videoId, resolved.rematchedFromVideoId)
-                    replaceMediaItemPreservingShuffle(index, track.toMediaItem(resolved))
-                    takeOverPlayback(index, expectedMediaId, targetStartPos)
+                    learnQueueVideoId(index, track, learnedVideoId, resolved.rematchedFromVideoId)
+                    val updatedItem = identifiedTrack.toMediaItem(resolved)
+                    replaceMediaItemPreservingShuffle(index, updatedItem)
+                    takeOverPlayback(index, updatedItem.mediaId, targetStartPos)
                     enrichUpcomingQueue(index)
                     if (!resolved.isLossless && resolved.audioCodec != "DOLBY ATMOS") {
                         scheduleQualityUpgrade(
-                            track = track,
-                            expectedMediaId = expectedMediaId,
+                            track = identifiedTrack,
+                            expectedMediaId = updatedItem.mediaId,
                             generation = generation,
                             currentStream = resolved,
                         )
                     }
+                    scheduleBeatVerification(
+                        track = identifiedTrack,
+                        resolved = resolved,
+                        activeVideoId = learnedVideoId ?: identifiedTrack.videoId.orEmpty(),
+                        generation = generation,
+                    )
                     scheduleStartupFollowUp {
                         preloadNextQueueItem(index)
                         scheduleDeferredRecommendations()
@@ -534,22 +557,38 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                             ) {
                                 return@withContext
                             }
+                            val fallbackVideoId = ytFallback.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
+                            val identifiedFallback = if (fallbackVideoId != null &&
+                                (track.videoId.isNullOrBlank() || track.videoId == ytFallback.rematchedFromVideoId)
+                            ) {
+                                track.copy(videoId = fallbackVideoId, internalTrackId = fallbackVideoId)
+                            } else {
+                                track
+                            }
                             registerPreparedStream(ytFallback)
                             stagePendingQuality(expectedMediaId, ytFallback)
-                            stagePendingQuality(track.mediaIdKey(), ytFallback)
-                            track.videoId?.let { stagePendingQuality(it, ytFallback) }
+                            stagePendingQuality(identifiedFallback.mediaIdKey(), ytFallback)
+                            identifiedFallback.videoId?.let { stagePendingQuality(it, ytFallback) }
                             publishResolvedQuality(ytFallback, expectedMediaId = expectedMediaId)
                             applyDacRoutingFor(ytFallback)
                             logStreamEvent("queue-prepare-yt-fallback", ytFallback, retry = 0)
                             cacheCurrentTrackStream(ytFallback)
-                            replaceMediaItemPreservingShuffle(index, track.toMediaItem(ytFallback))
-                            takeOverPlayback(index, expectedMediaId, targetStartPos)
+                            learnQueueVideoId(index, track, fallbackVideoId, ytFallback.rematchedFromVideoId)
+                            val fallbackItem = identifiedFallback.toMediaItem(ytFallback)
+                            replaceMediaItemPreservingShuffle(index, fallbackItem)
+                            takeOverPlayback(index, fallbackItem.mediaId, targetStartPos)
                             enrichUpcomingQueue(index)
                             scheduleDeferredRecommendations()
                             preloadNextQueueItem(index)
+                            scheduleBeatVerification(
+                                track = identifiedFallback,
+                                resolved = ytFallback,
+                                activeVideoId = fallbackVideoId ?: identifiedFallback.videoId.orEmpty(),
+                                generation = generation,
+                            )
                             scheduleQualityUpgrade(
-                                track = track,
-                                expectedMediaId = expectedMediaId,
+                                track = identifiedFallback,
+                                expectedMediaId = fallbackItem.mediaId,
                                 generation = generation,
                                 currentStream = ytFallback,
                             )

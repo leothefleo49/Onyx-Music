@@ -5,6 +5,7 @@ import com.google.common.truth.Truth.assertThat
 import com.lastwave.app.playback.AudioHeaderInspector
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import java.io.BufferedInputStream
@@ -278,8 +279,12 @@ class LocalMusicFeaturesTest {
             val added = repo.addTracksToPlaylist(pl.id, listOf("/music/b.dsf", "/music/c.aiff"))
             assertThat(added).isEqualTo(1)
 
-            // Re-open repository against same filesDir to verify disk persistence
+            // Re-open repository against same filesDir to verify disk persistence.
+            // The snapshot is read on a background IO scope, so wait for it to land —
+            // asserting straight away would race the disk read.
             val reloaded = LocalOfflineRepository(ctx)
+            reloaded.likedUrls.first { it.isNotEmpty() }
+            reloaded.playlists.first { it.isNotEmpty() }
             assertThat(reloaded.isLiked("/music/a.flac")).isTrue()
             val reloadedPl = reloaded.playlists.value.single()
             assertThat(reloadedPl.name).isEqualTo("Master DSD")

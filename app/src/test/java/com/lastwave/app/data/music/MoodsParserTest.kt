@@ -3,6 +3,8 @@ package com.lastwave.app.data.music
 import com.google.common.truth.Truth.assertThat
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import kotlinx.serialization.json.Json
 import org.junit.Test
 
@@ -105,18 +107,25 @@ class MoodsParserTest {
     @Test
     fun categoryOnlyExposesPlaylistShelvesToTheCategoryScreen() {
         val root = Json.parseToJsonElement(CATEGORY_FIXTURE)
+        // Resolved through the real parser BEFORE the static mock is installed below.
         val playlistShelf = parserApi().parseHomeShelves(root).first()
         val track = HomeShelfItem.Track(YouTubeMusicTrack(videoId = "video", title = "Song", artist = "Artist"))
         val api = mockk<InnerTubeMusicApi>()
+        // parseHomeShelves is an extension declared in InnerTubeMusicApiParsers.kt, so it is
+        // stubbed statically — an `every {}` block on the instance records no call at all.
+        mockkStatic("com.lastwave.app.data.music.InnerTubeMusicApiParsersKt")
         every { api.parseHomeShelves(root) } returns listOf(
             HomeShelf(title = "Songs", items = listOf(track)),
             playlistShelf.copy(items = listOf(track) + playlistShelf.items),
             HomeShelf(title = "Empty"),
         )
 
-        val category = parseMoodCategory(root, api)
-
-        assertThat(category.shelves).containsExactly(playlistShelf)
+        try {
+            val category = parseMoodCategory(root, api)
+            assertThat(category.shelves).containsExactly(playlistShelf)
+        } finally {
+            unmockkStatic("com.lastwave.app.data.music.InnerTubeMusicApiParsersKt")
+        }
     }
 
     private fun parserApi() = InnerTubeMusicApi(

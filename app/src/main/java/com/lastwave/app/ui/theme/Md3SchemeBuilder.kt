@@ -46,9 +46,19 @@ object Md3SchemeBuilder {
     private val AmoledSurfaceBright = Color(0xFF222222)
 
     private fun parseColor(hex: String, fallback: Int = 0xFFE03030.toInt()): Int {
-        val clean = hex.trim()
-        val formatted = if (clean.startsWith("#")) clean else "#$clean"
-        return runCatching { android.graphics.Color.parseColor(formatted) }.getOrDefault(fallback)
+        // Pure Kotlin, not android.graphics.Color.parseColor: the framework call
+        // returns 0 (black) instead of throwing under unit tests, which silently
+        // turned every artwork seed into a black scheme in ArtworkSchemeTest.
+        val clean = hex.trim().removePrefix("#")
+        if (!clean.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) return fallback
+        // #RGB / #ARGB expand by doubling each digit, matching Color.parseColor.
+        val expanded = when (clean.length) {
+            3, 4 -> clean.toCharArray().joinToString("") { d -> "$d$d" }
+            6 -> "FF$clean"
+            8 -> clean
+            else -> return fallback
+        }
+        return expanded.toLongOrNull(16)?.toInt() ?: fallback
     }
 
     /** Extracts just the hue (0-360) from a hex color. */

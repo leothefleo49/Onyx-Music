@@ -75,14 +75,29 @@ class ShareIntentTest {
 
     @Test
     fun saveImageToGallery_insertsIntoMediaStoreAndReturnsContentUri() = runTest {
+        // Robolectric has no MediaStore provider: insert() synthesises
+        // content://media/external/images/media/<n> and openOutputStream() then throws
+        // "No content provider" unless a stream is registered for that exact URI.
+        // Pin the id the shadow will hand out and back it with a real sink.
+        shadowOf(context.contentResolver).setNextDatabaseIdForInserts(0)
+        val sink = java.io.ByteArrayOutputStream()
+        shadowOf(context.contentResolver).registerOutputStream(
+            Uri.parse("content://media/external/images/media/1"),
+            sink,
+        )
+
         val result = fileExportHelper.saveImageToGallery(
             bitmap = sampleBitmap,
             title = "Saved Lyrics Card",
         )
 
-        assertThat(result.isSuccess).isTrue()
+        com.google.common.truth.Truth.assertWithMessage(
+            result.exceptionOrNull()?.toString() ?: "success",
+        ).that(result.isSuccess).isTrue()
         val uri = result.getOrNull()
         assertThat(uri).isNotNull()
         assertThat(uri!!.scheme).isEqualTo("content")
+        // The PNG actually landed in the registered MediaStore stream.
+        assertThat(sink.size()).isGreaterThan(0)
     }
 }

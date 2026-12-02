@@ -105,3 +105,6 @@ builds/*.apk
 # Release signing material (never commit)
 signing/
 .env
+
+# Built release artifacts (published on GitHub Releases, not in git)
+release-apks/

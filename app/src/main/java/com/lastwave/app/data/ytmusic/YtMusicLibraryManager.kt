@@ -529,14 +529,18 @@ class YtMusicLibraryManager @Inject constructor(
             ?: remoteIdsByLocalId[localId]
             ?: _accountPlaylists.value.firstOrNull { stableRemoteId(it.id) == localId }?.id
             ?: return@withContext false
-        val exactVideoId = track.youtubeVideoIdOrNull()
-        val videoId = exactVideoId ?: runCatching {
-            innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)?.videoId
-        }.getOrNull() ?: return@withContext false
+        // A track with no YouTube identity (Qobuz / local / Spotify / SoundCloud …) must
+        // NEVER be resolved through a fuzzy InnerTube search: a wrong guess lands in the
+        // user's real account playlist and the next sync pass pulls it straight back in as
+        // a phantom/duplicate song. The sync path already refuses such pushes — the
+        // direct-add path has to refuse them too.
+        val videoId = track.youtubeVideoIdOrNull() ?: return@withContext false
         val match: YouTubeMusicTrack? = null
         if (!allowDuplicate) {
             val playlist = cachedPlaylist?.takeIf { it.tracks.isNotEmpty() } ?: loadDetail(localId)
-            if (playlist != null && playlist.tracks.any { it.matches(track, match) }) return@withContext true
+            // Already there = this call added nothing, so report "not added" rather than
+            // a success that would mark the playlist as freshly modified.
+            if (playlist != null && playlist.tracks.any { it.matches(track, match) }) return@withContext false
         }
         val added = innerTube.addVideosToRemotePlaylist(remoteId, listOf(videoId))
         if (added) {
