@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.6] - 2026-12-02
+
+### 🎯 Wrong-Song Fix for Pre-Existing Queues
+* **Stored videoIds must re-prove their identity before they may play** (`MusicPlayer.storedVideoIdStillDescribesTrack`, `TextMatch.isAcceptedPlaybackMatch`): a queue or playlist saved before audio verification existed carried whatever videoId it had — so playing from an *old* queue could still replay a remix or a completely different song even though fresh library plays resolved correctly. Every stored id now has to pass the exact title/artist/runtime gate fresh playback search uses, judged against freshly fetched YouTube catalog metadata, before it wins.
+* **Poisoned ids heal in place — the queue is never cleared** (`resolveRematchedYoutubeStream`, `learnQueueVideoId`): on a metadata mismatch the stored id is discarded, the track rematches through the strict search path, and the queue item (plus its pinned playlist copy) is rewritten with the verified id right where it sits. Queue order, position and history stay intact.
+* **Trust memory now survives restarts** (`BeatMatchVerifier` → playback prefs): audio verdicts (confirmed/rejected videoIds), cached reference previews and stored-id metadata verdicts are written through to disk, so an id proven wrong once is never re-trusted after an app restart — the old-queue correction sticks permanently instead of being re-learned every launch, and background beat verification finds its reference preview immediately.
+* **One shared catalog gate** (`TextMatch.isCatalogCandidate` / `isAcceptedPlaybackMatch`): playback search, download search and stored-id validation now run a single identical acceptance gate, so what search may pick and what a stored id may keep can never drift apart.
+* Fail-open by design: if catalog metadata cannot be fetched (offline, timeout), playback proceeds and the background audio verification remains the backstop — the fix never adds a failure mode to starting a song.
+
+### ✅ Verification
+* New `v146` regression suite covering remix / same-artist / shifted-runtime / cover-channel / album-take metadata rejection, the restart round-trip of the trust memory, corrupt-memory fail-safety and write-through persistence; full unit suite green.
+
 ## [1.4.5] - 2026-12-02
 
 ### 🎯 Right Song, Every Time

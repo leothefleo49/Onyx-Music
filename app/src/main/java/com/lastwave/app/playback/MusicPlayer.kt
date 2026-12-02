@@ -2466,6 +2466,17 @@ class MusicPlayer @Inject constructor(
 
     init {
         zeroVolumePlaybackObserver.register()
+        // Restore persisted trust memory (audio verdicts, poisoned queue ids,
+        // cached previews) so a wrong-song id learned before a restart is never
+        // re-trusted, then keep writing it back on every new verdict.
+        runCatching {
+            com.lastwave.app.playback.resolve.BeatMatchVerifier.hydrateMemory(
+                playbackPreferences.getString(BEAT_MATCH_MEMORY_KEY, null),
+            )
+            com.lastwave.app.playback.resolve.BeatMatchVerifier.setMemoryWriter { json ->
+                playbackPreferences.edit().putString(BEAT_MATCH_MEMORY_KEY, json).apply()
+            }
+        }
         applicationScope.launch {
             var lastOutputTier: Int? = null
             var previousOutput: ActiveAudioOutput? = null
@@ -8057,6 +8068,15 @@ class MusicPlayer @Inject constructor(
             ?.takeUnless { it.startsWith("lossless:") }
         val rawDirectId = confirmedId ?: videoId?.takeIf { it.isNotBlank() } ?: track.videoId?.takeIf { it.isNotBlank() }
         val directId = rawDirectId?.takeUnless { it in rejectedIds }
+        if (directId != null && confirmedId == null && track.title.isNotBlank() &&
+            !storedVideoIdStillDescribesTrack(directId, track, previewUrl, beatTrackKey)
+        ) {
+            // Poisoned stored id: discard it and rematch through the strict search
+            // path. The rematch reports the old id as rematchedFromVideoId so
+            // learnQueueVideoId repairs the queue item (and pinned playlists) in
+            // place — the queue itself is never cleared or rebuilt.
+            return resolveRematchedYoutubeStream(track, directId, claimPlayback, requestedQuality)
+        }
         if (directId != null) {
             val identity = TrackIdentity(
                 trackId = track.internalTrackId?.takeIf { it.isNotBlank() } ?: directId,
@@ -8117,6 +8137,63 @@ class MusicPlayer @Inject constructor(
         )
     }
 
+    /**
+     * Re-proves a stored videoId still describes this recording before it may win.
+     *
+     * Queues and playlists persisted before audio verification trusted whatever
+     * videoId they carried, so a same-runtime remix or a completely different
+     * song replayed forever from those stored queues while fresh library plays
+     * (no stored id, or a fresh search) resolved correctly. Catalog metadata
+     * (title/artist/runtime, judged by the SAME gate fresh search uses) is
+     * fetched once per id and the verdict lives in
+     * [com.lastwave.app.playback.resolve.BeatMatchVerifier], surviving restarts.
+     * Fail-open when metadata cannot be fetched — background beat verification
+     * remains the audio-level backstop.
+     *
+     * Returns false only on a proven mismatch; the caller discards the id and
+     * rematches, which heals the queue item in place via learnQueueVideoId.
+     */
+    private suspend fun storedVideoIdStillDescribesTrack(
+        videoId: String,
+        track: PlayableTrack,
+        previewUrl: String?,
+        beatTrackKey: String,
+    ): Boolean {
+        val verifier = com.lastwave.app.playback.resolve.BeatMatchVerifier
+        verifier.storedIdIdentity(videoId)?.let { return it }
+        val candidate = try {
+            withTimeoutOrNull(STORED_VIDEO_ID_METADATA_TIMEOUT_MS) {
+                innerTube.fetchSongDetails(videoId)
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        } ?: return true
+        val expectedDurationMs = track.durationMs?.takeIf { it > 0L && it != 210_000L }
+            ?: findKnownDuration(track)?.takeIf { it > 0L && it != 210_000L }
+            ?: iTunesSearchClient.peekCachedMatch(track.title, track.artist)?.trackTimeMillis?.takeIf { it > 0L }
+        val matches = com.lastwave.app.data.music.TextMatch.isAcceptedPlaybackMatch(
+            candidate = candidate,
+            title = track.title,
+            artist = track.artist,
+            expectedDurationMs = expectedDurationMs,
+        )
+        if (!matches) {
+            android.util.Log.w(
+                "MusicPlayer",
+                "Stored videoId '$videoId' metadata mismatch for '${track.title}' by '${track.artist}' " +
+                    "(video is '${candidate.title}' by '${candidate.artist}') — discarding poisoned id",
+            )
+            verifier.rememberRejectedVideoId(previewUrl, videoId, beatTrackKey)
+            innerTube.invalidateCache(videoId)
+            streamResolver.cache.invalidate(TrackIdentity(videoId, videoId))
+            preparedStreams.entries.removeIf { (_, stream) -> stream.youtubeCandidate?.videoId == videoId }
+        }
+        verifier.rememberStoredIdIdentity(videoId, matches)
+        return matches
+    }
+
     private suspend fun resolveYoutubeEntry(
         identity: TrackIdentity,
         durationMs: Long?,
@@ -8173,7 +8250,11 @@ class MusicPlayer @Inject constructor(
                 prefetchStreams = false,
                 excludedVideoIds = allExcluded,
                 expectedDurationMs = expectedDurationMs,
-            ).videoId.takeIf { it.isNotBlank() }
+            ).videoId.takeIf { it.isNotBlank() }?.also { freshId ->
+                // Fresh search already ran the full catalog gate — remember it so
+                // this id never pays an extra metadata round trip later.
+                com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberStoredIdIdentity(freshId, true)
+            }
         } finally {
             if (logStartup) PlaybackStartupLog.videoIdLookupEnd()
         }
@@ -10948,6 +11029,10 @@ class MusicPlayer @Inject constructor(
         const val RADIO_QUEUE_BATCH_SIZE = 35
         const val RADIO_QUEUE_REFILL_THRESHOLD = 14
         const val PLAYBACK_PREFERENCES_NAME = "lastwave_playback_session"
+        /** Persisted BeatMatch trust memory (audio verdicts + stored-id metadata verdicts). */
+        const val BEAT_MATCH_MEMORY_KEY = "beat_match_trust_memory"
+        /** Budget for fetching a stored videoId's catalog metadata before trusting it. */
+        const val STORED_VIDEO_ID_METADATA_TIMEOUT_MS = 3_500L
         /** Ticker-driven session persistence cadence (explicit state changes persist immediately). */
         const val TICKER_PERSIST_INTERVAL_MS = 2_000L
         /** Collapsed-player cadence: the mini bar updates at 4 fps. */

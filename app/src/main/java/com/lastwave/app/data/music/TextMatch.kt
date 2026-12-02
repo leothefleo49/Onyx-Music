@@ -529,4 +529,69 @@ internal object TextMatch {
 
         return score
     }
+
+    /** Below this a "passing" candidate is ranking noise, not a reliable match. */
+    const val MIN_RELIABLE_MATCH_SCORE = 350
+
+    /**
+     * The boolean candidate gate every playback search applies before a catalog
+     * video may answer for a track: cover-channel veto, take markers (remix /
+     * live / sped-up / piano ...), severe runtime drift, strict title match and
+     * strict artist verification. Score is NOT part of this gate — search ranks
+     * and floors with [matchScore] separately.
+     *
+     * @param allowLabelRuntimeOverride mirrors playback search: a generic label
+     * artist ("Various Artists", "Soundtrack") may accept a runtime-confirmed
+     * title even when the uploader name cannot be verified. Download search
+     * keeps this off, as it always has.
+     */
+    fun isCatalogCandidate(
+        candidate: YouTubeMusicTrack,
+        title: String,
+        artist: String,
+        expectedDurationMs: Long?,
+        allowLabelRuntimeOverride: Boolean = true,
+    ): Boolean {
+        val cleanArtist = artist.takeUnless { it.equals("Unknown artist", ignoreCase = true) }.orEmpty()
+        val cleanCandArtist = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val notCoverChannel = !isCoverOrDerivativeArtist(candidate.artist, cleanArtist)
+        val verifiedArtist = cleanArtist.isBlank() ||
+            isVerifiedArtistMatch(candidate.artist, cleanArtist, candidate.title)
+        val strongArtistMatch = cleanArtist.isNotBlank() && notCoverChannel && verifiedArtist && (
+            similarity(cleanCandArtist, cleanArtist) >= 80 ||
+                normalize(cleanCandArtist) == normalize(cleanArtist)
+            )
+        val labelRuntimeOverride = allowLabelRuntimeOverride &&
+            !verifiedArtist &&
+            isGenericOrLabelArtist(cleanArtist) &&
+            isRuntimeConfirmedTitleMatch(candidate.title, title, expectedDurationMs, candidate.durationSeconds)
+        return notCoverChannel &&
+            isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
+            !isSevereDurationMismatch(
+                expectedMs = expectedDurationMs,
+                candidateSec = candidate.durationSeconds,
+                hasVerifiedArtistMatch = strongArtistMatch,
+            ) &&
+            isSafeTitleMatch(candidate.title, title, cleanArtist) &&
+            (verifiedArtist || labelRuntimeOverride)
+    }
+
+    /**
+     * Full playback-search acceptance for one candidate: the [isCatalogCandidate]
+     * gate plus the reliable-score floor. Used to re-validate STORED videoIds
+     * (queues/playlists persisted before audio verification existed) against
+     * freshly fetched video metadata — a stored id may only win if fresh search
+     * would accept that exact video for this exact track, so a same-runtime
+     * remix or completely different song never replays from an old queue.
+     */
+    fun isAcceptedPlaybackMatch(
+        candidate: YouTubeMusicTrack,
+        title: String,
+        artist: String,
+        expectedDurationMs: Long?,
+    ): Boolean {
+        val cleanArtist = artist.takeUnless { it.equals("Unknown artist", ignoreCase = true) }.orEmpty()
+        if (!isCatalogCandidate(candidate, title, cleanArtist, expectedDurationMs)) return false
+        return matchScore(candidate, title, cleanArtist, expectedDurationMs) >= MIN_RELIABLE_MATCH_SCORE
+    }
 }

@@ -16,6 +16,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -33,6 +37,27 @@ import org.json.JSONObject
  * lossy/lossless/Hi-Res masters (including official videos with extended intros) lock onto the
  * exact millisecond offset with high multi-band correlation.
  */
+
+/**
+ * Persisted trust memory for [BeatMatchVerifier].
+ *
+ * Queues and playlists saved before audio verification existed carry videoIds
+ * that were never proven right. Without this surviving restarts, every app
+ * launch re-trusted the same poisoned id and an old queue kept replaying the
+ * wrong song forever.
+ */
+@Serializable
+internal data class BeatMatchMemorySnapshot(
+    /** previewUrl/trackKey -> audio-verified videoId. */
+    val confirmed: Map<String, String> = emptyMap(),
+    /** previewUrl/trackKey -> videoIds proven wrong (audio or metadata). */
+    val rejected: Map<String, List<String>> = emptyMap(),
+    /** trackKey -> cached 30s reference preview URL. */
+    val previews: Map<String, String> = emptyMap(),
+    /** videoId -> catalog-metadata verdict (still describes the wanted track). */
+    val identity: Map<String, Boolean> = emptyMap(),
+)
+
 internal object BeatMatchVerifier {
 
     data class BeatMatchResult(
@@ -76,6 +101,113 @@ internal object BeatMatchVerifier {
     private val rejectedVideoIdsByKey = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
     private val confirmedVideoIdByKey = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val previewUrlByTrackKey = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** videoId -> catalog-metadata verdict for stored ids (null = never checked). */
+    private val storedIdIdentityByKey = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private const val MAX_PERSISTED_MEMORY_KEYS = 600
+    private val memoryJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    @Volatile private var memoryWriter: ((String) -> Unit)? = null
+    @Volatile private var lastPersistedMemory: String? = null
+
+    /**
+     * Wires persistence (MusicPlayer points this at the playback SharedPreferences).
+     * Without a writer the memory stays in-process, exactly as before v1.4.6.
+     */
+    fun setMemoryWriter(writer: ((String) -> Unit)?) {
+        memoryWriter = writer
+        lastPersistedMemory = null
+    }
+
+    /**
+     * Replaces all trust memory from a previously [snapshotMemory]-d JSON blob,
+     * restoring audio verdicts, poisoned-id rejections, cached previews and
+     * stored-id metadata verdicts across an app restart. No-op on blank or
+     * invalid input — corrupt memory must never wipe fresh state.
+     */
+    fun hydrateMemory(json: String?) {
+        if (json.isNullOrBlank()) return
+        val snapshot = runCatching {
+            memoryJson.decodeFromString(BeatMatchMemorySnapshot.serializer(), json)
+        }.getOrNull() ?: return
+        confirmedVideoIdByKey.clear()
+        confirmedVideoIdByKey.putAll(snapshot.confirmed)
+        rejectedVideoIdsByKey.clear()
+        snapshot.rejected.forEach { (key, ids) ->
+            rejectedVideoIdsByKey[key] =
+                Collections.synchronizedSet(linkedSetOf<String>().apply { addAll(ids) })
+        }
+        previewUrlByTrackKey.clear()
+        previewUrlByTrackKey.putAll(snapshot.previews)
+        storedIdIdentityByKey.clear()
+        storedIdIdentityByKey.putAll(snapshot.identity)
+        lastPersistedMemory = json
+    }
+
+    /** Serializes the current trust memory for persistence. */
+    fun snapshotMemory(): String = memoryJson.encodeToString(
+        BeatMatchMemorySnapshot.serializer(),
+        BeatMatchMemorySnapshot(
+            confirmed = confirmedVideoIdByKey.toMap(),
+            rejected = rejectedVideoIdsByKey.mapValues { (_, ids) ->
+                synchronized(ids) { ids.toList() }
+            },
+            previews = previewUrlByTrackKey.toMap(),
+            identity = storedIdIdentityByKey.toMap(),
+        ),
+    )
+
+    private fun persistMemory() {
+        val writer = memoryWriter ?: return
+        val json = runCatching { snapshotMemory() }.getOrNull() ?: return
+        if (json == lastPersistedMemory) return
+        lastPersistedMemory = json
+        writer(json)
+    }
+
+    /** Keeps the snapshot small enough for SharedPreferences: arbitrary single eviction (verdict order carries no meaning). */
+    private fun evictIfFull(map: java.util.concurrent.ConcurrentHashMap<String, *>) {
+        if (map.size < MAX_PERSISTED_MEMORY_KEYS) return
+        map.keys.firstOrNull()?.let { map.remove(it) }
+    }
+
+    /** Cached metadata verdict for a stored videoId; null when this install never checked it. */
+    fun storedIdIdentity(videoId: String): Boolean? =
+        videoId.takeIf { it.isNotBlank() }?.let(storedIdIdentityByKey::get)
+
+    /** Remembers whether catalog metadata still describes the wanted track for [videoId]. */
+    fun rememberStoredIdIdentity(videoId: String, matches: Boolean) {
+        if (videoId.isBlank()) return
+        if (storedIdIdentityByKey[videoId] == matches) return
+        evictIfFull(storedIdIdentityByKey)
+        storedIdIdentityByKey[videoId] = matches
+        persistMemory()
+    }
+
+    /**
+     * Records a videoId that must never answer for this track again — metadata
+     * mismatch or audio rejection — and drops any stale confirmation of it.
+     */
+    fun rememberRejectedVideoId(previewUrl: String?, videoId: String, trackKey: String = "") {
+        if (videoId.isBlank()) return
+        val keys = listOfNotNull(
+            previewUrl?.takeIf { it.isNotBlank() },
+            trackKey.takeIf { it.isNotBlank() },
+        )
+        if (keys.isEmpty()) return
+        for (key in keys) {
+            evictIfFull(rejectedVideoIdsByKey)
+            rejectedVideoIdsByKey
+                .computeIfAbsent(key) { Collections.synchronizedSet(linkedSetOf()) }
+                .add(videoId)
+            if (confirmedVideoIdByKey[key] == videoId) {
+                confirmedVideoIdByKey.remove(key)
+            }
+        }
+        persistMemory()
+    }
 
     /** Canonical cache key for a (title, artist) pair when `previewUrl` is absent (e.g. Stats -> List). */
     fun trackKey(title: String, artist: String): String {
@@ -86,8 +218,12 @@ internal object BeatMatchVerifier {
     }
 
     fun rememberPreviewUrl(trackKey: String, previewUrl: String) {
-        if (trackKey.isNotBlank() && previewUrl.isNotBlank()) {
+        if (trackKey.isNotBlank() && previewUrl.isNotBlank() &&
+            previewUrlByTrackKey[trackKey] != previewUrl
+        ) {
+            evictIfFull(previewUrlByTrackKey)
             previewUrlByTrackKey[trackKey] = previewUrl
+            persistMemory()
         }
     }
 
@@ -160,9 +296,11 @@ internal object BeatMatchVerifier {
         if (keys.isEmpty()) return
         for (key in keys) {
             if (result.isConfirmedSameRecording) {
+                evictIfFull(confirmedVideoIdByKey)
                 confirmedVideoIdByKey[key] = videoId
                 rejectedVideoIdsByKey[key]?.remove(videoId)
             } else if (result.isRejectedDifferentBeat) {
+                evictIfFull(rejectedVideoIdsByKey)
                 rejectedVideoIdsByKey
                     .computeIfAbsent(key) { Collections.synchronizedSet(linkedSetOf()) }
                     .add(videoId)
@@ -171,6 +309,7 @@ internal object BeatMatchVerifier {
                 }
             }
         }
+        persistMemory()
     }
 
     /**
