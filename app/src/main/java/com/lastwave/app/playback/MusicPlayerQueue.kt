@@ -343,6 +343,8 @@ internal fun MusicPlayer.takeOverPlayback(
         if (!alreadyAudible) {
             val safeStart = startPositionMs.coerceAtLeast(0L)
             if (safeStart > 0L) {
+                lastSeekTargetMs = safeStart
+                lastSeekAtElapsedMs = SystemClock.elapsedRealtime()
                 player.seekTo(index, safeStart)
             } else {
                 player.seekToDefaultPosition(index)
@@ -388,9 +390,9 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
             !isStreamAllowedForQuality(rawPrepared, requestedQuality, latestPlaybackSettings)
         val prepared = rawPrepared?.takeUnless { profileMismatch }
             ?: findPreparedStreamFor(track, track.videoId, track.mediaIdKey() in losslessBypassMediaIds)
-        val preparedMatches = prepared?.youtubeCandidate?.videoId?.let { resolvedId ->
+        val preparedMatches = (prepared?.youtubeCandidate?.videoId?.let { resolvedId ->
             track.videoId.isNullOrBlank() || resolvedId == track.videoId
-        } ?: true
+        } ?: true) && (prepared == null || doesPreparedStreamDescribeTrack(track, prepared))
         if (!preparedMatches && prepared != null) {
             preparedStreams.remove(prepared.cacheKey)
             track.playbackIdentity()?.let { streamResolver.cache.invalidate(it) }
@@ -519,6 +521,9 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                             generation = generation,
                             currentStream = resolved,
                         )
+                    }
+                    if (resolved.youtubeCandidate == null && !identifiedTrack.videoId.isNullOrBlank()) {
+                        healPoisonedTrackVideoIdInBackground(index, identifiedTrack, generation)
                     }
                     scheduleBeatVerification(
                         track = identifiedTrack,

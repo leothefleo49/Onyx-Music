@@ -173,16 +173,25 @@ internal object BeatMatchVerifier {
         map.keys.firstOrNull()?.let { map.remove(it) }
     }
 
-    /** Cached metadata verdict for a stored videoId; null when this install never checked it. */
-    fun storedIdIdentity(videoId: String): Boolean? =
-        videoId.takeIf { it.isNotBlank() }?.let(storedIdIdentityByKey::get)
+    /**
+     * Cached metadata verdict for a stored videoId; null when this install never checked it.
+     * When [trackKey] is supplied, scopes the verdict strictly to `(videoId, trackKey)` so a
+     * videoId that is genuine for Song A is NEVER blindly trusted when Song B was poisoned with
+     * Song A's videoId (and legacy bare-id verdicts from v1.4.6 never bypass per-track checks).
+     */
+    fun storedIdIdentity(videoId: String, trackKey: String = ""): Boolean? {
+        if (videoId.isBlank()) return null
+        val scopedKey = if (trackKey.isNotBlank()) "$videoId@@$trackKey" else videoId
+        return storedIdIdentityByKey[scopedKey]
+    }
 
     /** Remembers whether catalog metadata still describes the wanted track for [videoId]. */
-    fun rememberStoredIdIdentity(videoId: String, matches: Boolean) {
+    fun rememberStoredIdIdentity(videoId: String, matches: Boolean, trackKey: String = "") {
         if (videoId.isBlank()) return
-        if (storedIdIdentityByKey[videoId] == matches) return
+        val scopedKey = if (trackKey.isNotBlank()) "$videoId@@$trackKey" else videoId
+        if (storedIdIdentityByKey[scopedKey] == matches) return
         evictIfFull(storedIdIdentityByKey)
-        storedIdIdentityByKey[videoId] = matches
+        storedIdIdentityByKey[scopedKey] = matches
         persistMemory()
     }
 

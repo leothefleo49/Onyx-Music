@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.4.7] - 2026-12-03
+
+### 🎯 Wrong-Song Playback & Heart State Fixed Across New and Existing Queues
+* **Track-scoped videoId trust memory** (`BeatMatchVerifier`, `MusicPlayer`): stored-id metadata verdicts are now scoped strictly to `(videoId, trackKey)` instead of bare `videoId`, so a valid ID from Song A can never bypass verification when Song B in a playlist was poisoned with Song A's ID — and legacy `v1.4.6` bare-ID entries are bypassed automatically.
+* **Synchronous `/player` title & artist verification before 0:00** (`YouTubeAudioStream`, `StreamCache`, `InnerTubeMusicApiStreamResolver`, `InnerTubeXStreamExtractor`, `YouTubeStreamExtractor`, `MusicPlayer`): every YouTube stream now carries its authoritative `resolvedTitle` and `resolvedArtist` straight from YouTube's player response / extractor (zero extra latency), rejecting remixes, piano covers, and wrong songs even when a playlist row already persisted a poisoned duration or `fetchSongDetails` timed out.
+* **Fast `ANDROID_VR` metadata lookup & safe `oEmbed` parsing** (`InnerTubeMusicApi.fetchSongDetails`): checks direct `ANDROID_VR /player` before signed-in `WEB_REMIX` and guards `oEmbed` dash splitting so `"Song - Piano Version"` or `"Song - Remix"` is never misparsed.
+* **Brand-new queue healing & cache isolation** (`MusicPlayer.startResolvedQueuePlayback`, `resolveTrackAudioStream`, `findPreparedStreamFor`, `ResolvingDataSource`): fixed brand-new queues keeping poisoned `videoId`s on `MediaItem` after rematching, isolated `resolutionRequests` and lossless `preparedStreams` keys by normalized `(title, artist)` so two songs sharing a poisoned `videoId` never collide, and added background `videoId` healing when Lossless wins so heart state, synced lyrics, canvas, and saved playlists repair cleanly in place.
+* **Stricter Lossless catalog matching & DASH beat verification** (`LosslessMusicApi`, `MusicPlayer.extractDirectDashAudioUrl`): blocked single-word artist false positives (e.g. `"Lisa"` matching `"Lisa Ono"`, `"Future"` matching `"Odd Future"`), enforced per-word title fidelity (preventing short-word/digit swaps and English transliteration collisions), caught version tags inside credit brackets (`"(with Piano)"`, `"(feat. X Remix)"`), unconditionally rejected unlabeled DJ/remix brackets even at identical runtimes, filtered the fake `210s` placeholder duration, and wired `file://...mpd` DASH manifests into background multi-band spectral + onset beat verification.
+* **Consistent Liked Songs heart state** (`LikedSongsManager`, `SpotifyLikedSongsSync`): normalized harmless YouTube display suffixes (`(Official 4K Music Video)`, `- Single`, `(From "...")`) without dropping real take markers so genuine studio tracks reliably light up hearted while remixes/covers stay unhearted.
+
+### 🚗 Tesla & Bluetooth AVRCP Media Controls + Quiet Startup
+* **No more "Not Paused + Frozen Progress Bar" on Tesla** (`MusicPlaybackServiceSession`, `MusicPlaybackService`): a paused player never emits `PlaybackStateCompat.STATE_BUFFERING` (which Android Bluetooth AVRCP maps to `PlayStatus.PLAYING` with `0x` speed), prolonged silent buffering drops to `STATE_PAUSED` after 2.2s until live PCM renders, `KEYCODE_MEDIA_PLAY_PAUSE` checks `isPlaying` instead of stale `isBuffering`, and external Play commands force-republish authoritative state after verification.
+* **No more `0:00` replay jump or ghost playback from other apps** (`MusicPlayer.playerDelegate`, `resume`, `requestMediaAudioFocus`, `MusicPlayerQueue.takeOverPlayback`): restored session positions and resume seeks stamp `lastSeekTargetMs` before `setMediaItems`/`seekTo` so `onMediaItemTransition` never rewinds to `0:00`, external controllers never silently stall on zero phone volume, and refused audio focus pauses cleanly instead of desyncing Tesla from the app.
+* **No unprompted update ownership popup on app open** (`MainActivity`): removed the automatic `claimSilentUpdateOwnership` launch on `onCreate` so install prompts only appear when a staged update is actually ready.
+
+### ✅ Verification
+* New `v147` regression suite covering track-scoped trust memory, `StreamCache` metadata round-trips, single-word artist / strict word / credit-bracket / DJ-bracket Lossless guards, heart-state suffix normalization, and Tesla AVRCP state truth; full unit suite green (**1,380 tests, 0 failures**).
+
 ## [1.4.6] - 2026-12-02
 
 ### 🎯 Wrong-Song Fix for Pre-Existing Queues

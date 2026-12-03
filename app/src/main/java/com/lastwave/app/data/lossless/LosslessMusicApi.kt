@@ -693,13 +693,14 @@ class LosslessMusicApi @Inject constructor(
                 .filter { it.isNotEmpty() }
             if (words.isEmpty()) return
             if (words.joinToString("") in NEUTRAL_SEGMENTS) return
-            if (words.first() in BRACKET_CREDIT_HEADS) {
-                context += words.drop(1).filter { it.length > 2 && it !in NOISE_WORDS }
-                return
-            }
-            val marks = words.filter { it in VERSION_WORDS }
+            val artistWords = segmentWords(artist.lowercase(Locale.ROOT)).toSet()
+            val marks = words.filter { it in VERSION_WORDS && it !in artistWords }
             if (marks.isNotEmpty()) {
                 versions += marks
+                return
+            }
+            if (words.first() in BRACKET_CREDIT_HEADS) {
+                context += words.drop(1).filter { it.length > 2 && it !in NOISE_WORDS }
                 return
             }
             val significant = words.filter {
@@ -1594,10 +1595,34 @@ class LosslessMusicApi @Inject constructor(
         val wantedStripped = parseTitle(title, matchArtist, expectedAlbum, stripUnrecognizedPrefix = true)
         val isLabel = isRecordLabel(matchArtist)
 
+        val romanNumerals = setOf("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x")
+        fun wordsMatchStrictly(wantedWords: List<String>, gotWords: List<String>): Boolean {
+            if (wantedWords.isEmpty() || gotWords.isEmpty()) return false
+            if (wantedWords == gotWords) return true
+            if (wantedWords.joinToString("") == gotWords.joinToString("")) return true
+            if (wantedWords.size != gotWords.size) return false
+            for (idx in wantedWords.indices) {
+                val w = wantedWords[idx]
+                val g = gotWords[idx]
+                if (w == g) continue
+                if (w.any(Char::isDigit) || g.any(Char::isDigit)) return false
+                if (w in romanNumerals || g in romanNumerals) return false
+                val minWordLen = minOf(w.length, g.length)
+                // Short words (<5 chars: "head"/"bed", "mind"/"mine", "why"/"who", "feel"/"fill", "you"/"me")
+                // MUST match identically so different songs sharing stop words never masquerade as typos.
+                if (minWordLen < 5) return false
+                val maxDist = if (minWordLen >= 9) 2 else 1
+                if (levenshtein(w, g) > maxDist && foldTransliteration(w) != foldTransliteration(g)) {
+                    return false
+                }
+            }
+            return true
+        }
+
         fun coreMatches(w: TitleParts): Boolean {
             if (w.core.isBlank()) return false
             if (w.core == got.core) return true
-            if (w.core.replace(" ", "") == got.core.replace(" ", "")) return true
+            if (!wordsMatchStrictly(w.words, got.words)) return false
             if (foldTransliteration(w.core) == foldTransliteration(got.core)) return true
             val minLen = minOf(w.core.length, got.core.length)
             return minLen >= 7 && levenshtein(w.core, got.core) <= (if (minLen >= 14) 2 else 1)
@@ -1655,12 +1680,14 @@ class LosslessMusicApi @Inject constructor(
         }
 
         // 2. Title core matching
-        val isExactCore = wanted.core == got.core
-        val isNormalizedCore = wanted.core.replace(" ", "") == got.core.replace(" ", "")
-        val isPhoneticCore = foldTransliteration(wanted.core) == foldTransliteration(got.core)
+        val isExactCore = wanted.core == got.core && wanted.words == got.words
+        val isNormalizedCore = wanted.core == got.core
+        val isPhoneticCore = wordsMatchStrictly(wanted.words, got.words) &&
+            foldTransliteration(wanted.core) == foldTransliteration(got.core)
         val coreDistance = levenshtein(wanted.core, got.core)
         val minLen = minOf(wanted.core.length, got.core.length)
-        val isFuzzyCore = minLen >= 7 && coreDistance <= (if (minLen >= 14) 2 else 1)
+        val isFuzzyCore = wordsMatchStrictly(wanted.words, got.words) &&
+            minLen >= 7 && coreDistance <= (if (minLen >= 14) 2 else 1)
 
         if (!isExactCore && !isNormalizedCore && !isPhoneticCore && !isFuzzyCore) return null
 
@@ -1669,19 +1696,19 @@ class LosslessMusicApi @Inject constructor(
         } else null
 
         // Guard against unlabeled DJ/producer remixes ("Latch (Jamie Jones)", "Song (Tiësto)", "Song (Sunset)")
-        // whose parenthetical lacks the literal word "Remix".
+        // whose parenthetical lacks the literal word "Remix". Reject unconditionally even when runtime is close!
+        val requestedArtistTokens = segmentWords(matchArtist.lowercase(Locale.ROOT)).toSet()
         val albumTokens = segmentWords(expectedAlbum.orEmpty().lowercase(Locale.ROOT)).toSet() +
             segmentWords(item.albumTitle.lowercase(Locale.ROOT)).toSet()
         val extraUnrecognizedBrackets = got.unrecognizedBrackets -
             wanted.unrecognizedBrackets -
             wanted.words.toSet() -
             wanted.context -
+            requestedArtistTokens -
             albumTokens
         if (extraUnrecognizedBrackets.isNotEmpty()) {
-            if (durationDifference == null || durationDifference > 2) {
-                Log.d(TAG, "reject candidate id=${item.id}: unrecognized bracketed variant $extraUnrecognizedBrackets for '$title'")
-                return null
-            }
+            Log.d(TAG, "reject candidate id=${item.id}: unrecognized bracketed variant $extraUnrecognizedBrackets for '$title'")
+            return null
         }
 
         // 3. Artist verification & exact-master duration tie-break
@@ -2025,14 +2052,26 @@ class LosslessMusicApi @Inject constructor(
             }
         }
 
-        val performingCredits = performersText.orEmpty()
-            .split(Regex("""\s+-\s+"""))
-            .map(::cleanArtistIdentity)
-            .filter { credit -> PERFORMING_ROLE_WORDS.any { role -> role in credit.split(' ') } }
-        val performingTokens = (primaryIdentities + performingCredits)
-            .flatMap { it.split(' ') }
+        val performingCreditArtists = performersText.orEmpty()
+            .split(Regex("""[,;/|]"""))
+            .filter { rawCredit ->
+                val tokens = cleanArtistIdentity(rawCredit).split(' ')
+                PERFORMING_ROLE_WORDS.any { it in tokens }
+            }
+            .flatMap { rawCredit ->
+                val withoutRoleSuffix = rawCredit.substringBefore(" - ").ifBlank { rawCredit }
+                val roleStripped = withoutRoleSuffix.split(Regex("""\s+"""))
+                    .filterNot { it.lowercase(Locale.ROOT).replace(NON_ALPHANUMERIC, "") in PERFORMING_ROLE_WORDS }
+                    .joinToString(" ")
+                artistNames(roleStripped)
+            }
             .toSet()
-        val targetTokens = target.split(' ').filter { it.length > 1 }.toSet()
-        return targetTokens.isNotEmpty() && targetTokens.all(performingTokens::contains)
+        for (ta in targetArtists) {
+            for (ca in performingCreditArtists) {
+                if (ta == ca) return true
+                if (runOfWords(ta, ca) || runOfWords(ca, ta)) return true
+            }
+        }
+        return false
     }
 }

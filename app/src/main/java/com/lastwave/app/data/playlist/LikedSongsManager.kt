@@ -41,6 +41,21 @@ internal fun GeneratedTrack.likedMarkers(): List<String> {
     val normKeys = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
         .canonicalTrackKeys(name, artist)
         .map { "norm:$it" }
+    val baseTitleMarkers = buildList {
+        val stripped = com.lastwave.app.data.music.TextMatch.baseTitle(name)
+            .replace(Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$"), " ")
+        if (com.lastwave.app.data.music.TextMatch.takes(name) ==
+            com.lastwave.app.data.music.TextMatch.takes(stripped)
+        ) {
+            val baseNorm = com.lastwave.app.data.music.TextMatch.normalize(stripped)
+            val artists = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer.splitArtists(artist)
+                .map(com.lastwave.app.data.music.TextMatch::normalize)
+                .filter { it.isNotBlank() }
+            if (baseNorm.isNotBlank()) {
+                for (a in artists) add("norm:$baseNorm|$a")
+            }
+        }
+    }
     val spMarker = spotifyId?.takeIf { it.isNotBlank() }?.let { "sp:$it" }
     return if (isLocalFile()) {
         val normalizedUrl = url.trim().removePrefix("file://")
@@ -49,6 +64,7 @@ internal fun GeneratedTrack.likedMarkers(): List<String> {
             if (key.isNotBlank()) add(key)
             spMarker?.let(::add)
             addAll(normKeys)
+            addAll(baseTitleMarkers)
         }
     } else {
         buildList {
@@ -56,6 +72,7 @@ internal fun GeneratedTrack.likedMarkers(): List<String> {
             youtubeVideoIdOrNull()?.let { add("vid:$it") }
             spMarker?.let(::add)
             addAll(normKeys)
+            addAll(baseTitleMarkers)
         }
     }
 }

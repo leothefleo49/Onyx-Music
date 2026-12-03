@@ -124,6 +124,10 @@ data class YouTubeAudioStream(
     val userAgent: String = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
     /** YouTube "Stable volume" variant: compressed and several dB quieter than the master. */
     val isDrc: Boolean = false,
+    /** Authoritative video title reported by YouTube's player response / extractor. */
+    val resolvedTitle: String? = null,
+    /** Authoritative channel / artist name reported by YouTube's player response / extractor. */
+    val resolvedArtist: String? = null,
 ) {
     val mediaCacheKey: String
         get() = "youtube:$videoId:$clientProfile:${itag ?: -1}:$authScope:${expiresAtEpochMs ?: 0L}"

@@ -380,6 +380,25 @@ class SpotifyLikedSongsSync @Inject constructor(
                     idMap[norm] = entry.spotifyId
                 }
             }
+            val strippedTitle = com.lastwave.app.data.music.TextMatch.baseTitle(entry.title)
+                .replace(Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$"), " ")
+            if (com.lastwave.app.data.music.TextMatch.takes(entry.title) ==
+                com.lastwave.app.data.music.TextMatch.takes(strippedTitle)
+            ) {
+                val baseNorm = com.lastwave.app.data.music.TextMatch.normalize(strippedTitle)
+                val artists = SpotifyTrackNormalizer.splitArtists(entry.artist)
+                    .map(com.lastwave.app.data.music.TextMatch::normalize)
+                    .filter { it.isNotBlank() }
+                if (baseNorm.isNotBlank()) {
+                    for (a in artists) {
+                        val markerKey = "$baseNorm|$a"
+                        markers += "norm:$markerKey"
+                        if (!entry.spotifyId.isNullOrBlank()) {
+                            idMap.putIfAbsent(markerKey, entry.spotifyId)
+                        }
+                    }
+                }
+            }
         }
         synchronized(entriesLock) {
             spotifyIdByNormKey = idMap

@@ -227,6 +227,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     internal var lastSessionPositionMs: Long = 0L
     internal var lastSessionElapsedMs: Long = 0L
     internal var lastSessionSpeed: Float = 0f
+    internal var bufferingSinceElapsedMs: Long = 0L
     private var avrcpVerifyJob: Job? = null
     private var avrcpSyncJob: Job? = null
     private var headsetHookClickJob: Job? = null
@@ -352,7 +353,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                                                     when (clicks) {
                                                         1 -> {
                                                             val st = musicPlayer.state.value
-                                                            if (st.isPlaying || st.isBuffering) onPause() else onPlay()
+                                                            if (st.isPlaying) onPause() else onPlay()
                                                         }
                                                         2 -> onSkipToNext()
                                                         else -> if (clicks >= 3) onSkipToPrevious()
@@ -362,7 +363,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                                         }
                                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                                             val st = musicPlayer.state.value
-                                            if (st.isPlaying || st.isBuffering) onPause() else onPlay()
+                                            if (st.isPlaying) onPause() else onPlay()
                                         }
                                         KeyEvent.KEYCODE_MEDIA_PLAY -> onPlay()
                                         KeyEvent.KEYCODE_MEDIA_PAUSE -> onPause()
@@ -560,13 +561,16 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                 // Allow 1.1s before the first check so Bluetooth A2DP / LE Audio sinks waking
                 // from sniff mode finish AVDTP START without being interrupted mid-handshake.
                 delay(if (attempt == 0) 1_100L else 2_000L)
-                publishSystemState(musicPlayer.state.value, force = true)
                 val st = musicPlayer.state.value
                 val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
-                if (st.isPlaying && !st.isBuffering && !actuallyPlaying) {
-                    android.util.Log.w("MusicPlaybackService", "External Play did not reach live audio rendering (attempt ${attempt + 1}) - retrying resume & syncing AVRCP")
+                if (attempt == 0 && st.isPlaying && !st.isBuffering && !actuallyPlaying) {
+                    android.util.Log.w("MusicPlaybackService", "External Play did not reach live audio rendering (attempt 1) - retrying resume & syncing AVRCP")
                     musicPlayer.resume(fromExternalController = true)
                 }
+                // Force an unconditional PlaybackStateCompat broadcast (even if lastSessionPlaybackState
+                // was already STATE_PAUSED) so car head units like Tesla that optimistically flip their
+                // UI to Playing on tap snap right back to truth when another app holds focus or playback is paused.
+                systemStateSignature = ""
                 publishSystemState(musicPlayer.state.value, force = true)
             }
         }
@@ -584,8 +588,15 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                 delay(AVRCP_DRIFT_CHECK_INTERVAL_MS)
                 val st = musicPlayer.state.value
                 val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
-                val expectedStateCode = resolveSessionPlaybackState(st, actuallyPlaying)
                 val nowElapsed = SystemClock.elapsedRealtime()
+                val bufferingElapsedMs = if (st.isPlaying && (st.isBuffering || !actuallyPlaying)) {
+                    if (bufferingSinceElapsedMs <= 0L) bufferingSinceElapsedMs = nowElapsed
+                    (nowElapsed - bufferingSinceElapsedMs).coerceAtLeast(0L)
+                } else {
+                    bufferingSinceElapsedMs = 0L
+                    0L
+                }
+                val expectedStateCode = resolveSessionPlaybackState(st, actuallyPlaying, bufferingElapsedMs)
                 val actualPos = musicPlayer.currentPositionMs()
                 val stateMismatch = expectedStateCode != lastSessionPlaybackState
                 val drifted = lastSessionPlaybackState == PlaybackStateCompat.STATE_PLAYING &&

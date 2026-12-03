@@ -63,8 +63,13 @@ class YouTubeStreamExtractor @Inject constructor(
                 .thenByDescending { maxOf(it.averageBitrate, it.bitrate) },
         )
         if (ordered.isEmpty()) throw IOException("YouTube returned no playable audio stream for $videoId")
+        val resolvedTitle = runCatching { info.name }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedArtist = runCatching { info.uploaderName }.getOrNull()
+            ?.replace(Regex("(?i)\\s*-\\s*topic$"), "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
         val candidates = ordered.map { stream ->
-            stream.toYouTubeAudioStream(videoId, info.duration, now)
+            stream.toYouTubeAudioStream(videoId, info.duration, now, resolvedTitle, resolvedArtist)
         }.filter {
             it.meetsBitrateLimit(maxBitrateBps)
         }
@@ -342,6 +347,8 @@ class YouTubeStreamExtractor @Inject constructor(
         videoId: String,
         durationSeconds: Long,
         now: Long,
+        resolvedTitle: String? = null,
+        resolvedArtist: String? = null,
     ): YouTubeAudioStream {
         val reportedBitrate = maxOf(averageBitrate, bitrate)
         return YouTubeAudioStream(
@@ -372,6 +379,8 @@ class YouTubeStreamExtractor @Inject constructor(
                 ?.times(1_000L)
                 ?: now + UNKNOWN_EXPIRY_TTL_MS,
             userAgent = YOUTUBE_WEB_USER_AGENT,
+            resolvedTitle = resolvedTitle,
+            resolvedArtist = resolvedArtist,
         )
     }
 

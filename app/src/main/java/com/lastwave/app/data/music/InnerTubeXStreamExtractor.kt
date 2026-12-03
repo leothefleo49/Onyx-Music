@@ -296,9 +296,23 @@ class InnerTubeXStreamExtractor @Inject constructor(
             }
         }
         val expiresAt = extractExpiry(url) ?: instantToEpochMillis(readValue(this, "getExpiresAt"))
-        val durationMs = readValue(this, "getMediaMetadata")
+        val mediaMetadata = readValue(this, "getMediaMetadata")
+        val durationMs = mediaMetadata
             ?.let { readLong(it, "getDurationSeconds") }
             ?.times(1_000L)
+        val metaTitle = mediaMetadata
+            ?.let { readString(it, "getTitle") }
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        val metaArtist = mediaMetadata
+            ?.let {
+                readString(it, "getArtist")?.takeIf(String::isNotBlank)
+                    ?: readString(it, "getAuthor")?.takeIf(String::isNotBlank)
+                    ?: readString(it, "getChannelName")?.takeIf(String::isNotBlank)
+            }
+            ?.replace(Regex("(?i)\\s*-\\s*topic$"), "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
         val profile = profileId.ifBlank { clientName.ifBlank { "INNERTUBEX" } }
         return YouTubeAudioStream(
             videoId = videoId,
@@ -316,6 +330,8 @@ class InnerTubeXStreamExtractor @Inject constructor(
             requestHeaders = headers,
             expiresAtEpochMs = expiresAt ?: (System.currentTimeMillis() + UNKNOWN_STREAM_EXPIRY_TTL_MS),
             isDrc = isDrcAudioUrl(url),
+            resolvedTitle = metaTitle,
+            resolvedArtist = metaArtist,
         )
     }
 

@@ -44,6 +44,8 @@ data class StreamCache(
     val sampleRateHz: Int? = null,
     val mediaCacheKey: String = "",
     val userAgent: String? = null,
+    val resolvedTitle: String? = null,
+    val resolvedArtist: String? = null,
 ) {
     val cacheKey: String get() = "$trackId+$youtubeVideoId"
 
@@ -91,6 +93,8 @@ fun YouTubeAudioStream.toStreamCache(identity: TrackIdentity): StreamCache = Str
     sampleRateHz = sampleRateHz,
     mediaCacheKey = mediaCacheKey,
     userAgent = userAgent,
+    resolvedTitle = resolvedTitle,
+    resolvedArtist = resolvedArtist,
 )
 
 fun StreamCache.toYouTubeAudioStream(): YouTubeAudioStream = YouTubeAudioStream(
@@ -109,4 +113,6 @@ fun StreamCache.toYouTubeAudioStream(): YouTubeAudioStream = YouTubeAudioStream(
     requestHeaders = requestHeaders,
     expiresAtEpochMs = expiresAt.takeIf { it > 0L },
     userAgent = userAgent ?: requestHeaders["User-Agent"] ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+    resolvedTitle = resolvedTitle,
+    resolvedArtist = resolvedArtist,
 )

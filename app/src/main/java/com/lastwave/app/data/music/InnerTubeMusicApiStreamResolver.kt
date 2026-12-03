@@ -815,6 +815,16 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
         }
 
         val streaming = root.obj("streamingData")
+        val videoDetails = root.obj("videoDetails")
+        val resolvedVideoTitle = videoDetails?.string("title")?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedVideoAuthor = videoDetails?.string("author")
+            ?.replace(Regex("(?i)\\s*-\\s*topic$"), "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        val resolvedVideoLengthMs = videoDetails?.string("lengthSeconds")
+            ?.toLongOrNull()
+            ?.takeIf { it > 0L }
+            ?.times(1_000L)
         val streamRequestHeaders = buildMap {
             putAll(client.streamRequestHeaders)
             if (!client.userAgent.isNullOrBlank()) {
@@ -882,7 +892,7 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
                     codec = extractCodec(mime),
                     bitrate = format.int("bitrate") ?: 0,
                     sampleRateHz = format.string("audioSampleRate")?.toIntOrNull(),
-                    durationMs = format.string("approxDurationMs")?.toLongOrNull(),
+                    durationMs = format.string("approxDurationMs")?.toLongOrNull() ?: resolvedVideoLengthMs,
                     contentLength = format.string("contentLength")?.toLongOrNull(),
                     isAdaptive = isAdaptive,
                     clientProfile = client.key,
@@ -892,6 +902,8 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
                         ?: System.currentTimeMillis() + UNKNOWN_STREAM_EXPIRY_TTL_MS,
                     userAgent = client.userAgent,
                     isDrc = format.string("isDrc") == "true" || isDrcAudioUrl(finalUrl),
+                    resolvedTitle = resolvedVideoTitle,
+                    resolvedArtist = resolvedVideoAuthor,
                 )
             }
             .filter(::isCompatibleAudioCandidate)

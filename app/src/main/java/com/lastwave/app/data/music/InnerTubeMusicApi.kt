@@ -2637,9 +2637,83 @@ class InnerTubeMusicApi @Inject constructor(
     suspend fun fetchSongDetails(videoId: String): YouTubeMusicTrack? = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext null
 
-        // 1. Try InnerTube /player or /next (returns exact artist, title, album, artwork from YouTube Music)
+        fun extractTrackFromPlayerRoot(root: JsonObject): YouTubeMusicTrack? {
+            val videoDetails = root.obj("videoDetails") ?: return null
+            var title = videoDetails.string("title")?.trim()
+            var artist = videoDetails.string("author")?.trim()
+            val durationSec = videoDetails.string("lengthSeconds")?.toIntOrNull()?.takeIf { it > 0 }
+            val thumbs = videoDetails.obj("thumbnail")?.array("thumbnails")
+            val artworkUrl = thumbs?.lastOrNull()?.let { (it as? JsonObject)?.string("url") }?.highResolutionArtwork()
+            if (title.isNullOrBlank() || artist.isNullOrBlank()) return null
+            if (artist.endsWith(" - Topic", ignoreCase = true)) {
+                artist = artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+            }
+            if (title.contains(" - ")) {
+                val parts = title.split(" - ", limit = 2)
+                val prefix = parts[0].trim()
+                val suffix = parts[1].trim()
+                if (suffix.isNotBlank() && TextMatch.takes(suffix).isEmpty() && (
+                        artist.isBlank() ||
+                            artist.equals("YouTube Music", ignoreCase = true) ||
+                            TextMatch.normalize(artist) == TextMatch.normalize(prefix)
+                        )
+                ) {
+                    artist = prefix
+                    title = suffix
+                }
+            }
+            return YouTubeMusicTrack(
+                videoId = videoId,
+                title = title,
+                artist = artist,
+                artworkUrl = artworkUrl ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                durationSeconds = durationSec,
+            )
+        }
+
+        // 1. Fast direct ANDROID_VR /player lookup (~150ms, no homepage scrape or cookies needed, includes lengthSeconds)
+        try {
+            val vrClient = PLAYER_CLIENTS.firstOrNull { it.name == "ANDROID_VR" }
+            if (vrClient != null) {
+                val root = post(
+                    url = "$YOUTUBE_API/player?key=${vrClient.apiKey}&prettyPrint=false",
+                    body = buildJsonObject {
+                        put(
+                            "context",
+                            buildJsonObject {
+                                put("client", buildJsonObject {
+                                    put("clientName", vrClient.name)
+                                    put("clientVersion", vrClient.version)
+                                    put("hl", "en")
+                                    put("gl", "US")
+                                    val visitor = webConfig?.visitorData?.takeIf { isValidVisitorData(it) }
+                                    if (visitor != null) put("visitorData", visitor)
+                                    vrClient.osName?.let { put("osName", it) }
+                                    vrClient.osVersion?.let { put("osVersion", it) }
+                                    vrClient.deviceMake?.let { put("deviceMake", it) }
+                                    vrClient.deviceModel?.let { put("deviceModel", it) }
+                                    vrClient.androidSdkVersion?.let { put("androidSdkVersion", it) }
+                                })
+                            },
+                        )
+                        put("videoId", videoId)
+                    },
+                    clientName = vrClient.name,
+                    clientVersion = vrClient.version,
+                    userAgent = vrClient.userAgent,
+                    maxAttempts = 1,
+                    callTimeoutMs = 2_200L,
+                )
+                extractTrackFromPlayerRoot(root)?.let { return@withContext it }
+            }
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {}
+
+        // 2. Fallback: InnerTube WEB_REMIX /player (uses signed-in session when connected)
         try {
             val config = getWebConfig()
+            val signedIn = ytAuth.connection.value.isConnected
             val root = post(
                 url = "$MUSIC_API/player?key=${config.apiKey}&prettyPrint=false",
                 body = buildJsonObject {
@@ -2649,56 +2723,47 @@ class InnerTubeMusicApi @Inject constructor(
                 clientName = "WEB_REMIX",
                 clientVersion = config.clientVersion,
                 userAgent = WEB_USER_AGENT,
+                authenticated = signedIn,
+                maxAttempts = 1,
+                callTimeoutMs = 2_500L,
             )
-            val videoDetails = root.obj("videoDetails")
-            var title = videoDetails?.string("title")
-            var artist = videoDetails?.string("author")
-            val durationSec = videoDetails?.string("lengthSeconds")?.toIntOrNull()
-            val thumbs = videoDetails?.obj("thumbnail")?.array("thumbnails")
-            val artworkUrl = thumbs?.lastOrNull()?.let { (it as? JsonObject)?.string("url") }?.highResolutionArtwork()
-
-            if (!title.isNullOrBlank() && !artist.isNullOrBlank()) {
-                if (artist.endsWith(" - Topic")) {
-                    artist = artist.removeSuffix(" - Topic").trim()
-                }
-                if (title.contains(" - ")) {
-                    val parts = title.split(" - ", limit = 2)
-                    if (artist.isBlank() || artist == "YouTube Music" || artist.equals(parts[0].trim(), ignoreCase = true)) {
-                        artist = parts[0].trim()
-                        title = parts[1].trim()
-                    }
-                }
-                return@withContext YouTubeMusicTrack(
-                    videoId = videoId,
-                    title = title,
-                    artist = artist,
-                    artworkUrl = artworkUrl ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
-                    durationSeconds = durationSec,
-                )
-            }
+            extractTrackFromPlayerRoot(root)?.let { return@withContext it }
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            throw cancellation
         } catch (_: Exception) {}
 
-        // 2. Fallback: YouTube oEmbed
+        // 3. Fallback: YouTube oEmbed (careful not to split "Song - Remix" into artist="Song", title="Remix")
         try {
             val oembedUrl = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json"
             val request = Request.Builder()
                 .url(oembedUrl)
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
-            val resp = innerTubeClient.newCall(request).execute()
+            val call = innerTubeClient.newCall(request)
+            call.timeout().timeout(2_200L, TimeUnit.MILLISECONDS)
+            val resp = call.execute()
             val jsonStr = resp.use { it.body?.string().orEmpty() }
             if (jsonStr.isNotBlank()) {
                 val obj = json.parseToJsonElement(jsonStr).jsonObject
-                val rawTitle = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val author = obj["author_name"]?.jsonPrimitive?.contentOrNull.orEmpty().removeSuffix(" - Topic").trim()
+                val rawTitle = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val author = obj["author_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    .replace(Regex("(?i)\\s*-\\s*topic$"), "")
+                    .trim()
                 val thumbnail = obj["thumbnail_url"]?.jsonPrimitive?.contentOrNull ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
                 var finalTitle = rawTitle
                 var finalArtist = author.ifBlank { "YouTube Music" }
                 if (rawTitle.contains(" - ")) {
                     val split = rawTitle.split(" - ", limit = 2)
-                    finalArtist = split[0].trim()
-                    finalTitle = split[1].trim()
+                    val prefix = split[0].trim()
+                    val suffix = split[1].trim()
+                    val authorMatchesPrefix = author.isBlank() ||
+                        TextMatch.isGenericOrLabelArtist(author) ||
+                        TextMatch.normalize(author) == TextMatch.normalize(prefix)
+                    if (suffix.isNotBlank() && authorMatchesPrefix && TextMatch.takes(suffix).isEmpty()) {
+                        finalArtist = prefix
+                        finalTitle = suffix
+                    }
                 }
 
                 if (finalTitle.isNotBlank()) {
@@ -2710,6 +2775,8 @@ class InnerTubeMusicApi @Inject constructor(
                     )
                 }
             }
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            throw cancellation
         } catch (_: Exception) {}
 
         null

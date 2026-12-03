@@ -171,18 +171,8 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
                 checkAndRequestAudioPermission()
             }
 
-            // One-time prompt at first use: transfer Android installer/update ownership to
-            // Onyx Music so future in-app updates can apply silently (no repeated prompts).
-            val updatePrefs = getSharedPreferences("onyx_update_setup", Context.MODE_PRIVATE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !updatePrefs.getBoolean("ownership_prompted", false)
-            ) {
-                updatePrefs.edit().putBoolean("ownership_prompted", true).apply()
-                lifecycleScope.launch {
-                    runCatching { appUpdateManager.get().claimSilentUpdateOwnership(this@MainShellActivity) }
-                        .onFailure { android.util.Log.w(STARTUP_TAG, "Silent-update ownership claim skipped", it) }
-                }
-            }
+            // Never trigger an unprompted Android installer/update ownership modal on cold app open;
+            // update confirmation prompts only run when an actual staged update is ready for install.
         }
 
         setContent {

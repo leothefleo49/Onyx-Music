@@ -502,24 +502,37 @@ internal fun MusicPlaybackService.startDetector() {
         }
     }
 
+internal const val MAX_AVRCP_BUFFERING_STATE_MS = 2_200L
+
 /**
  * Resolves the authoritative [PlaybackStateCompat] code for external Bluetooth / car AVRCP
- * displays (such as Tesla). Never emits `STATE_PLAYING` (speed > 0) unless the underlying
- * audio engine is genuinely rendering audio — preventing head units from extrapolating a
- * progress bar forward while the app itself is buffering, stalled, errored, or paused.
+ * displays (such as Tesla).
+ *
+ * - NEVER emits `STATE_BUFFERING` when `!state.isPlaying`: Android's Bluetooth AVRCP stack
+ *   (`AvrcpTargetService`) maps `STATE_BUFFERING` to AVRCP `PlayStatus.PLAYING (0x01)` with
+ *   `0x` speed, which made Tesla display "Not Paused" with a frozen progress bar while Onyx
+ *   itself was paused!
+ * - Caps `STATE_BUFFERING` on AVRCP to [MAX_AVRCP_BUFFERING_STATE_MS] so a stalled or blocked
+ *   start drops cleanly to `STATE_PAUSED` until live PCM audio actually begins rendering.
  */
 internal fun resolveSessionPlaybackState(
     state: MusicPlayerState,
     engineActuallyPlaying: Boolean,
+    bufferingElapsedMs: Long = 0L,
 ): Int {
     val track = state.current
     return when {
         track == null -> PlaybackStateCompat.STATE_NONE
         state.error != null -> PlaybackStateCompat.STATE_PAUSED
-        state.isBuffering -> PlaybackStateCompat.STATE_BUFFERING
-        state.isPlaying && !engineActuallyPlaying -> PlaybackStateCompat.STATE_BUFFERING
-        state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
-        else -> PlaybackStateCompat.STATE_PAUSED
+        !state.isPlaying -> PlaybackStateCompat.STATE_PAUSED
+        state.isBuffering || !engineActuallyPlaying -> {
+            if (bufferingElapsedMs > MAX_AVRCP_BUFFERING_STATE_MS) {
+                PlaybackStateCompat.STATE_PAUSED
+            } else {
+                PlaybackStateCompat.STATE_BUFFERING
+            }
+        }
+        else -> PlaybackStateCompat.STATE_PLAYING
     }
 }
 
@@ -552,13 +565,21 @@ internal fun MusicPlaybackService.publishSystemState(state: MusicPlayerState, fo
         }
 
         val engineActuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(state)
-        val playbackState = resolveSessionPlaybackState(state, engineActuallyPlaying)
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val bufferingElapsedMs = if (state.isPlaying && (state.isBuffering || !engineActuallyPlaying)) {
+            if (bufferingSinceElapsedMs <= 0L) bufferingSinceElapsedMs = nowElapsedMs
+            (nowElapsedMs - bufferingSinceElapsedMs).coerceAtLeast(0L)
+        } else {
+            bufferingSinceElapsedMs = 0L
+            0L
+        }
+        val playbackState = resolveSessionPlaybackState(state, engineActuallyPlaying, bufferingElapsedMs)
         // Legacy stock-Android broadcasts KWGT/Tasker/Zooper-style widgets
         // still listen for. Sent even when the OEM media stack is broken
         // (session == null) so the fallback path keeps working.
         broadcastLegacyState(state)
         val session = mediaSession ?: return
-        if ((state.isPlaying || state.isBuffering) && !session.isActive) {
+        if (state.isPlaying && !session.isActive) {
             runCatching { session.isActive = true }
         }
         updateMediaSessionVolumeRouting(state.isCasting, state.appVolume)
