@@ -362,6 +362,7 @@ internal fun MusicPlayer.takeOverPlayback(
 internal fun MusicPlayer.resolveAndPlayQueueItem(
     index: Int,
     startPositionMs: Long = 0L,
+    forceReResolve: Boolean = false,
 ) {
         if (index !in 0 until player.mediaItemCount) {
             playPendingQueueItem(index, _state.value)
@@ -398,11 +399,17 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
             track.playbackIdentity()?.let { streamResolver.cache.invalidate(it) }
         }
         val isLocal = mediaItem.mediaId.startsWith("local:") || track.isLocalTrack()
+        if (forceReResolve && !isLocal) {
+            mediaItem.localConfiguration?.customCacheKey?.let(preparedStreams::remove)
+            prepared?.let { preparedStreams.remove(it.cacheKey) }
+            track.playbackIdentity()?.let { streamResolver.cache.invalidate(it) }
+            track.videoId?.let { innerTube.invalidateCache(it) }
+        }
         val hasNonPlaceholderUri = mediaItem.localConfiguration?.uri?.scheme?.let { it != "lastwave" } == true
         val isAlreadyResolved = if (isLocal) {
             hasNonPlaceholderUri
         } else {
-            hasNonPlaceholderUri && !profileMismatch && (prepared == null || !prepared.isExpired())
+            !forceReResolve && hasNonPlaceholderUri && !profileMismatch && (prepared != null && !prepared.isExpired())
         }
         if (preparedMatches && isAlreadyResolved) {
             // Already resolved: publish quality synchronously so the badge is

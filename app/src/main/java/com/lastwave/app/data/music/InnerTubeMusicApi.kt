@@ -196,6 +196,15 @@ class InnerTubeMusicApi @Inject constructor(
         runCatching { innerTubeClient.connectionPool.evictAll() }
     }
 
+    /** Releases non-essential in-memory InnerTube caches under Android memory pressure. */
+    fun trimMemoryCache() {
+        matchCache.clear()
+        homeBrowses.clear()
+        if (streamCache.size > 12) {
+            streamCache.clear()
+        }
+    }
+
     /** Marks the exact extractor/client that produced a rejected URL, then
      * clears its state so the next attempt cannot pick the same stale result. */
     fun reportPlaybackFailure(videoId: String, rejected: YouTubeAudioStream? = null) {

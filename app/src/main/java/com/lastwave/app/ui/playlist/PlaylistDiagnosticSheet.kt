@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -83,7 +84,7 @@ internal fun PlaylistDiagnosticSheet(
     onPickImportBackupUri: (Uri) -> Unit,
     onConfirmImportBackup: (restoreRemoteServices: Boolean) -> Unit,
     onDismissImportConfirm: () -> Unit,
-    onApplyQuickFix: (includeRemoteTrackSync: Boolean) -> Unit,
+    onApplyQuickFix: (includeRemoteTrackSync: Boolean, selectedActionIndices: Set<Int>) -> Unit,
     onUndoQuickFix: () -> Unit,
 ) {
     if (!state.isVisible) return
@@ -91,6 +92,10 @@ internal fun PlaylistDiagnosticSheet(
     var includeRemoteSync by remember { mutableStateOf(true) }
     var restoreRemoteOnImport by remember { mutableStateOf(true) }
     var showQuickFixConfirm by remember { mutableStateOf(false) }
+    val planActionsSize = state.quickFixPlan?.actions?.size ?: 0
+    var selectedActions by remember(state.quickFixPlan) {
+        mutableStateOf((0 until planActionsSize).toSet())
+    }
 
     val saveDiagnosticLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -304,6 +309,34 @@ internal fun PlaylistDiagnosticSheet(
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
+                        if (report.duplicateGroups.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            report.duplicateGroups.take(6).forEach { group ->
+                                val summaryLine = group.members.joinToString(" · ") { m ->
+                                    val svc = when (m.service) {
+                                        "spotify" -> "Spotify"
+                                        "youtube_music" -> "YT Music"
+                                        "onyx_local" -> "Onyx"
+                                        else -> m.service
+                                    }
+                                    "$svc (${m.trackCount})"
+                                }
+                                Text(
+                                    text = "• ${group.canonicalTitle}: $summaryLine",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (report.duplicateGroups.size > 6) {
+                                Text(
+                                    text = "…and ${report.duplicateGroups.size - 6} more group(s)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(4.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -380,16 +413,16 @@ internal fun PlaylistDiagnosticSheet(
 
             HorizontalDivider()
 
-            // Section 3: Quick Fix Mode
+            // Section 3: Smart Auto Fix Mode
             Text(
-                text = "3. Quick Fix Mode (Safe & Reversible)",
+                text = "3. Smart Auto Fix (Safe & Reversible)",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
             val plan = state.quickFixPlan
             if (plan == null) {
                 Text(
-                    text = "Run a live scan above to preview Quick Fix repairs for duplicates, mismatched track counts, and generic \"Playlist\" stubs.",
+                    text = "Run a live scan above to preview Smart Auto Fix repairs for duplicates, mismatched track counts, and generic \"Playlist\" stubs.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -413,33 +446,62 @@ internal fun PlaylistDiagnosticSheet(
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = "${plan.actions.size} Proposed Repair(s)",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        plan.actions.take(12).forEach { action ->
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "• ${action.title}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = action.description,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${selectedActions.size}/${plan.actions.size} Repair(s) Selected",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    selectedActions = if (selectedActions.size == plan.actions.size) {
+                                        emptySet()
+                                    } else {
+                                        plan.actions.indices.toSet()
+                                    }
+                                },
+                                enabled = !state.isBusy,
+                            ) {
+                                Text(if (selectedActions.size == plan.actions.size) "Uncheck All" else "Select All")
                             }
                         }
-                        if (plan.actions.size > 12) {
-                            Text(
-                                text = "…and ${plan.actions.size - 12} more repair(s)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        plan.actions.forEachIndexed { idx, action ->
+                            val isChecked = idx in selectedActions
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selectedActions = if (checked) selectedActions + idx else selectedActions - idx
+                                    },
+                                    enabled = !state.isBusy,
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(top = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = action.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = action.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -447,7 +509,7 @@ internal fun PlaylistDiagnosticSheet(
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    text = "Also add missing tracks to Spotify / YT Music",
+                                    text = "Also sync missing tracks & fix generic names on Spotify / YT Music",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
                                 )
@@ -465,12 +527,12 @@ internal fun PlaylistDiagnosticSheet(
                         }
                         Button(
                             onClick = { showQuickFixConfirm = true },
-                            enabled = !state.isBusy,
+                            enabled = !state.isBusy && selectedActions.isNotEmpty(),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Apply Quick Fix (${plan.actions.size})")
+                            Text("Apply Smart Auto Fix (${selectedActions.size})")
                         }
                     }
                 }
@@ -481,10 +543,10 @@ internal fun PlaylistDiagnosticSheet(
     if (showQuickFixConfirm && state.quickFixPlan != null) {
         AlertDialog(
             onDismissRequest = { showQuickFixConfirm = false },
-            title = { Text("Apply Quick Fix?") },
+            title = { Text("Apply Smart Auto Fix?") },
             text = {
                 Text(
-                    "Onyx will automatically save a full Undo checkpoint before applying ${state.quickFixPlan.actions.size} repair(s). " +
+                    "Onyx will automatically save a full Undo checkpoint before applying ${selectedActions.size} repair(s). " +
                         "Remote Spotify/YouTube Music playlists are never deleted — you can tap 'Undo Quick Fix Changes' anytime, or save a backup file first.",
                 )
             },
@@ -492,7 +554,7 @@ internal fun PlaylistDiagnosticSheet(
                 Button(
                     onClick = {
                         showQuickFixConfirm = false
-                        onApplyQuickFix(includeRemoteSync)
+                        onApplyQuickFix(includeRemoteSync, selectedActions)
                     },
                 ) {
                     Text("Apply Now")

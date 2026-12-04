@@ -74,10 +74,11 @@ fun ArtworkImage(
     // over any online lookup, and no lookup is started for it.
     val localCover = embeddedUrl?.startsWith("file://") == true && !embeddedFailed
     val hasValidEmbedded = !localCover && !embeddedFailed && ArtworkNormalizer.isRealImage(embeddedUrl)
-    // For compact list thumbnails (<= 256px) that already carry a real embedded CDN URL
-    // (Spotify / YouTube Music / Deezer / Apple Music), render it immediately without
-    // firing 3-4 metadata lookup HTTP calls per row or double-downloading 1200px art.
-    val skipNetworkUpgrade = localCover || (hasValidEmbedded && decodeSizePx != null && decodeSizePx <= 256)
+    val isNonTrackTile = !name.startsWith("artist:") && ArtworkNormalizer.isNonTrackArtist(artist)
+    // For compact list thumbnails (<= 256px) or non-track tiles (playlists showing "100 songs")
+    // that already carry a real embedded CDN URL, render it immediately without firing
+    // 3-6 track metadata lookup HTTP calls per tile or spamming Last.fm.
+    val skipNetworkUpgrade = localCover || isNonTrackTile || (hasValidEmbedded && decodeSizePx != null && decodeSizePx <= 256)
 
     LaunchedEffect(key, resolvedFailed, skipNetworkUpgrade) {
         if (skipNetworkUpgrade) return@LaunchedEffect

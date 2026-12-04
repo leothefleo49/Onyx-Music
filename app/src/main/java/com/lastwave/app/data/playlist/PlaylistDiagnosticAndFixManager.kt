@@ -187,17 +187,27 @@ data class QuickFixRemoteAddition(
 )
 
 @Serializable
+data class QuickFixRemoteRename(
+    val service: String, // "youtube_music" or "spotify"
+    val playlistId: String,
+    val previousTitle: String,
+    val newTitle: String,
+)
+
+@Serializable
 data class QuickFixUndoCheckpoint(
     val createdAtMillis: Long = System.currentTimeMillis(),
     val summary: String,
     val preFixSnapshot: FullServicesSnapshotBackup,
     val remoteAdditions: List<QuickFixRemoteAddition> = emptyList(),
+    val remoteRenames: List<QuickFixRemoteRename> = emptyList(),
 )
 
 enum class QuickFixActionKind {
     LINK_CROSS_SERVICE_DUPLICATES,
     COLLAPSE_LOCAL_DUPLICATE,
     REPAIR_TRUNCATED_LOCAL_STUB,
+    RENAME_GENERIC_REMOTE_MIRROR,
     SYNC_MISSING_TRACKS_TO_YT,
     SYNC_MISSING_TRACKS_TO_SPOTIFY,
 }
@@ -520,8 +530,30 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         val genericFlags = BooleanArray(allEntries.size) {
             PlaylistSyncLinkStore.isGenericPlaceholderTitle(allEntries[it].title)
         }
-        // Phase 1: Union ONLY pairs of non-generic playlists (plus explicit links) so a generic
-        // "Playlist" stub can never transitively bridge two unrelated named playlists together.
+        val normTitles = Array(allEntries.size) {
+            PlaylistSyncLinkStore.normalizePlaylistTitle(allEntries[it].title)
+        }
+        fun wouldConflictSameRemoteService(a: Int, b: Int): Boolean {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra == rb) return false
+            val compA = allEntries.indices.filter { find(it) == ra }
+            val compB = allEntries.indices.filter { find(it) == rb }
+            for (ia in compA) {
+                val ea = allEntries[ia]
+                if (ea.service != "spotify" && ea.service != "youtube_music") continue
+                if (genericFlags[ia]) continue
+                for (ib in compB) {
+                    val eb = allEntries[ib]
+                    if (ea.service != eb.service || genericFlags[ib]) continue
+                    if (normTitles[ia].isNotBlank() && normTitles[ib].isNotBlank() && normTitles[ia] != normTitles[ib]) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        // Phase 1a: Explicit sync links first (highest confidence).
         for (i in allEntries.indices) {
             for (j in i + 1 until allEntries.size) {
                 val a = allEntries[i]
@@ -530,21 +562,50 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                     (a.linkedSpotifyId != null && a.linkedSpotifyId == b.linkedSpotifyId) ||
                         (a.linkedYtId != null && a.linkedYtId == b.linkedYtId) ||
                         (a.linkedLocalId != null && a.linkedLocalId == b.linkedLocalId)
-                if (!explicitLink && (genericFlags[i] || genericFlags[j])) continue
+                if (!explicitLink) continue
                 val overlap = PlaylistSyncLinkStore.computeTrackOverlap(keySetsByEntry[i], keySetsByEntry[j])
-                val sameLogical = explicitLink || PlaylistSyncLinkStore.areSameLogicalPlaylist(a.title, b.title, overlap)
-                if (sameLogical) {
-                    union(i, j)
+                union(i, j)
+                pairReasons[i to j] = overlap to "Explicit sync link"
+            }
+        }
+        // Phase 1b: Non-generic cross-service and exact local duplicate matching, sorted by
+        // strongest match first and strictly preventing transitive chaining across distinct
+        // same-service remote playlists (e.g. Spotify A + Spotify B never collapse into one mega-group!).
+        data class CandidateEdge(val i: Int, val j: Int, val overlap: TrackOverlapMetrics, val score: Double, val reason: String)
+        val candidateEdges = mutableListOf<CandidateEdge>()
+        for (i in allEntries.indices) {
+            if (genericFlags[i]) continue
+            for (j in i + 1 until allEntries.size) {
+                if (genericFlags[j]) continue
+                val a = allEntries[i]
+                val b = allEntries[j]
+                val sameRemoteService = a.service == b.service && (a.service == "spotify" || a.service == "youtube_music")
+                val sameNormTitle = normTitles[i].isNotBlank() && normTitles[i] == normTitles[j]
+                val overlap = PlaylistSyncLinkStore.computeTrackOverlap(keySetsByEntry[i], keySetsByEntry[j])
+                val qualifies = if (sameRemoteService) {
+                    // Never merge two different named playlists on the same remote service
+                    // (e.g. two intentionally separate Spotify playlists); only flag true duplicates.
+                    sameNormTitle && overlap.minSize >= 3 && overlap.jaccard >= 0.80
+                } else {
+                    PlaylistSyncLinkStore.areSameLogicalPlaylist(a.title, b.title, overlap)
+                }
+                if (qualifies) {
                     val reason = when {
-                        explicitLink -> "Explicit sync link"
-                        PlaylistSyncLinkStore.normalizePlaylistTitle(a.title) == PlaylistSyncLinkStore.normalizePlaylistTitle(b.title) &&
-                            PlaylistSyncLinkStore.normalizePlaylistTitle(a.title).isNotBlank() ->
+                        sameNormTitle ->
                             "Same title (${(overlap.containment * 100).toInt()}% track overlap)"
-                        else -> "High track overlap (${overlap.sharedCount}/${overlap.maxSize} tracks, ${(overlap.jaccard * 100).toInt()}% Jaccard)"
+                        else ->
+                            "High track overlap (${overlap.sharedCount}/${overlap.maxSize} tracks, ${(overlap.jaccard * 100).toInt()}% Jaccard)"
                     }
-                    pairReasons[i to j] = overlap to reason
+                    val score = (if (sameNormTitle) 2.0 else 0.0) + overlap.jaccard + (overlap.containment * 0.5)
+                    candidateEdges += CandidateEdge(i, j, overlap, score, reason)
                 }
             }
+        }
+        candidateEdges.sortByDescending { it.score }
+        for (edge in candidateEdges) {
+            if (wouldConflictSameRemoteService(edge.i, edge.j)) continue
+            union(edge.i, edge.j)
+            pairReasons[edge.i to edge.j] = edge.overlap to edge.reason
         }
         // Phase 2: Attach each generic placeholder stub ONLY to its single best matching named playlist
         // (highest Jaccard, breaking ties by shared count), preventing transitive chaining!
@@ -555,6 +616,7 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
             var bestOverlap: TrackOverlapMetrics? = null
             for (j in allEntries.indices) {
                 if (i == j || genericFlags[j]) continue
+                if (wouldConflictSameRemoteService(i, j)) continue
                 val candidate = allEntries[j]
                 val overlap = PlaylistSyncLinkStore.computeTrackOverlap(keySetsByEntry[i], keySetsByEntry[j])
                 if (PlaylistSyncLinkStore.areSameLogicalPlaylist(stub.title, candidate.title, overlap)) {
@@ -916,113 +978,172 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         )
     }
 
-    /** Builds a transparent, non-destructive Quick Fix plan from a diagnostic scan. */
+    /** Builds a transparent, non-destructive Smart Auto Fix plan from a diagnostic scan. */
     fun buildQuickFixPlan(report: PlaylistDiagnosticReport): QuickFixPlan {
         val actions = mutableListOf<QuickFixActionItem>()
         val byServiceAndId = (report.onyxLocalPlaylists + report.spotifyPlaylists + report.ytMusicPlaylists)
             .associateBy { "${it.service}:${it.id}" }
 
+        fun mergeTrackUnion(sources: List<DiagnosticPlaylistEntry>): List<DiagnosticTrackEntry> {
+            val out = mutableListOf<DiagnosticTrackEntry>()
+            val seenKeys = HashSet<String>()
+            // Prefer tracks carrying richest metadata (Spotify/Onyx first, then YT Music)
+            val ordered = sources.sortedByDescending { it.fetchedTrackCount }
+            for (src in ordered) {
+                for (t in src.tracks) {
+                    val keys = PlaylistSyncLinkStore.trackIdentityKeys(t.title, t.artist, t.isrc, t.spotifyId, t.videoId)
+                    if (keys.isEmpty() || keys.none { it in seenKeys }) {
+                        out += t
+                        seenKeys.addAll(keys)
+                    }
+                }
+            }
+            return out
+        }
+
         for (group in report.duplicateGroups) {
             val fullMembers = group.members.mapNotNull { m -> byServiceAndId["${m.service}:${m.id}"] }
             val locals = fullMembers.filter { it.service == "onyx_local" }
-            val sp = fullMembers.firstOrNull { it.service == "spotify" }
-            val yt = fullMembers.firstOrNull { it.service == "youtube_music" }
+            val sp = fullMembers
+                .filter { it.service == "spotify" }
+                .maxByOrNull { it.fetchedTrackCount }
+            val yt = fullMembers
+                .filter { it.service == "youtube_music" }
+                .maxByOrNull { it.fetchedTrackCount }
+            val sortedLocals = locals.sortedWith(
+                compareBy<DiagnosticPlaylistEntry> { PlaylistSyncLinkStore.isGenericPlaceholderTitle(it.title) }
+                    .thenByDescending { it.fetchedTrackCount },
+            )
+            val primaryLocal = sortedLocals.firstOrNull()
+            val duplicateLocals = sortedLocals.drop(1)
+            val hasNamedTitle = !PlaylistSyncLinkStore.isGenericPlaceholderTitle(group.canonicalTitle)
 
-            // 1. Link Spotify <-> YT Music <-> Local in PlaylistSyncLinkStore
+            // 1. Link Spotify <-> YT Music <-> Local in PlaylistSyncLinkStore + YtMusicPreferences
             if (sp != null || yt != null) {
-                val primaryLocal = locals
-                    .sortedWith(
-                        compareBy<DiagnosticPlaylistEntry> { PlaylistSyncLinkStore.isGenericPlaceholderTitle(it.title) }
-                            .thenByDescending { it.fetchedTrackCount },
+                val alreadyUnified = fullMembers.size >= 2 &&
+                    primaryLocal != null &&
+                    (sp == null || primaryLocal.linkedSpotifyId == sp.id) &&
+                    (yt == null || primaryLocal.linkedYtId?.let(PlaylistSyncLinkStore::cleanYtId) == PlaylistSyncLinkStore.cleanYtId(yt.id))
+                if (!alreadyUnified || duplicateLocals.isNotEmpty()) {
+                    actions += QuickFixActionItem(
+                        kind = QuickFixActionKind.LINK_CROSS_SERVICE_DUPLICATES,
+                        title = "Unify \"${group.canonicalTitle}\"",
+                        description = buildString {
+                            append("Link ")
+                            append(fullMembers.joinToString(" + ") { "${serviceDisplayName(it.service)} (${it.fetchedTrackCount})" })
+                            append(" into one Library entry (${group.overlapPercent}% overlap).")
+                        },
+                        localKeeperId = primaryLocal?.id?.toLongOrNull(),
+                        spotifyPlaylistId = sp?.id,
+                        ytPlaylistId = yt?.id,
+                        canonicalTitle = group.canonicalTitle,
                     )
-                    .firstOrNull()
+                }
+            }
+
+            // 2. Collapse duplicate local Onyx playlists (keeping full union of tracks!)
+            if (duplicateLocals.isNotEmpty() && primaryLocal != null) {
                 actions += QuickFixActionItem(
-                    kind = QuickFixActionKind.LINK_CROSS_SERVICE_DUPLICATES,
-                    title = "Unify \"${group.canonicalTitle}\"",
-                    description = buildString {
-                        append("Link ")
-                        append(fullMembers.joinToString(" + ") { "${serviceDisplayName(it.service)} (${it.fetchedTrackCount})" })
-                        append(" into one Library entry (${group.overlapPercent}% overlap).")
-                    },
-                    localKeeperId = primaryLocal?.id?.toLongOrNull(),
+                    kind = QuickFixActionKind.COLLAPSE_LOCAL_DUPLICATE,
+                    title = "Merge ${locals.size} Onyx copies of \"${group.canonicalTitle}\"",
+                    description = "Merge all tracks into \"${primaryLocal.title}\" and remove ${duplicateLocals.size} duplicate local row(s).",
+                    localKeeperId = primaryLocal.id.toLongOrNull(),
+                    localDuplicateIds = duplicateLocals.mapNotNull { it.id.toLongOrNull() },
                     spotifyPlaylistId = sp?.id,
                     ytPlaylistId = yt?.id,
                     canonicalTitle = group.canonicalTitle,
                 )
             }
 
-            // 2. Collapse duplicate local Onyx playlists (keeping union of tracks!)
-            if (locals.size > 1) {
-                val sortedLocals = locals.sortedWith(
-                    compareBy<DiagnosticPlaylistEntry> { PlaylistSyncLinkStore.isGenericPlaceholderTitle(it.title) }
-                        .thenByDescending { it.fetchedTrackCount },
-                )
-                val keeper = sortedLocals.first()
-                val dups = sortedLocals.drop(1)
-                actions += QuickFixActionItem(
-                    kind = QuickFixActionKind.COLLAPSE_LOCAL_DUPLICATE,
-                    title = "Merge ${locals.size} local copies of \"${keeper.title}\"",
-                    description = "Merge all tracks into \"${keeper.title}\" and remove ${dups.size} duplicate local row(s).",
-                    localKeeperId = keeper.id.toLongOrNull(),
-                    localDuplicateIds = dups.mapNotNull { it.id.toLongOrNull() },
-                    canonicalTitle = group.canonicalTitle,
-                )
-            }
-
-            // 3. Repair truncated local generic "Playlist" stub when matched to a full Spotify/YT playlist
-            for (loc in locals) {
-                val authoritative = sp ?: yt
-                if (authoritative != null &&
-                    (PlaylistSyncLinkStore.isGenericPlaceholderTitle(loc.title) ||
-                        loc.fetchedTrackCount + 3 < authoritative.fetchedTrackCount)
-                ) {
+            // 3. Repair the keeper local Onyx playlist if it has a generic title OR is missing tracks
+            //    present in Spotify / YT Music (e.g. Playlist 2: Onyx 25 vs YT Music 32, or generic "Playlist" stub).
+            val unionTracks = mergeTrackUnion(fullMembers)
+            if (primaryLocal != null) {
+                val localKeys = primaryLocal.tracks.flatMapTo(HashSet()) {
+                    PlaylistSyncLinkStore.trackIdentityKeys(it.title, it.artist, it.isrc, it.spotifyId, it.videoId)
+                }
+                val missingInLocal = unionTracks.filter { t ->
+                    val k = PlaylistSyncLinkStore.trackIdentityKeys(t.title, t.artist, t.isrc, t.spotifyId, t.videoId)
+                    k.isNotEmpty() && k.none { it in localKeys }
+                }
+                val needsLocalRename = hasNamedTitle && PlaylistSyncLinkStore.isGenericPlaceholderTitle(primaryLocal.title)
+                if (needsLocalRename || missingInLocal.isNotEmpty()) {
                     actions += QuickFixActionItem(
                         kind = QuickFixActionKind.REPAIR_TRUNCATED_LOCAL_STUB,
-                        title = "Repair \"${loc.title}\" (${loc.fetchedTrackCount} → ${authoritative.fetchedTrackCount} tracks)",
-                        description = "Rename & refresh truncated local copy using authoritative ${serviceDisplayName(authoritative.service)} playlist \"${authoritative.title}\".",
-                        localKeeperId = loc.id.toLongOrNull(),
+                        title = if (needsLocalRename) {
+                            "Rename & fill \"${primaryLocal.title}\" → \"${group.canonicalTitle}\" (+${missingInLocal.size})"
+                        } else {
+                            "Sync +${missingInLocal.size} missing track(s) into Onyx \"${primaryLocal.title}\""
+                        },
+                        description = "Updates Onyx local copy with the union of tracks from connected services (never removes songs).",
+                        localKeeperId = primaryLocal.id.toLongOrNull(),
                         spotifyPlaylistId = sp?.id,
                         ytPlaylistId = yt?.id,
-                        missingTracks = authoritative.tracks,
-                        canonicalTitle = authoritative.title,
+                        missingTracks = unionTracks,
+                        canonicalTitle = if (hasNamedTitle) group.canonicalTitle else primaryLocal.title,
                     )
                 }
             }
 
-            // 4. Safe additive-only track sync between linked Spotify & YT Music copies (e.g., 111 -> 110)
-            if (sp != null && yt != null) {
+            // 4. Rename generic YT Music mirror ("Playlist") when paired with a real named playlist
+            if (yt != null && hasNamedTitle && PlaylistSyncLinkStore.isGenericPlaceholderTitle(yt.title)) {
+                actions += QuickFixActionItem(
+                    kind = QuickFixActionKind.RENAME_GENERIC_REMOTE_MIRROR,
+                    title = "Rename YT Music \"${yt.title}\" → \"${group.canonicalTitle}\"",
+                    description = "Replaces generic fallback title on your YT Music mirror (reverted cleanly on Undo).",
+                    ytPlaylistId = yt.id,
+                    canonicalTitle = group.canonicalTitle,
+                )
+            }
+
+            // 5. Safe additive-only track sync to YT Music from ALL peers (Spotify + Onyx local!)
+            //    Handles 111->110, Insane Transitions 107->100, Yerrrp 2 1337->1295, Nintendo LoFi 241->196!
+            if (yt != null && unionTracks.isNotEmpty()) {
                 val ytKeys = yt.tracks.flatMapTo(HashSet()) {
                     PlaylistSyncLinkStore.trackIdentityKeys(it.title, it.artist, it.isrc, it.spotifyId, it.videoId)
                 }
-                val spKeys = sp.tracks.flatMapTo(HashSet()) {
-                    PlaylistSyncLinkStore.trackIdentityKeys(it.title, it.artist, it.isrc, it.spotifyId, it.videoId)
-                }
-                val missingInYt = sp.tracks.filter { t ->
+                val missingInYt = unionTracks.filter { t ->
                     val k = PlaylistSyncLinkStore.trackIdentityKeys(t.title, t.artist, t.isrc, t.spotifyId, t.videoId)
-                    k.none { it in ytKeys }
+                    k.isNotEmpty() && k.none { it in ytKeys }
                 }
-                if (missingInYt.isNotEmpty() && missingInYt.size <= 50) {
+                if (missingInYt.isNotEmpty() && missingInYt.size <= MAX_SAFE_REMOTE_SYNC_TRACKS) {
                     actions += QuickFixActionItem(
                         kind = QuickFixActionKind.SYNC_MISSING_TRACKS_TO_YT,
                         title = "Add ${missingInYt.size} missing track(s) to YT Music \"${yt.title}\"",
-                        description = "Safely append missing Spotify track(s) (never deletes anything on YT Music).",
-                        spotifyPlaylistId = sp.id,
+                        description = "Safely appends missing tracks from Spotify/Onyx in batches of 50 (never deletes anything on YT Music).",
+                        localKeeperId = primaryLocal?.id?.toLongOrNull(),
+                        spotifyPlaylistId = sp?.id,
                         ytPlaylistId = yt.id,
                         missingTracks = missingInYt,
                         canonicalTitle = group.canonicalTitle,
                     )
                 }
-                val missingInSp = yt.tracks.filter { t ->
-                    val k = PlaylistSyncLinkStore.trackIdentityKeys(t.title, t.artist, t.isrc, t.spotifyId, t.videoId)
-                    k.none { it in spKeys }
+            }
+
+            // 6. Safe additive-only track sync to Spotify from YT Music / Onyx local
+            //    Skip if Spotify fetch itself looks truncated at 100 or 0 so we never duplicate tracks
+            //    that are already past index 100 on Spotify!
+            val spLooksTruncated = sp != null && (
+                sp.fetchedTrackCount == 0 ||
+                    (sp.reportedTrackCount != null && sp.reportedTrackCount > sp.fetchedTrackCount + 2) ||
+                    (sp.fetchedTrackCount == 100 && unionTracks.size > 120)
+                )
+            if (sp != null && !spLooksTruncated && unionTracks.isNotEmpty()) {
+                val spKeys = sp.tracks.flatMapTo(HashSet()) {
+                    PlaylistSyncLinkStore.trackIdentityKeys(it.title, it.artist, it.isrc, it.spotifyId, it.videoId)
                 }
-                if (missingInSp.isNotEmpty() && missingInSp.size <= 50) {
+                val missingInSp = unionTracks.filter { t ->
+                    val k = PlaylistSyncLinkStore.trackIdentityKeys(t.title, t.artist, t.isrc, t.spotifyId, t.videoId)
+                    k.isNotEmpty() && k.none { it in spKeys }
+                }
+                if (missingInSp.isNotEmpty() && missingInSp.size <= MAX_SAFE_REMOTE_SYNC_TRACKS) {
                     actions += QuickFixActionItem(
                         kind = QuickFixActionKind.SYNC_MISSING_TRACKS_TO_SPOTIFY,
                         title = "Add ${missingInSp.size} missing track(s) to Spotify \"${sp.title}\"",
-                        description = "Safely append missing YT Music track(s) (never deletes anything on Spotify).",
+                        description = "Safely appends missing tracks from YT Music/Onyx in batches of 50 (never deletes anything on Spotify).",
+                        localKeeperId = primaryLocal?.id?.toLongOrNull(),
                         spotifyPlaylistId = sp.id,
-                        ytPlaylistId = yt.id,
+                        ytPlaylistId = yt?.id,
                         missingTracks = missingInSp,
                         canonicalTitle = group.canonicalTitle,
                     )
@@ -1042,11 +1163,21 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
     suspend fun applyQuickFix(
         plan: QuickFixPlan,
         includeRemoteTrackSync: Boolean = true,
+        selectedActionIndices: Set<Int>? = null,
         onProgress: ((String) -> Unit)? = null,
     ): QuickFixApplyResult = withContext(Dispatchers.IO) {
         onProgress?.invoke("Saving mandatory pre-fix Undo checkpoint…")
         val preFixSnapshot = createFullSnapshotBackup(existingReport = plan.report)
         val remoteAdditions = mutableListOf<QuickFixRemoteAddition>()
+        val remoteRenames = mutableListOf<QuickFixRemoteRename>()
+        val ytMappings = runCatching { ytPreferences.mappings().toMutableMap() }.getOrDefault(mutableMapOf())
+        var ytMappingsDirty = false
+
+        val actionsToRun = if (selectedActionIndices == null) {
+            plan.actions
+        } else {
+            plan.actions.filterIndexed { idx, _ -> idx in selectedActionIndices }
+        }
 
         var linksCreated = 0
         var localCollapsed = 0
@@ -1054,8 +1185,8 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         var pushedYt = 0
         var pushedSp = 0
 
-        for ((idx, action) in plan.actions.withIndex()) {
-            onProgress?.invoke("Applying fix ${idx + 1}/${plan.actions.size}: ${action.title}")
+        for ((idx, action) in actionsToRun.withIndex()) {
+            onProgress?.invoke("Applying fix ${idx + 1}/${actionsToRun.size}: ${action.title}")
             when (action.kind) {
                 QuickFixActionKind.LINK_CROSS_SERVICE_DUPLICATES -> {
                     linkStore.upsertLink(
@@ -1067,6 +1198,18 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                             lastSyncedAtMs = System.currentTimeMillis(),
                         ),
                     )
+                    if (action.localKeeperId != null && !action.ytPlaylistId.isNullOrBlank()) {
+                        val existing = ytMappings[action.localKeeperId]
+                        if (existing == null || PlaylistSyncLinkStore.cleanYtId(existing.remotePlaylistId) != PlaylistSyncLinkStore.cleanYtId(action.ytPlaylistId)) {
+                            ytMappings[action.localKeeperId] = YtPlaylistMapping(
+                                remotePlaylistId = PlaylistSyncLinkStore.cleanYtId(action.ytPlaylistId),
+                                remoteTitle = action.canonicalTitle,
+                                lastSyncAtMillis = System.currentTimeMillis(),
+                                deleteRemoteWithLocal = false,
+                            )
+                            ytMappingsDirty = true
+                        }
+                    }
                     linksCreated++
                 }
                 QuickFixActionKind.COLLAPSE_LOCAL_DUPLICATE -> {
@@ -1083,6 +1226,11 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                         playlistRepository.replaceTracksForSync(keeper.id, merged, expectedTracks = keeper.tracks)
                     }
                     for (dupId in action.localDuplicateIds) {
+                        // Detach remote deletion on collapsed local duplicate so YtMusicSyncManager
+                        // NEVER deletes a remote YouTube Music playlist when removing local dups!
+                        if (ytMappings.remove(dupId) != null) {
+                            ytMappingsDirty = true
+                        }
                         playlistRepository.delete(dupId)
                         localCollapsed++
                     }
@@ -1112,11 +1260,31 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                     }
                     stubsRepaired++
                 }
+                QuickFixActionKind.RENAME_GENERIC_REMOTE_MIRROR -> {
+                    if (!includeRemoteTrackSync || !ytAuth.connection.value.isConnected) continue
+                    val ytId = action.ytPlaylistId ?: continue
+                    val prevTitle = plan.report.ytMusicPlaylists.firstOrNull { it.id == ytId }?.title.orEmpty()
+                    if (action.canonicalTitle.isNotBlank() && prevTitle != action.canonicalTitle) {
+                        val ok = runCatching { innerTube.renameRemotePlaylist(ytId, action.canonicalTitle) }.getOrDefault(false)
+                        if (ok) {
+                            remoteRenames += QuickFixRemoteRename(
+                                service = "youtube_music",
+                                playlistId = ytId,
+                                previousTitle = prevTitle,
+                                newTitle = action.canonicalTitle,
+                            )
+                            stubsRepaired++
+                        }
+                    }
+                }
                 QuickFixActionKind.SYNC_MISSING_TRACKS_TO_YT -> {
                     if (!includeRemoteTrackSync || !ytAuth.connection.value.isConnected) continue
                     val ytId = action.ytPlaylistId ?: continue
                     val videoIdsToAdd = mutableListOf<String>()
-                    for (t in action.missingTracks) {
+                    for ((tIdx, t) in action.missingTracks.withIndex()) {
+                        if (tIdx % 10 == 0) {
+                            onProgress?.invoke("Matching ${tIdx + 1}/${action.missingTracks.size} for YT Music \"${action.canonicalTitle}\"…")
+                        }
                         val vid = t.videoId ?: runCatching {
                             innerTube.findBestMatchOrNull(
                                 title = t.title,
@@ -1128,24 +1296,36 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                         if (!vid.isNullOrBlank()) videoIdsToAdd += vid
                     }
                     val uniqueVids = videoIdsToAdd.distinct()
-                    if (uniqueVids.isNotEmpty()) {
-                        val ok = runCatching { innerTube.addVideosToRemotePlaylist(ytId, uniqueVids) }.getOrDefault(false)
-                        if (ok) {
-                            pushedYt += uniqueVids.size
-                            remoteAdditions += QuickFixRemoteAddition(
-                                service = "youtube_music",
-                                playlistId = ytId,
-                                playlistTitle = action.canonicalTitle,
-                                addedIds = uniqueVids,
-                            )
+                    val addedAll = mutableListOf<String>()
+                    val batches = uniqueVids.chunked(REMOTE_PUSH_BATCH_SIZE)
+                    for ((bIdx, batch) in batches.withIndex()) {
+                        if (batches.size > 1) {
+                            onProgress?.invoke("Adding batch ${bIdx + 1}/${batches.size} to YT Music \"${action.canonicalTitle}\"…")
                         }
+                        val ok = runCatching { innerTube.addVideosToRemotePlaylist(ytId, batch) }.getOrDefault(false)
+                        if (ok) {
+                            addedAll += batch
+                        }
+                        if (bIdx + 1 < batches.size) kotlinx.coroutines.delay(350L)
+                    }
+                    if (addedAll.isNotEmpty()) {
+                        pushedYt += addedAll.size
+                        remoteAdditions += QuickFixRemoteAddition(
+                            service = "youtube_music",
+                            playlistId = ytId,
+                            playlistTitle = action.canonicalTitle,
+                            addedIds = addedAll,
+                        )
                     }
                 }
                 QuickFixActionKind.SYNC_MISSING_TRACKS_TO_SPOTIFY -> {
                     if (!includeRemoteTrackSync) continue
                     val spId = action.spotifyPlaylistId ?: continue
                     val urisToAdd = mutableListOf<String>()
-                    for (t in action.missingTracks) {
+                    for ((tIdx, t) in action.missingTracks.withIndex()) {
+                        if (tIdx % 10 == 0) {
+                            onProgress?.invoke("Matching ${tIdx + 1}/${action.missingTracks.size} for Spotify \"${action.canonicalTitle}\"…")
+                        }
                         val uri = t.spotifyId?.let { "spotify:track:$it" } ?: runCatching {
                             spotifyPlaylistWriter.resolveSpotifyTrackUri(
                                 PlayableTrack(
@@ -1161,20 +1341,33 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                         if (!uri.isNullOrBlank()) urisToAdd += uri
                     }
                     val uniqueUris = urisToAdd.distinct()
-                    if (uniqueUris.isNotEmpty()) {
-                        val addedCount = spotifyPlaylistWriter.addTrackUrisToPlaylist(spId, uniqueUris)
-                        if (addedCount > 0) {
-                            pushedSp += addedCount
-                            remoteAdditions += QuickFixRemoteAddition(
-                                service = "spotify",
-                                playlistId = spId,
-                                playlistTitle = action.canonicalTitle,
-                                addedIds = uniqueUris,
-                            )
+                    val addedAll = mutableListOf<String>()
+                    val batches = uniqueUris.chunked(REMOTE_PUSH_BATCH_SIZE)
+                    for ((bIdx, batch) in batches.withIndex()) {
+                        if (batches.size > 1) {
+                            onProgress?.invoke("Adding batch ${bIdx + 1}/${batches.size} to Spotify \"${action.canonicalTitle}\"…")
                         }
+                        val addedCount = spotifyPlaylistWriter.addTrackUrisToPlaylist(spId, batch)
+                        if (addedCount > 0) {
+                            addedAll += batch.take(addedCount)
+                        }
+                        if (bIdx + 1 < batches.size) kotlinx.coroutines.delay(350L)
+                    }
+                    if (addedAll.isNotEmpty()) {
+                        pushedSp += addedAll.size
+                        remoteAdditions += QuickFixRemoteAddition(
+                            service = "spotify",
+                            playlistId = spId,
+                            playlistTitle = action.canonicalTitle,
+                            addedIds = addedAll,
+                        )
                     }
                 }
             }
+        }
+
+        if (ytMappingsDirty) {
+            runCatching { ytPreferences.setMappings(ytMappings) }
         }
 
         val summary = buildString {
@@ -1191,6 +1384,7 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
             summary = summary,
             preFixSnapshot = preFixSnapshot,
             remoteAdditions = remoteAdditions,
+            remoteRenames = remoteRenames,
         )
         persistUndoCheckpoint(checkpoint)
 
@@ -1250,6 +1444,14 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                             revertedRemote += addition.addedIds.size
                         }
                     }
+                }
+            }
+
+            // Revert any remote playlist renames recorded in the Quick Fix ledger
+            for (rename in checkpoint.remoteRenames) {
+                if (rename.service == "youtube_music" && ytAuth.connection.value.isConnected && rename.previousTitle.isNotBlank()) {
+                    onProgress?.invoke("Reverting YT Music rename '${rename.newTitle}' -> '${rename.previousTitle}'…")
+                    runCatching { innerTube.renameRemotePlaylist(rename.playlistId, rename.previousTitle) }
                 }
             }
 
@@ -1317,6 +1519,11 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
             .withZone(ZoneId.systemDefault())
             .format(Instant.now())
+
+    companion object {
+        const val MAX_SAFE_REMOTE_SYNC_TRACKS = 250
+        const val REMOTE_PUSH_BATCH_SIZE = 50
+    }
 }
 
 private fun formatIsoUtc(millis: Long): String =

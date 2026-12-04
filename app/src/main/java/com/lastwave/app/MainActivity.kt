@@ -86,6 +86,23 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
         // so new users aren't hit with stacked system permission popups on first launch.
     }
 
+    private val unlockTouchGuard = com.lastwave.app.ui.common.UnlockTouchGuard()
+    @Volatile private var armUnlockTouchGuardOnResume = false
+    private var screenWakeReceiverRegistered = false
+    private val screenWakeReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    armUnlockTouchGuardOnResume = true
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    armUnlockTouchGuardOnResume = true
+                    unlockTouchGuard.onWakeOrUnlock(android.os.SystemClock.elapsedRealtime())
+                }
+            }
+        }
+    }
+
     override fun attachBaseContext(newBase: Context) {
         // FragmentActivity gets no AppCompat locale backport, so pin the
         // selected locale here on every creation (all API levels).
@@ -100,6 +117,20 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
             .getOrNull()
         super.onCreate(savedInstanceState)
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
+        runCatching {
+            val wakeFilter = android.content.IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                screenWakeReceiver,
+                wakeFilter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenWakeReceiverRegistered = true
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             // Adopt choices made via system Settings -> App languages so the
             // in-app picker shows the truth. The framework recreates us itself.
@@ -307,6 +338,13 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val keyguardLocked = runCatching {
+            (getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager)?.isKeyguardLocked == true
+        }.getOrDefault(false)
+        if (armUnlockTouchGuardOnResume || keyguardLocked) {
+            unlockTouchGuard.onWakeOrUnlock(android.os.SystemClock.elapsedRealtime())
+            armUnlockTouchGuardOnResume = false
+        }
         requestHighestSupportedRefreshRate()
         runCatching { appUpdateManager.get().onAppForegrounded(this) }
     }
@@ -318,6 +356,14 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
      */
     override fun onStop() {
         super.onStop()
+        val screenOffOrLocked = runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            (pm != null && !pm.isInteractive) || (km?.isKeyguardLocked == true)
+        }.getOrDefault(false)
+        if (screenOffOrLocked) {
+            armUnlockTouchGuardOnResume = true
+        }
         runCatching { musicPlayer.get().persistPlaybackSessionNow() }
         runCatching { appUpdateManager.get().onAppBackgrounded() }
         com.lastwave.app.diagnostics.AppLog.flush()
@@ -332,6 +378,10 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
      * this activity while the session is plainly still alive.
      */
     override fun onDestroy() {
+        if (screenWakeReceiverRegistered) {
+            runCatching { unregisterReceiver(screenWakeReceiver) }
+            screenWakeReceiverRegistered = false
+        }
         if (isFinishing) {
             com.lastwave.app.diagnostics.Diagnostics.markCleanShutdown(this)
         }
@@ -607,6 +657,9 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
     private var gestureDownTarget = ""
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (unlockTouchGuard.shouldConsumeTouch(ev.actionMasked, android.os.SystemClock.elapsedRealtime())) {
+            return true
+        }
         if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
             runCatching {
                 val density = resources.displayMetrics.density.coerceAtLeast(1f)

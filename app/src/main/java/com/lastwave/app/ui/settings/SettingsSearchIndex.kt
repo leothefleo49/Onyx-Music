@@ -1437,10 +1437,11 @@ object SettingsSearchIndex {
             add(
                 SettingsEntry(
                     id = "backup.playlist_diagnostics",
-                    title = "Playlist Sync Diagnostics & Quick Fix",
+                    title = "Playlist Export, Debug & Auto Fix",
                     subtitle = "Scan Onyx, Spotify & YouTube Music playlists, export full backups, fix duplicates, and undo changes",
                     keywords = listOf(
-                        "playlist diagnostics", "quick fix", "duplicate playlists", "sync fix", "undo quick fix",
+                        "playlist diagnostics", "playlist export", "playlist debug", "auto fix", "quick fix",
+                        "duplicate playlists", "sync fix", "undo quick fix", "fix playlists", "merge playlists",
                         "spotify sync", "youtube music sync", "playlist backup", "export diagnostic"
                     ),
                     icon = Icons.Filled.CloudSync,

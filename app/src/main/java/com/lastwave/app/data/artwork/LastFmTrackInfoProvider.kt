@@ -5,6 +5,7 @@ import com.lastwave.app.data.local.SessionPreferences
 import com.lastwave.app.data.local.awaitLoadedSession
 import com.lastwave.app.data.model.TrackInfoEnvelope
 import com.lastwave.app.data.network.LastFmApiService
+import com.lastwave.app.data.network.LastFmRateGuard
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,10 +20,13 @@ private const val CRASH_TAG = "ArtworkCrash"
 class LastFmTrackInfoProvider @Inject constructor(
     private val api: LastFmApiService,
     private val sessionPreferences: SessionPreferences,
+    private val rateGuard: LastFmRateGuard,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun fetchArtworkUrl(name: String, artist: String): String? {
+        if (ArtworkNormalizer.isNonTrackArtist(artist)) return null
+        if (rateGuard.isAuthBlocked()) return null
         // No shared key: without a personal key this provider abstains and
         // the artwork chain falls through to iTunes/other providers.
         val apiKey = sessionPreferences.awaitLoadedSession().apiKey
@@ -40,9 +44,15 @@ class LastFmTrackInfoProvider @Inject constructor(
             val response = api.get(params)
             Log.d(TAG, "Provider: lastfm | Track: $name | Artist: $artist | Request URL: $requestUrl | Response code: ${response.code()}")
             if (!response.isSuccessful) {
+                if (response.code() == 401 || response.code() == 403) {
+                    rateGuard.onAuthRejected()
+                } else if (response.code() == 429) {
+                    rateGuard.onRequestLimited()
+                }
                 Log.d(TAG, "Provider: lastfm | Track: $name | Artist: $artist | Result: miss | Reason: HTTP ${response.code()}")
                 return null
             }
+            rateGuard.onRequestSucceeded()
             val body = response.body()?.string()
             if (body.isNullOrBlank()) {
                 Log.d(TAG, "Provider: lastfm | Track: $name | Artist: $artist | Result: miss | Reason: empty response body")

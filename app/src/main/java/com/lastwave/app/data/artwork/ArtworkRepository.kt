@@ -158,6 +158,12 @@ class ArtworkRepository @Inject constructor(
                 }
                 return
             }
+            // Reject playlist/UI subtitles (e.g. "100 songs", "Spotify", "Playlist") so we
+            // never fire 6 network calls trying to resolve a playlist tile as a track.
+            if (ArtworkNormalizer.isNonTrackArtist(artist)) {
+                publish(key, "")
+                return
+            }
             // 2. Disk (Room) cache — persists across relaunches.
             val cached = try {
                 cacheDao.get(key)
@@ -523,10 +529,19 @@ class ArtworkRepository @Inject constructor(
     private val lastForceRefresh = mutableMapOf<String, Long>()
     private val forceRefreshMutex = Mutex()
 
+    /** Drops in-memory resolved artwork URLs under Android low-memory pressure. */
+    fun trimMemoryCache() {
+        _resolved.update { current ->
+            if (current.size <= 64) current
+            else current.entries.drop(current.size - 64).associate { it.key to it.value }
+        }
+    }
+
     /** Port of the "Refresh Cover Art" menu action: bypasses the memory +
      *  disk cache entirely and re-fetches from network, with a 30s per-
      *  track cooldown to prevent hammering both providers on repeat taps. */
     suspend fun forceRefresh(name: String, artist: String) {
+        if (ArtworkNormalizer.isNonTrackArtist(artist)) return
         val key = ArtworkNormalizer.cacheKey(name, artist)
         val now = System.currentTimeMillis()
         val allowed = forceRefreshMutex.withLock {

@@ -117,6 +117,10 @@ class YtMusicSyncManager @Inject constructor(
      * sync disabled / already running) or when it failed outright.
      */
     suspend fun syncNow(reason: String = "manual"): Boolean = preferences.playlistSyncMutex.withLock {
+        if (reason == "periodic" && isHeapUnderPressure()) {
+            Log.d(TAG, "Skipping periodic YT sync under high heap pressure")
+            return false
+        }
         val conn = ytAuth.connection.value
         if (!conn.isConnected) {
             sessionExpired = false
@@ -288,25 +292,31 @@ class YtMusicSyncManager @Inject constructor(
         if (negativeMatchCache.size > MAX_NEGATIVE_CACHE_ENTRIES) {
             val t = System.currentTimeMillis()
             negativeMatchCache.entries.removeIf { it.value < t }
+            if (negativeMatchCache.size > MAX_NEGATIVE_CACHE_ENTRIES) {
+                negativeMatchCache.clear()
+            }
         }
         val now = System.currentTimeMillis()
         val matchLimiter = Semaphore(MATCH_CONCURRENCY)
+        val fuzzySearchBudget = java.util.concurrent.atomic.AtomicInteger(MAX_FUZZY_SEARCHES_PER_PASS)
         val resolvedVideoIds = coroutineScope {
             playlist.tracks.map { track ->
                 async {
                     track.youtubeVideoIdOrNull()?.let { return@async it }
                     // Imported files stay local-only (no fuzzy YouTube match).
                     if (track.isLocalFile()) return@async null
+                    val cacheKey = track.key
+                    val negativeUntil = negativeMatchCache[cacheKey] ?: 0L
+                    if (now < negativeUntil) {
+                        return@async null
+                    }
+                    if (fuzzySearchBudget.decrementAndGet() < 0) {
+                        return@async null
+                    }
                     matchLimiter.withPermit {
-                        val cacheKey = track.key
-                        val negativeUntil = negativeMatchCache[cacheKey] ?: 0L
-                        if (now < negativeUntil) {
-                            null
-                        } else {
-                            innerTube.findBestMatchOrNull(track.name, track.artist)?.videoId.also { resolved ->
-                                if (resolved == null) negativeMatchCache[cacheKey] = now + NEGATIVE_MATCH_TTL_MS
-                                else negativeMatchCache.remove(cacheKey)
-                            }
+                        innerTube.findBestMatchOrNull(track.name, track.artist)?.videoId.also { resolved ->
+                            if (resolved == null) negativeMatchCache[cacheKey] = now + NEGATIVE_MATCH_TTL_MS
+                            else negativeMatchCache.remove(cacheKey)
                         }
                     }
                 }
@@ -378,6 +388,14 @@ class YtMusicSyncManager @Inject constructor(
             }
         val toAdd = finalVideoIds.filter { it !in remoteSet && it in exactVideoIds }
         unmatched += finalVideoIds.count { it !in remoteSet && it !in exactVideoIds }
+        // Cache tracks that only resolved via fuzzy search (and aren't on remote yet) so we do
+        // NOT re-query InnerTube search for the exact same 90 tracks on every periodic pass!
+        playlist.tracks.forEachIndexed { index, track ->
+            val resolved = resolvedVideoIds[index]
+            if (resolved != null && resolved !in exactVideoIds && resolved !in remoteSet) {
+                negativeMatchCache[track.key] = now + NEGATIVE_MATCH_TTL_MS
+            }
+        }
         // Only ids that are (or will be, after this pass) actually on the remote
         // may enter the baseline. Fuzzy/unpushable ids stay out, otherwise they
         // are remembered as "synced" while absent from the remote and get read
@@ -504,14 +522,22 @@ class YtMusicSyncManager @Inject constructor(
     private fun Throwable.isAuthError(): Boolean =
         this is InnerTubeMusicApi.InnerTubeHttpException && (responseCode == 401 || responseCode == 403)
 
+    private fun isHeapUnderPressure(): Boolean {
+        val rt = Runtime.getRuntime()
+        val max = rt.maxMemory().coerceAtLeast(1L)
+        val used = rt.totalMemory() - rt.freeMemory()
+        return (used * 100L / max) >= 78L
+    }
+
     private companion object {
         const val TAG = "YtMusicSyncManager"
         const val DEBOUNCE_MS = 750L
-        const val INITIAL_DELAY_MS = 2_000L
-  const val PERIODIC_INTERVAL_MS = 60_000L
-  const val WRITE_PACE_MS = 350L
+        const val INITIAL_DELAY_MS = 8_000L
+        const val PERIODIC_INTERVAL_MS = 5L * 60_000L
+        const val WRITE_PACE_MS = 350L
         const val NEGATIVE_MATCH_TTL_MS = 6 * 60 * 60_000L
-        const val MATCH_CONCURRENCY = 6
+        const val MATCH_CONCURRENCY = 3
+        const val MAX_FUZZY_SEARCHES_PER_PASS = 20
         const val MAX_NEGATIVE_CACHE_ENTRIES = 2048
     }
 }

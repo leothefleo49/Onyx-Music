@@ -78,6 +78,26 @@ class SpotifyPlaylistImporter @Inject constructor(
         }
     }
 
+    /** Drops cached Spotify playlist track lists under Android low-memory pressure. */
+    fun trimMemoryCache() {
+        playlistCache.clear()
+        playlistCountCache.clear()
+        userPlaylistsCache = null
+    }
+
+    private fun putPlaylistCache(id: String, result: ExternalPlaylistResult) {
+        val now = System.currentTimeMillis()
+        playlistCache[id] = now to result
+        if (playlistCache.size > MAX_PLAYLIST_CACHE_ENTRIES) {
+            // Evict expired entries first, then oldest entries to keep heap strictly bounded.
+            playlistCache.entries.removeIf { now - it.value.first >= cacheTtlMs }
+            while (playlistCache.size > MAX_PLAYLIST_CACHE_ENTRIES) {
+                val oldestKey = playlistCache.entries.minByOrNull { it.value.first }?.key ?: break
+                playlistCache.remove(oldestKey)
+            }
+        }
+    }
+
     /**
      * Pure parser: Spotify embed HTML in, parsed playlist out. Performs no
      * network and never throws — unreadable input yields an empty [rows] list so
@@ -163,7 +183,16 @@ class SpotifyPlaylistImporter @Inject constructor(
         }
         if (!token.isNullOrBlank()) {
             val apiResult = try {
-                fetchViaPathfinder(id, token, clientToken, onPageLoaded) ?: fetchPlaylistViaWebApi(id, token)
+                val pathfinder = fetchViaPathfinder(id, token, clientToken, onPageLoaded)
+                val looksTruncatedAtPage1 = pathfinder != null && pathfinder.rows.size == 100
+                if (pathfinder == null) {
+                    fetchPlaylistViaWebApi(id, token)
+                } else if (looksTruncatedAtPage1) {
+                    val webApi = runCatching { fetchPlaylistViaWebApi(id, token) }.getOrNull()
+                    if (webApi != null && webApi.rows.size > pathfinder.rows.size) webApi else pathfinder
+                } else {
+                    pathfinder
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -171,7 +200,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 runCatching { fetchPlaylistViaWebApi(id, token) }.getOrNull()
             }
             if (apiResult != null && apiResult.rows.isNotEmpty()) {
-                playlistCache[id] = System.currentTimeMillis() to apiResult
+                putPlaylistCache(id, apiResult)
                 return@withContext apiResult
             }
             Log.w(TAG, "Authenticated fetch returned no tracks for $id; using public embed fallback")
@@ -192,7 +221,7 @@ class SpotifyPlaylistImporter @Inject constructor(
             }
             response.body?.string().orEmpty()
         }
-        parseEmbedPage(html).also { playlistCache[id] = System.currentTimeMillis() to it }
+        parseEmbedPage(html).also { putPlaylistCache(id, it) }
     }
 
     private suspend fun fetchViaPathfinder(
@@ -744,7 +773,7 @@ class SpotifyPlaylistImporter @Inject constructor(
             rows = rows,
         ).also { result ->
             if (result.rows.isNotEmpty()) {
-                playlistCache["__liked_songs__"] = System.currentTimeMillis() to result
+                putPlaylistCache("__liked_songs__", result)
             }
         }
     }
@@ -1226,6 +1255,7 @@ class SpotifyPlaylistImporter @Inject constructor(
         const val HASH_FETCH_LIBRARY_TRACKS = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240"
 
         const val PATHFINDER_ATTEMPTS = 3
+        const val MAX_PLAYLIST_CACHE_ENTRIES = 16
         const val MAX_LIKED_PAGES = 200
         const val USER_PLAYLIST_COUNT_CONCURRENCY = 6
         const val EMBED_BASE = "https://open.spotify.com/embed/playlist/"

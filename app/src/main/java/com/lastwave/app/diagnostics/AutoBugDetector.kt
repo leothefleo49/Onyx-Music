@@ -135,11 +135,15 @@ object AutoBugDetector {
                 FlightRecorder.CAT_PLAYBACK -> {
                     lastUnansweredTap = null
                     val lower = "${event.action} ${event.detail} ${event.result}".lowercase(Locale.US)
-                    if (lower.contains("stall") ||
-                        lower.contains("error") ||
-                        lower.contains("failed") ||
-                        lower.contains("unable to resolve") ||
-                        lower.contains("timeout")
+                    // Strip benign empty key-value fields like "error=" or "error=none" from PlaybackDiagnostics
+                    // telemetry (e.g. stage=next-prepared http=0 error=) so normal preloads aren't flagged as faults.
+                    val sanitized = lower
+                        .replace(Regex("""\berror=\s*(?:none|null)?(?=\s|$)"""), " ")
+                    if (sanitized.contains("stall") ||
+                        sanitized.contains("error") ||
+                        sanitized.contains("failed") ||
+                        sanitized.contains("unable to resolve") ||
+                        sanitized.contains("timeout")
                     ) {
                         reportLocked(
                             severity = "HIGH",

@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.4.10] - 2026-12-04
+
+### 💥 Crash, OOM Memory Leak & Background Sync Storm Fixes (From Device Logs)
+* **Fixed 512 MB OutOfMemoryError crash & lag spikes** (`YtMusicSyncManager`, `SpotifyPlaylistImporter`, `SpotifyLikedSongsSync`, `PlaylistRepository`, `ListeningStatsViewModel`, `LastWaveApplication`):
+  * Stopped `YtMusicSyncManager` from re-searching 90 unmatched tracks on YouTube Music every 60 seconds forever (cached unpushable fuzzy matches for 6h, capped per-pass fuzzy searches to 20 at concurrency 3, relaxed periodic sweep from 1 min to 5 min while keeping 750ms live edit sync, and skipped sweeps under high heap pressure).
+  * Bounded `SpotifyPlaylistImporter.playlistCache` to 16 entries, added a 10-minute backoff after partial/HTTP 429 Spotify Liked Songs fetches (eliminating 45s infinite 300-song loops while keeping 3s instant resume sync), cached decoded Room playlist track lists in `PlaylistRepository` so repeated reads stop re-parsing thousands of JSON tracks, capped `ListeningStatsViewModel.recentScrobbles` in UI state to 2,000 items, lowered Coil's memory cache budget from 18% to 12%, and added proactive memory trimming across Coil, Spotify, Artwork, Playlist, and InnerTube caches on `onTrimMemory`.
+* **Eliminated Last.fm HTTP 403 storms & playlist-tile artwork lookups** (`LastFmRateGuard`, `LastFmTrackInfoProvider`, `NetworkModule`, `ArtworkNormalizer`, `ArtworkRepository`, `ArtworkImage`, `AutoBugDetector`):
+  * Added a 30-minute HTTP 401/403 circuit breaker in `LastFmRateGuard` + `NetworkModule`, rejected non-track playlist subtitles (e.g., `"100 songs"`, `"30 songs"`, `"Spotify"`, `"Playlist"`) from triggering 6-provider artwork lookups, and fixed `AutoBugDetector` falsely flagging benign `stage=next-prepared ... error=` telemetry as `PLAYBACK_FAULT`.
+
+### 🎧 Seamless Car-to-Headphones (Tesla → Home Wi-Fi) Audio Handoff
+* **Fixed playback freezing after switching from car Bluetooth/Cellular to home headphones/Wi-Fi** (`MusicPlayer`, `MusicPlayerQueue`):
+  * Tracked network changes while paused (`networkChangedWhilePaused` + `shouldRefreshRemoteStreamOnResume`) and last audio-rendering output device (`lastRenderedOutputRouteKey`) across intermediate Bluetooth → Speaker → Headphones hops so resuming on a new IP/audio route immediately forces a fresh stream resolution (`forceReResolve = true`) and clean AudioTrack re-anchor on the very first Play tap.
+  * Fixed `resolveAndPlayQueueItem` bypassing re-resolution when `preparedStreams` had been cleared on route handoff, and added a 7.5s stalled-buffering/loading watchdog so dead sockets auto-recover cleanly.
+
+### 🛡️ 750 ms Screen-On / Unlock Accidental Touch Buffer & Fresh Reshuffle
+* **Added 750 ms (3/4 second) unlock/wake touch buffer** (`UnlockTouchGuard`, `MainActivity`): absorbs stray single/double taps (and their full `MOVE`/`UP` sequences) for 750 ms after waking or unlocking the phone into Onyx so accidental touches never skip songs, double-tap like, or press controls.
+* **Fixed reshuffle replaying old songs and the currently playing song** (`MusicPlayer`): stopped `setShuffleEnabled(true)` from restoring a stale `savedShuffleOrder`, added session-wide played track & normalized song-signature tracking (`pickFreshShuffleStartIndex` & `buildFreshShuffleOrder`), kept the currently playing track at slot 0 (never replayed later in the cycle), and placed all unplayed tracks ahead of previously played tracks on both toggle-reshuffle and playlist Shuffle taps.
+
+### 🔧 Prominently Visible Playlist Export, Debug & Upgraded Smart Auto Fix
+* **Restored easy-to-find Playlist Export, Debug & Auto Fix inside Settings** (`SettingsScreen`, `SettingsSearchIndex`): placed directly under **Connected Services & Scrobbling** on the main Settings landing screen (plus inside **Settings → YouTube**, **Settings → Spotify**, and **Settings → Data & Backup** — keeping the Library header clean).
+* **Major Smart Auto Fix & Diagnostic Scanner upgrades** (`PlaylistDiagnosticAndFixManager`, `PlaylistDiagnosticSheet`, `SpotifyPlaylistImporter`):
+  * Prevented transitive mega-clustering across unrelated same-service playlists (e.g., distinct Spotify playlists no longer chain into a single giant group).
+  * Fixed >100-track Spotify playlist truncation via automatic Web API fallback when Pathfinder stops at 100 tracks.
+  * Upgraded Auto Fix to sync the full track union across Onyx, Spotify, and YT Music in paced 50-track batches (raising the safe cap from 50 to 250 tracks per playlist), rename generic `"Playlist"` YT Music mirrors reversibly, update `YtMusicPreferences` mappings alongside `PlaylistSyncLinkStore` so duplicates stay merged, show Duplicate Groups preview + per-action checkboxes in the sheet, and preserve automatic pre-fix snapshot backup & full Undo.
+
+### ✅ Verification
+* Added `V1410RegressionTest` covering the 750 ms `UnlockTouchGuard`, fresh unplayed-first reshuffle & start-index picking, Tesla→Headphones network/route handoff resume logic, Last.fm 403 circuit breaker, playlist-subtitle artwork rejection, `AutoBugDetector` `error=` sanitization, and anti-mega-clustering + >50-track Smart Auto Fix planning.
+
 ## [1.4.9] - 2026-12-04
 
 ### 💥 Crash, ANR, Lag & Log-Driven Sync Fixes

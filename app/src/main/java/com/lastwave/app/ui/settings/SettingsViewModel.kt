@@ -1800,16 +1800,17 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun applyQuickFix(includeRemoteTrackSync: Boolean) {
+    fun applyQuickFix(includeRemoteTrackSync: Boolean, selectedActionIndices: Set<Int>? = null) {
         val plan = _diagnosticState.value.quickFixPlan ?: return
         viewModelScope.launch {
             _diagnosticState.update {
-                it.copy(isBusy = true, progressMessage = "Preparing safe Quick Fix…", statusMessage = null, errorMessage = null)
+                it.copy(isBusy = true, progressMessage = "Preparing safe Auto Fix…", statusMessage = null, errorMessage = null)
             }
             runCatching {
                 val result = diagnosticAndFixManager.applyQuickFix(
                     plan = plan,
                     includeRemoteTrackSync = includeRemoteTrackSync,
+                    selectedActionIndices = selectedActionIndices,
                 ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
                 _diagnosticState.update {
                     it.copy(
@@ -1818,13 +1819,13 @@ class SettingsViewModel @Inject constructor(
                         quickFixPlan = null,
                         hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
                         lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
-                        statusMessage = "Quick Fix complete: ${result.summary}. Tap 'Undo Quick Fix Changes' above anytime to revert.",
+                        statusMessage = "Auto Fix complete: ${result.summary}. Tap 'Undo Quick Fix Changes' above anytime to revert.",
                     )
                 }
             }.onFailure { e ->
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Quick Fix failed: ${e.message}")
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Auto Fix failed: ${e.message}")
                 }
             }
         }

@@ -87,12 +87,26 @@ object NetworkModule {
                 if (!isLastFm) {
                     chain.proceed(request)
                 } else {
+                    val isAuthCall = request.url.queryParameter("method")
+                        ?.startsWith("auth.", ignoreCase = true) == true
+                    if (!isAuthCall && request.method.equals("GET", ignoreCase = true) && rateGuard.isAuthBlocked()) {
+                        return@addInterceptor Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(403)
+                            .message("Last.fm auth cooldown")
+                            .body(ResponseBody.create(null, ""))
+                            .build()
+                    }
                     val response = chain.proceed(request)
                     if (response.code == 429 || response.code == 503) {
                         response.closeQuietly()
                         rateGuard.onRequestLimited()
                         runCatching { Thread.sleep(1500L) }
                         chain.proceed(request)
+                    } else if (response.code == 401 || response.code == 403) {
+                        if (!isAuthCall) rateGuard.onAuthRejected()
+                        response
                     } else {
                         if (response.isSuccessful) rateGuard.onRequestSucceeded()
                         response
@@ -118,15 +132,18 @@ object NetworkModule {
             try {
                 val response = chain.proceed(request)
                 val elapsed = SystemClock.elapsedRealtime() - started
-                log(request, elapsed, response.code)
-                if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
-                    com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
-                        method = request.method,
-                        host = request.url.host,
-                        path = request.url.encodedPath,
-                        code = response.code,
-                        durationMs = elapsed,
-                    )
+                val isSuppressedAuthCooldown = response.code == 403 && response.message == "Last.fm auth cooldown"
+                if (!isSuppressedAuthCooldown) {
+                    log(request, elapsed, response.code)
+                    if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
+                        com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
+                            method = request.method,
+                            host = request.url.host,
+                            path = request.url.encodedPath,
+                            code = response.code,
+                            durationMs = elapsed,
+                        )
+                    }
                 }
                 return response
             } catch (error: Exception) {

@@ -62,6 +62,8 @@ class ListeningStatsViewModel @Inject constructor(
     val uiState: StateFlow<ListeningStatsUiState> = _uiState.asStateFlow()
 
     private var allEvents: List<ScrobbleEventEntity> = emptyList()
+    private var lastEventCount: Int = -1
+    private var lastEventLatestId: Long = -1L
     private var rawSongPlayStats: List<SongPlayStatsEntity> = emptyList()
     private var localStatsCache: LocalStatsRepository.LocalStats? = null
     private var tasteTags: List<String> = emptyList()
@@ -96,6 +98,12 @@ class ListeningStatsViewModel @Inject constructor(
             scrobbleEventDao.observeAll()
                 .conflate()
                 .collect { events ->
+                    val latestId = events.firstOrNull()?.id ?: -1L
+                    if (events.size == lastEventCount && latestId == lastEventLatestId && allEvents.isNotEmpty()) {
+                        return@collect
+                    }
+                    lastEventCount = events.size
+                    lastEventLatestId = latestId
                     allEvents = events
                     recalculate()
                     maybeTriggerGenreBackfill(events)
@@ -761,7 +769,7 @@ class ListeningStatsViewModel @Inject constructor(
                     activityHeatmap = activityHeatmap,
                     consistency = consistency,
                     stages = stages,
-                    recentScrobbles = eventsSnapshot,
+                    recentScrobbles = eventsSnapshot.take(MAX_UI_RECENT_SCROBBLES),
                 )
             }
         }
@@ -1444,5 +1452,9 @@ class ListeningStatsViewModel @Inject constructor(
         val hours = totalMins / 60
         val mins = totalMins % 60
         return if (hours > 0) "${hours}h ${mins}m" else "${mins}m"
+    }
+
+    private companion object {
+        const val MAX_UI_RECENT_SCROBBLES = 2_000
     }
 }

@@ -32,9 +32,10 @@ private const val TAG = "SpotifyLiveSync"
 private const val PREFS_NAME = "onyx_spotify_liked_sync_v1"
 private const val KEY_ENTRIES = "liked_entries_json"
 private const val KEY_LAST_SYNC = "last_sync_ms"
-private const val FOREGROUND_POLL_MS = 45_000L
+private const val FOREGROUND_POLL_MS = 120_000L
 private const val RESUME_SYNC_COOLDOWN_MS = 3_000L
-private const val STALE_LIKES_FALLBACK_MS = 2L * 60_000L
+private const val STALE_LIKES_FALLBACK_MS = 5L * 60_000L
+private const val PARTIAL_LIKES_BACKOFF_MS = 10L * 60_000L
 private val SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX =
     Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$")
 private val SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX =
@@ -98,6 +99,7 @@ class SpotifyLikedSongsSync @Inject constructor(
     private val entriesLock = Any()
     private var cachedEntries: MutableList<CachedSpotifyLike> = mutableListOf()
     private var spotifyIdByNormKey: MutableMap<String, String> = mutableMapOf()
+    @Volatile private var partialLikesBackoffUntilMs: Long = 0L
 
     @Synchronized
     fun start() {
@@ -164,7 +166,10 @@ class SpotifyLikedSongsSync @Inject constructor(
                     cachedEntries.size to cachedEntries.firstOrNull()?.spotifyId
                 }
                 val cacheAgeMs = System.currentTimeMillis() - _lastSyncedAtMs.value
-                val needsFullLikesFetch = if (force || cachedCount == 0) {
+                val inPartialBackoff = !force && System.currentTimeMillis() < partialLikesBackoffUntilMs
+                val needsFullLikesFetch = if (inPartialBackoff) {
+                    false
+                } else if (force || cachedCount == 0) {
                     true
                 } else {
                     val head = runCatching { spotifyPlaylistImporter.fetchLikedSongsHeadSnapshot() }.getOrNull()
@@ -198,10 +203,13 @@ class SpotifyLikedSongsSync @Inject constructor(
                                 }
                                 synchronized(entriesLock) {
                                     if (fetchResult.isComplete) {
+                                        partialLikesBackoffUntilMs = 0L
                                         cachedEntries = incoming.toMutableList()
                                     } else {
                                         // Partial fetch (e.g. HTTP 429 mid-pagination) must NEVER
-                                        // wipe older cached Spotify likes — merge additively instead.
+                                        // wipe older cached Spotify likes — merge additively instead
+                                        // and back off full pagination so we don't spin in a 429 loop.
+                                        partialLikesBackoffUntilMs = System.currentTimeMillis() + PARTIAL_LIKES_BACKOFF_MS
                                         val incomingIds = incoming.mapNotNullTo(HashSet()) { it.spotifyId }
                                         val incomingKeys = incoming.mapTo(HashSet()) {
                                             SpotifyTrackNormalizer.canonicalTrackKey(it.title, it.artist)

@@ -104,6 +104,18 @@ class PlaylistRepository @Inject constructor(
     val changes = _changes.asSharedFlow()
     private val likedSongsMutex = Mutex()
     private val saveMutex = Mutex()
+    private val decodedTracksCacheLock = Any()
+    private val decodedTracksCache = object : LinkedHashMap<Long, Triple<Int, Int, List<GeneratedTrack>>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Triple<Int, Int, List<GeneratedTrack>>>?): Boolean =
+            size > 32
+    }
+
+    /** Drops cached decoded playlist track lists under Android low-memory pressure. */
+    fun trimMemoryCache() {
+        synchronized(decodedTracksCacheLock) {
+            decodedTracksCache.clear()
+        }
+    }
 
     val playlists: Flow<List<SavedPlaylist>> = flow {
         try {
@@ -170,6 +182,14 @@ class PlaylistRepository @Inject constructor(
         if (!videoIdBackfillOnce.compareAndSet(false, true)) return
         exportScope.launch {
             try {
+                // Defer background videoId backfill past startup & first-screen navigation so it
+                // never competes with initial Feed/Library/playback loading or spikes heap early.
+                kotlinx.coroutines.delay(15_000L)
+                val rt = Runtime.getRuntime()
+                if (((rt.totalMemory() - rt.freeMemory()) * 100L / rt.maxMemory().coerceAtLeast(1L)) >= 75L) {
+                    videoIdBackfillOnce.set(false)
+                    return@launch
+                }
                 var changed = false
                 for (entity in dao.getAll()) {
                     val domain = runCatching { entity.toDomain() }.getOrNull() ?: continue
@@ -745,7 +765,12 @@ class PlaylistRepository @Inject constructor(
     }
 
     private fun SavedPlaylistEntity.toDomain(): SavedPlaylist {
-        val tracks = try {
+        val jsonLen = tracksJson.length
+        val jsonHash = tracksJson.hashCode()
+        val cached = synchronized(decodedTracksCacheLock) {
+            decodedTracksCache[id]?.takeIf { it.first == jsonLen && it.second == jsonHash }?.third
+        }
+        val tracks = cached ?: try {
             json.decodeFromString<List<StoredTrack>>(tracksJson).map { it.toGenerated() }
         } catch (e: Exception) {
             Log.w(TAG, "Standard decode failed for playlist $id tracks, trying resilient element decode", e)
@@ -763,6 +788,10 @@ class PlaylistRepository @Inject constructor(
             } catch (fallbackError: Exception) {
                 Log.e(TAG, "Resilient decode failed for playlist $id tracks", fallbackError)
                 emptyList()
+            }
+        }.also { decoded ->
+            synchronized(decodedTracksCacheLock) {
+                decodedTracksCache[id] = Triple(jsonLen, jsonHash, decoded)
             }
         }
         return SavedPlaylist(

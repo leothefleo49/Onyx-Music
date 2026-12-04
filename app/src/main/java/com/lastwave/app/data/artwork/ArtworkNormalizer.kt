@@ -182,4 +182,45 @@ object ArtworkNormalizer {
     fun cleanArtist(artist: String): String = artist
         .replace(Regex("(?i)\\s*(feat|ft|with|&|,|/|x)\\s+.*"), "")
         .trim()
+
+    private val PLAYLIST_COUNT_SUBTITLE_REGEX = Regex(
+        """(?i)^(?:[\p{L}\p{N}\s·•\-]+?\s*[·•\-]\s*)?\d[\d,]*\+?\s*(?:songs?|tracks?|videos?|episodes?|items?|plays?)(?:\s*[·•\-].*)?$""",
+    )
+    private val NON_TRACK_ARTIST_LABELS = setOf(
+        "playlist",
+        "spotify",
+        "spotify playlist",
+        "youtube",
+        "youtube music",
+        "youtube playlist",
+        "onyx",
+        "onyx music",
+        "local device",
+        "local songs",
+        "liked songs",
+        "detected songs",
+        "album",
+        "single",
+        "ep",
+        "podcast",
+        "podcasts",
+        "mix",
+        "radio",
+        "avatar",
+        "unknown artist",
+    )
+
+    /**
+     * Returns true when [artist] is actually a playlist/UI subtitle (e.g. `"100 songs"`,
+     * `"30 songs"`, `"Spotify"`, `"Playlist"`) rather than a real musician name, so the
+     * artwork pipeline never wastes network lookups trying to match a playlist tile as a song.
+     */
+    fun isNonTrackArtist(artist: String): Boolean {
+        val trimmed = artist.trim()
+        if (trimmed.isBlank()) return false
+        val lower = trimmed.lowercase()
+        if (lower in NON_TRACK_ARTIST_LABELS) return true
+        if (PLAYLIST_COUNT_SUBTITLE_REGEX.matches(trimmed)) return true
+        return false
+    }
 }

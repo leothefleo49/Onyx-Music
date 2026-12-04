@@ -862,7 +862,18 @@ class MusicPlayer @Inject constructor(
     @Volatile private var lastPausedAtElapsedMs = 0L
     /** Audio output route signature captured at pause time (e.g., Speaker vs Tesla Bluetooth A2DP). */
     @Volatile private var lastPausedOutputRouteKey: String? = null
+    /** Audio output route signature where audio last actively rendered (survives BT -> Speaker -> Headphones hops). */
+    @Volatile private var lastRenderedOutputRouteKey: String? = null
+    /** Set when the active network changed (e.g. Cellular in car -> Home Wi-Fi) while playback was paused. */
+    @Volatile private var networkChangedWhilePaused = false
+    /** Tracks frozen STATE_BUFFERING / isLoading stalls where neither playhead nor buffer advances. */
+    private var stalledBufferSinceMs = 0L
+    private var lastStalledBufferPosMs = -1L
+    private var lastStalledBufferBufMs = -1L
     private var savedShuffleOrder: List<Int> = emptyList()
+    /** Session-wide played track keys & normalized signatures so reshuffling never replays recent songs. */
+    private val sessionPlayedMediaKeys = LinkedHashSet<String>()
+    private val sessionPlayedSongSignatures = LinkedHashSet<String>()
     internal val _signalPath = MutableStateFlow(SignalPathReport.initial())
     /** Verified signal-path report; BIT-PERFECT shows only when all checks pass. */
     val signalPath: StateFlow<SignalPathReport> = _signalPath.asStateFlow()
@@ -1321,6 +1332,9 @@ class MusicPlayer @Inject constructor(
                 }
                 lastPausedAtElapsedMs = 0L
                 lastPausedOutputRouteKey = null
+                lastRenderedOutputRouteKey = currentAudioRouteKey()
+                networkChangedWhilePaused = false
+                recordSessionPlayedTrack(_state.value.current)
                 resetRenderWatchdog()
             }
         }
@@ -3298,7 +3312,38 @@ class MusicPlayer @Inject constructor(
         isQueueReplay: Boolean = false,
     ) {
         if (tracks.isEmpty()) return
-        val selectedIndex = startIndex.coerceIn(tracks.indices)
+        // Snapshot the currently playing song & session play history BEFORE replacing the queue
+        // so tapping Shuffle / reshuffling a playlist never immediately replays the current song
+        // or recently played songs while unplayed tracks remain.
+        val outgoingCurrent = _state.value.current
+        recordSessionPlayedTrack(outgoingCurrent)
+        val (playedKeysSnapshot, playedSigsSnapshot) = synchronized(playJournal) {
+            val keys = HashSet<String>(sessionPlayedMediaKeys.size + playJournal.size + 2)
+            keys.addAll(sessionPlayedMediaKeys)
+            keys.addAll(playJournal.keys())
+            outgoingCurrent?.mediaIdKey()?.takeIf { it.isNotBlank() }?.let { keys.add(it) }
+            val sigs = HashSet<String>(sessionPlayedSongSignatures.size + 2)
+            sigs.addAll(sessionPlayedSongSignatures)
+            outgoingCurrent?.let { track ->
+                normalizedSongSignature(track.title, track.artist).takeIf { it.isNotBlank() }?.let { sigs.add(it) }
+            }
+            keys to sigs
+        }
+        val requestedIndex = startIndex.coerceIn(tracks.indices)
+        val selectedIndex = if (startShuffled && !isQueueReplay && savedShuffleOrder.isEmpty() && tracks.size > 1) {
+            pickFreshShuffleStartIndex(
+                totalCount = tracks.size,
+                requestedIndex = requestedIndex,
+                currentKey = outgoingCurrent?.mediaIdKey(),
+                currentSignature = outgoingCurrent?.let { normalizedSongSignature(it.title, it.artist) },
+                mediaKeyAt = { tracks[it].mediaIdKey() },
+                songSignatureAt = { normalizedSongSignature(tracks[it].title, tracks[it].artist) },
+                playedKeys = playedKeysSnapshot,
+                playedSignatures = playedSigsSnapshot,
+            )
+        } else {
+            requestedIndex
+        }
         if (captureUndo) {
             captureOutgoingQueueBeforeSwitch(incomingFirstTrack = tracks[selectedIndex], incomingSize = tracks.size)
         }
@@ -3314,6 +3359,15 @@ class MusicPlayer @Inject constructor(
             val before = (0 until selectedIndex).toList()
             val after = (selectedIndex + 1 until tracks.size).shuffled()
             before + listOf(selectedIndex) + after
+        } else if (startShuffled && tracks.size > 1) {
+            buildFreshShuffleOrder(
+                totalCount = tracks.size,
+                currentIndex = selectedIndex,
+                mediaKeyAt = { tracks[it].mediaIdKey() },
+                songSignatureAt = { normalizedSongSignature(tracks[it].title, tracks[it].artist) },
+                playedKeys = playedKeysSnapshot,
+                playedSignatures = playedSigsSnapshot,
+            )
         } else {
             savedShuffleOrder
         }
@@ -4021,13 +4075,18 @@ class MusicPlayer @Inject constructor(
             (SystemClock.elapsedRealtime() - lastPausedAtElapsedMs).coerceAtLeast(0L)
         } else 0L
         val currentRouteKey = currentAudioRouteKey()
-        val routeChangedWhilePaused = lastPausedOutputRouteKey != null && lastPausedOutputRouteKey != currentRouteKey
+        val routeChangedWhilePaused =
+            (lastPausedOutputRouteKey != null && lastPausedOutputRouteKey != currentRouteKey) ||
+                (lastRenderedOutputRouteKey != null && lastRenderedOutputRouteKey != currentRouteKey)
+        val networkChangedSincePause = networkChangedWhilePaused ||
+            (lastPausedAtElapsedMs > 0L && lastNetworkRouteChangeAtMs >= lastPausedAtElapsedMs)
         val stalePausedRemoteStream = shouldRefreshRemoteStreamOnResume(
             isLocalTrack = isLocalTrack,
             hasNonPlaceholderUri = hasNonPlaceholderUri,
             hasPreparedEntry = currentPrepared != null,
             isPreparedExpired = isDead,
             pausedDurationMs = pausedElapsedMs,
+            networkChangedSincePause = networkChangedSincePause,
         )
         val needsResolution = !hasNonPlaceholderUri || isDead || hasError || stalePausedRemoteStream
         val preservedPosMs = runCatching { player.currentPosition.coerceAtLeast(0L) }
@@ -4036,13 +4095,25 @@ class MusicPlayer @Inject constructor(
             ?: resumeAfterStopPositionMs?.takeIf { it > 0L }
             ?: _state.value.positionMs.coerceAtLeast(0L)
         if (needsResolution && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
-            // Preserve the restored/current song position when resolving a placeholder or expired stream
-            // so crashes, restarts, or long pauses resume exactly where the listener left off.
+            // Preserve the restored/current song position when resolving a placeholder, expired stream,
+            // or network-changed stream (e.g. Cellular in car -> Home Wi-Fi) so playback resumes
+            // immediately on the first tap without needing manual skips.
             resumeAfterStopPositionMs = null
             lastPausedAtElapsedMs = 0L
             lastPausedOutputRouteKey = null
+            networkChangedWhilePaused = false
+            if (routeChangedWhilePaused) {
+                applyDacRoutingFor(currentSourceRateHz())
+                audioSinks.forEach { sink ->
+                    if (routedDacDeviceId == null) runCatching { sink.setPreferredDevice(null) }
+                }
+            }
             _state.update { it.copy(error = null) }
-            resolveAndPlayQueueItem(player.currentMediaItemIndex, startPositionMs = preservedPosMs)
+            resolveAndPlayQueueItem(
+                index = player.currentMediaItemIndex,
+                startPositionMs = preservedPosMs,
+                forceReResolve = stalePausedRemoteStream || networkChangedSincePause || isDead || hasError,
+            )
             return@onMain
         }
         val shouldReanchorSink = shouldReanchorAudioTrackOnResume(
@@ -4053,6 +4124,13 @@ class MusicPlayer @Inject constructor(
         )
         lastPausedAtElapsedMs = 0L
         lastPausedOutputRouteKey = null
+        networkChangedWhilePaused = false
+        if (routeChangedWhilePaused) {
+            applyDacRoutingFor(currentSourceRateHz())
+            audioSinks.forEach { sink ->
+                if (routedDacDeviceId == null) runCatching { sink.setPreferredDevice(null) }
+            }
+        }
         if (player.playbackState == Player.STATE_ENDED) {
             seekTo(0)
             player.prepare()
@@ -4804,8 +4882,39 @@ class MusicPlayer @Inject constructor(
 
     private fun recordHistory(mediaIdKey: String?) {
         if (mediaIdKey.isNullOrBlank()) return
+        val matchingTrack = _state.value.current?.takeIf { it.mediaIdKey() == mediaIdKey }
+            ?: _state.value.queue.firstOrNull { it.mediaIdKey() == mediaIdKey }
         synchronized(playJournal) {
             playJournal.record(mediaIdKey, mediaIdKey in userQueuedKeys)
+            rememberSessionPlayedLocked(mediaIdKey, matchingTrack)
+        }
+    }
+
+    private fun recordSessionPlayedTrack(track: PlayableTrack?) {
+        if (track == null) return
+        val key = track.mediaIdKey()
+        synchronized(playJournal) {
+            rememberSessionPlayedLocked(key, track)
+        }
+    }
+
+    private fun rememberSessionPlayedLocked(mediaIdKey: String?, track: PlayableTrack?) {
+        if (!mediaIdKey.isNullOrBlank()) {
+            sessionPlayedMediaKeys.remove(mediaIdKey)
+            sessionPlayedMediaKeys.add(mediaIdKey)
+            while (sessionPlayedMediaKeys.size > MAX_SESSION_PLAYED_HISTORY) {
+                sessionPlayedMediaKeys.iterator().let { it.next(); it.remove() }
+            }
+        }
+        if (track != null) {
+            val sig = normalizedSongSignature(track.title, track.artist)
+            if (sig.isNotBlank()) {
+                sessionPlayedSongSignatures.remove(sig)
+                sessionPlayedSongSignatures.add(sig)
+                while (sessionPlayedSongSignatures.size > MAX_SESSION_PLAYED_HISTORY) {
+                    sessionPlayedSongSignatures.iterator().let { it.next(); it.remove() }
+                }
+            }
         }
     }
 
@@ -4877,13 +4986,16 @@ class MusicPlayer @Inject constructor(
         if (player.shuffleModeEnabled == enabled && _state.value.shuffleEnabled == enabled) return@onMain
         cancelCrossfade()
         if (enabled && player.mediaItemCount > 1) {
-            if (savedShuffleOrder.size == player.mediaItemCount) {
-                player.setShuffleOrder(DefaultShuffleOrder(savedShuffleOrder.toIntArray(), Random.nextLong()))
-            } else {
-                reshuffleFrom(player.currentMediaItemIndex.takeIf { it in 0 until player.mediaItemCount } ?: 0)
-            }
+            // Always deal a brand-new shuffle order when the user turns shuffle ON (reshuffles)
+            // instead of restoring an old savedShuffleOrder that would replay previously heard songs.
+            savedShuffleOrder = emptyList()
+            val currentIdx = player.currentMediaItemIndex.takeIf { it in 0 until player.mediaItemCount } ?: 0
+            val currentItem = runCatching { player.getMediaItemAt(currentIdx) }.getOrNull()
+            recordHistory(currentItem?.mediaId ?: _state.value.current?.mediaIdKey())
+            recordSessionPlayedTrack(_state.value.current ?: currentItem?.toPlayableTrack())
+            reshuffleFrom(currentIdx)
         } else if (!enabled && player.mediaItemCount > 1) {
-            savedShuffleOrder = currentPlayOrder()
+            savedShuffleOrder = emptyList()
         }
         player.shuffleModeEnabled = enabled
         preloadNextQueueItem(player.currentMediaItemIndex)
@@ -4891,10 +5003,33 @@ class MusicPlayer @Inject constructor(
         persistPlaybackSession()
     }
 
-    /** A fresh shuffle order that keeps [current] playing first. */
+    /** A fresh shuffle order that keeps [current] at slot 0 and puts all unplayed songs first. */
     private fun reshuffleFrom(current: Int) {
-        val rest = shuffledUnplayedFirst((0 until player.mediaItemCount).filter { it != current }) { player.getMediaItemAt(it).mediaId }
-        player.setShuffleOrder(DefaultShuffleOrder((listOf(current) + rest).toIntArray(), Random.nextLong()))
+        val count = player.mediaItemCount
+        if (count <= 1) return
+        val items = (0 until count).map { idx ->
+            val item = player.getMediaItemAt(idx)
+            val title = item.mediaMetadata.title?.toString().orEmpty()
+            val artist = item.mediaMetadata.artist?.toString().orEmpty()
+            item.mediaId to normalizedSongSignature(title, artist)
+        }
+        val (playedKeys, playedSigs) = synchronized(playJournal) {
+            val keys = HashSet<String>(sessionPlayedMediaKeys.size + playJournal.size + 1)
+            keys.addAll(sessionPlayedMediaKeys)
+            keys.addAll(playJournal.keys())
+            val sigs = HashSet<String>(sessionPlayedSongSignatures.size + 1)
+            sigs.addAll(sessionPlayedSongSignatures)
+            keys to sigs
+        }
+        val freshOrder = buildFreshShuffleOrder(
+            totalCount = count,
+            currentIndex = current.coerceIn(0, count - 1),
+            mediaKeyAt = { items[it].first },
+            songSignatureAt = { items[it].second },
+            playedKeys = playedKeys,
+            playedSignatures = playedSigs,
+        )
+        player.setShuffleOrder(DefaultShuffleOrder(freshOrder.toIntArray(), Random.nextLong()))
     }
 
     fun cycleRepeatMode() = setRepeatMode(
@@ -6427,6 +6562,9 @@ class MusicPlayer @Inject constructor(
         lastRenderBufferedMs = -1L
         lastAdvancingPositionMs = -1L
         lastMusicActiveCheckMs = 0L
+        stalledBufferSinceMs = 0L
+        lastStalledBufferPosMs = -1L
+        lastStalledBufferBufMs = -1L
     }
 
     /**
@@ -6459,7 +6597,11 @@ class MusicPlayer @Inject constructor(
         val snapshot = _state.value
         val stalledWindow = player.currentMediaItemIndex
         val mediaId = player.currentMediaItem?.mediaId
-        val windowOk = !isCasting &&
+        val posNow = runCatching { player.currentPosition }.getOrDefault(0L)
+        val bufNow = runCatching { player.bufferedPosition }.getOrDefault(0L)
+        // Guard against a dead/IP-invalidated stream stuck forever in STATE_BUFFERING or
+        // player.isLoading=true (e.g. Cellular -> Wi-Fi handoff where neither pos nor buf moves).
+        val baseAlive = !isCasting &&
             playerDelegate.isInitialized() &&
             player.mediaItemCount > 0 &&
             snapshot.isPlaying &&
@@ -6469,15 +6611,51 @@ class MusicPlayer @Inject constructor(
             unavailableSkipJob?.isActive != true &&
             outgoingPlayer == null &&
             !autoMixCoordinator.get().telemetry.value.isBlendingActive &&
-            player.playbackState != Player.STATE_BUFFERING &&
-            !snapshot.isBuffering &&
-            lastSeekTargetMs < 0L &&
-            (nowMs - lastSeekAtElapsedMs) >= SEEK_SETTLE_WINDOW_MS &&
             stalledWindow != C.INDEX_UNSET &&
             stalledWindow in 0 until player.mediaItemCount &&
             mediaId != null &&
             isCurrentMediaMatch(player, snapshot.current) &&
             player.playbackState != Player.STATE_ENDED
+        val stuckBufferingOrLoading = baseAlive &&
+            !player.isPlaying &&
+            (player.playbackState == Player.STATE_BUFFERING || snapshot.isBuffering || player.isLoading)
+        if (stuckBufferingOrLoading && mediaId != null) {
+            val moved = posNow != lastStalledBufferPosMs || bufNow != lastStalledBufferBufMs
+            lastStalledBufferPosMs = posNow
+            lastStalledBufferBufMs = bufNow
+            if (moved) {
+                stalledBufferSinceMs = nowMs
+            } else if (stalledBufferSinceMs == 0L) {
+                stalledBufferSinceMs = nowMs
+            } else if (nowMs - stalledBufferSinceMs >= STALLED_BUFFER_TIMEOUT_MS) {
+                val attempts = (silentRecoveries[mediaId] ?: 0) + 1
+                stalledBufferSinceMs = 0L
+                if (attempts <= MAX_SILENT_RECOVERIES) {
+                    silentRecoveries[mediaId] = attempts
+                    android.util.Log.w(
+                        "MusicPlayer",
+                        "Stalled buffering/loading on '${snapshot.current?.title}' (attempt $attempts, pos=${posNow}ms, buf=${bufNow}ms); forcing fresh stream resolve",
+                    )
+                    resetRenderWatchdog()
+                    resolveAndPlayQueueItem(
+                        index = stalledWindow,
+                        startPositionMs = posNow.coerceAtLeast(0L),
+                        forceReResolve = true,
+                    )
+                    return
+                }
+            }
+        } else {
+            stalledBufferSinceMs = 0L
+            lastStalledBufferPosMs = -1L
+            lastStalledBufferBufMs = -1L
+        }
+
+        val windowOk = baseAlive &&
+            player.playbackState != Player.STATE_BUFFERING &&
+            !snapshot.isBuffering &&
+            lastSeekTargetMs < 0L &&
+            (nowMs - lastSeekAtElapsedMs) >= SEEK_SETTLE_WINDOW_MS
         // Null mediaId can't smart-cast through the flag above; re-check
         // here so the recovery call below type-checks.
         if (!windowOk || mediaId == null) {
@@ -6487,8 +6665,6 @@ class MusicPlayer @Inject constructor(
             inaudibleSinceMs = 0L
             return
         }
-        val posNow = runCatching { player.currentPosition }.getOrDefault(0L)
-        val bufNow = runCatching { player.bufferedPosition }.getOrDefault(0L)
         val progressed = posNow != lastRenderPositionMs || bufNow != lastRenderBufferedMs
         lastRenderPositionMs = posNow
         lastRenderBufferedMs = bufNow
@@ -9114,10 +9290,22 @@ class MusicPlayer @Inject constructor(
 
         if (!playerDelegate.isInitialized() || isCasting) return
         val live = player
+        if (!live.playWhenReady) {
+            networkChangedWhilePaused = true
+        }
         val currentIdx = live.currentMediaItemIndex
         val currentCacheKey = live.currentMediaItem?.localConfiguration?.customCacheKey
         val activeStream = currentCacheKey?.let(preparedStreams::get)
             ?: preparedStreams.values.firstOrNull { it.url == live.currentMediaItem?.localConfiguration?.uri?.toString() }
+
+        // If playback is paused on a remote stream when the network switches (e.g. Cellular in Tesla
+        // -> Home Wi-Fi), drop the old IP-bound URL immediately so the next resume() re-resolves
+        // cleanly on the new network without hanging on a dead socket.
+        if (!live.playWhenReady && currentCacheKey != null &&
+            !currentCacheKey.startsWith("local:") && !currentCacheKey.startsWith("offline:")
+        ) {
+            preparedStreams.remove(currentCacheKey)
+        }
 
         // Proactively mint a fresh same-itag YouTube stream URL on the NEW network IP while
         // buffered audio keeps playing, so the next 512 KB chunk in ChunkedRangeDataSource swaps
@@ -11445,6 +11633,8 @@ class MusicPlayer @Inject constructor(
         const val STALE_PAUSED_STREAM_MS = 10 * 60 * 1000L
         /** Even cached remote URLs are refreshed after sitting paused this long (dead sockets/tokens). */
         const val MAX_IDLE_REMOTE_STREAM_MS = 45 * 60 * 1000L
+        /** Frozen STATE_BUFFERING/isLoading stall timeout before forcing fresh stream resolution. */
+        const val STALLED_BUFFER_TIMEOUT_MS = 7_500L
 
         internal fun shouldRefreshRemoteStreamOnResume(
             isLocalTrack: Boolean,
@@ -11452,9 +11642,10 @@ class MusicPlayer @Inject constructor(
             hasPreparedEntry: Boolean,
             isPreparedExpired: Boolean,
             pausedDurationMs: Long,
+            networkChangedSincePause: Boolean = false,
         ): Boolean {
             if (isLocalTrack) return false
-            if (!hasNonPlaceholderUri || isPreparedExpired) return true
+            if (!hasNonPlaceholderUri || isPreparedExpired || networkChangedSincePause) return true
             if (!hasPreparedEntry && pausedDurationMs >= STALE_PAUSED_STREAM_MS) return true
             return pausedDurationMs >= MAX_IDLE_REMOTE_STREAM_MS
         }
@@ -11471,6 +11662,96 @@ class MusicPlayer @Inject constructor(
          * restored queue so [playJournal] lets the Back/Previous button step cleanly back
          * through every earlier track in that queue (both linear and shuffled).
          */
+        const val MAX_SESSION_PLAYED_HISTORY = 500
+
+        internal fun normalizedSongSignature(title: String, artist: String): String {
+            val t = title.trim().lowercase().replace(Regex("""\s+"""), " ")
+            if (t.isBlank()) return ""
+            val a = artist.trim().lowercase().replace(Regex("""\s+"""), " ")
+            return "$t|$a"
+        }
+
+        /**
+         * Chooses the starting track when reshuffling a queue so neither the currently playing
+         * song nor any already-played song is immediately replayed while unplayed tracks exist.
+         */
+        internal fun pickFreshShuffleStartIndex(
+            totalCount: Int,
+            requestedIndex: Int,
+            currentKey: String?,
+            currentSignature: String?,
+            mediaKeyAt: (Int) -> String?,
+            songSignatureAt: (Int) -> String,
+            playedKeys: Set<String>,
+            playedSignatures: Set<String>,
+            random: Random = Random.Default,
+        ): Int {
+            if (totalCount <= 1) return 0
+            val safeReq = requestedIndex.coerceIn(0, totalCount - 1)
+            fun isCurrent(idx: Int): Boolean {
+                val key = mediaKeyAt(idx)
+                val sig = songSignatureAt(idx)
+                return (!currentKey.isNullOrBlank() && key == currentKey) ||
+                    (!currentSignature.isNullOrBlank() && sig == currentSignature)
+            }
+            fun isPlayed(idx: Int): Boolean {
+                val key = mediaKeyAt(idx)
+                val sig = songSignatureAt(idx)
+                return isCurrent(idx) ||
+                    (!key.isNullOrBlank() && key in playedKeys) ||
+                    (sig.isNotBlank() && sig in playedSignatures)
+            }
+            if (!isPlayed(safeReq)) return safeReq
+            val unplayed = (0 until totalCount).filterNot(::isPlayed)
+            if (unplayed.isNotEmpty()) return unplayed[random.nextInt(unplayed.size)]
+            val notCurrent = (0 until totalCount).filterNot(::isCurrent)
+            if (notCurrent.isNotEmpty()) return notCurrent[random.nextInt(notCurrent.size)]
+            return safeReq
+        }
+
+        /**
+         * Builds a genuinely fresh shuffle cycle:
+         *  - Slot 0 is ALWAYS [currentIndex] (already playing; never scheduled again later in the cycle).
+         *  - Next come ALL unplayed tracks (not matching [currentIndex] and not in [playedKeys]/[playedSignatures])
+         *    in fresh random order.
+         *  - Previously played tracks (and any duplicate copies of [currentIndex]) come ONLY at the tail.
+         */
+        internal fun buildFreshShuffleOrder(
+            totalCount: Int,
+            currentIndex: Int,
+            mediaKeyAt: (Int) -> String?,
+            songSignatureAt: (Int) -> String,
+            playedKeys: Set<String>,
+            playedSignatures: Set<String>,
+            random: Random = Random.Default,
+        ): List<Int> {
+            if (totalCount <= 0) return emptyList()
+            val safeCurrent = currentIndex.coerceIn(0, totalCount - 1)
+            if (totalCount == 1) return listOf(0)
+            val currentKey = mediaKeyAt(safeCurrent)
+            val currentSig = songSignatureAt(safeCurrent)
+            val unplayed = mutableListOf<Int>()
+            val played = mutableListOf<Int>()
+            for (idx in 0 until totalCount) {
+                if (idx == safeCurrent) continue
+                val key = mediaKeyAt(idx)
+                val sig = songSignatureAt(idx)
+                val matchesCurrent = (!currentKey.isNullOrBlank() && key == currentKey) ||
+                    (currentSig.isNotBlank() && sig == currentSig)
+                val wasPlayed = matchesCurrent ||
+                    (!key.isNullOrBlank() && key in playedKeys) ||
+                    (sig.isNotBlank() && sig in playedSignatures)
+                if (wasPlayed) played += idx else unplayed += idx
+            }
+            unplayed.shuffle(random)
+            played.shuffle(random)
+            return buildList(totalCount) {
+                add(safeCurrent)
+                addAll(unplayed)
+                addAll(played)
+            }
+        }
+
         internal fun priorQueueIndicesForJournal(
             trackCount: Int,
             selectedIndex: Int,

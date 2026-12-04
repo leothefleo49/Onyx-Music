@@ -43,6 +43,9 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
     @Inject lateinit var likedSongsManager: dagger.Lazy<com.lastwave.app.data.playlist.LikedSongsManager>
     @Inject lateinit var spotifyLikedSongsSync: dagger.Lazy<com.lastwave.app.data.spotify.SpotifyLikedSongsSync>
+    @Inject lateinit var spotifyPlaylistImporter: dagger.Lazy<com.lastwave.app.data.playlist.SpotifyPlaylistImporter>
+    @Inject lateinit var artworkRepository: dagger.Lazy<com.lastwave.app.data.artwork.ArtworkRepository>
+    @Inject lateinit var playlistRepository: dagger.Lazy<com.lastwave.app.data.playlist.PlaylistRepository>
     @Inject lateinit var trackDownloadManager: dagger.Lazy<com.lastwave.app.data.download.TrackDownloadManager>
     @Inject lateinit var discordPresenceManager: dagger.Lazy<com.lastwave.app.presence.DiscordPresenceManager>
     @Inject lateinit var appLocaleManager: dagger.Lazy<com.lastwave.app.util.AppLocaleManager>
@@ -200,6 +203,15 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runCatching { cacheTrackingImageLoader?.memoryCache?.clear() }
+            runCatching { spotifyPlaylistImporter.get().trimMemoryCache() }
+            runCatching { artworkRepository.get().trimMemoryCache() }
+            runCatching { playlistRepository.get().trimMemoryCache() }
+            runCatching { innerTubeMusicApi.get().trimMemoryCache() }
+        }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             applicationScope.launch {
                 runCatching { com.lastwave.app.data.music.potoken.BotGuardTokenGenerator.releaseForMemoryPressure() }
@@ -229,7 +241,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             .okHttpClient(imageClient)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(if (lowRamDevice) 0.08 else 0.18)
+                    .maxSizePercent(if (lowRamDevice) 0.08 else 0.12)
                     .build()
             }
             .diskCache {

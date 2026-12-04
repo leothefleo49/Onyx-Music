@@ -100,6 +100,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Replay
@@ -826,7 +827,7 @@ fun SettingsScreen(
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 SectionLabel("Connected Services & Scrobbling")
-                                SettingsGroup(rowCount = 3) { index, position ->
+                                SettingsGroup(rowCount = 4) { index, position ->
                                     when (index) {
                                         0 -> SettingsActionCard(
                                             icon = Icons.Filled.CloudSync,
@@ -854,7 +855,7 @@ fun SettingsScreen(
                                             onClick = { activeTab = SettingsTab.SPOTIFY },
                                             position = position,
                                         )
-                                        else -> SettingsActionCard(
+                                        2 -> SettingsActionCard(
                                             icon = QualityGlyphs.LastFm,
                                             iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
                                             iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -865,6 +866,19 @@ fun SettingsScreen(
                                                 "Universal Scrobbler, Last.fm, Spotify/YT history imports"
                                             },
                                             onClick = { activeTab = SettingsTab.LAST_FM },
+                                            position = position,
+                                        )
+                                        else -> SettingsActionCard(
+                                            icon = androidx.compose.material.icons.Icons.Filled.AutoFixHigh,
+                                            iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            title = "Playlist Export, Debug & Auto Fix",
+                                            subtitle = if (diagnosticState.hasUndoAvailable) {
+                                                "Undo available • Scan Onyx, Spotify & YT Music, export backup & auto-fix duplicates"
+                                            } else {
+                                                "Scan Onyx, Spotify & YT Music • Export full backup • Smart Auto Fix with Undo"
+                                            },
+                                            onClick = viewModel::openDiagnosticSheet,
                                             position = position,
                                         )
                                     }
@@ -2156,7 +2170,7 @@ fun SettingsScreen(
                             it.authUserIndex == ytConnection.authUserIndex &&
                             it.pageId == ytConnection.pageId
                     }?.accountName ?: ytConnection.accountName
-                    val ytRowCount = if (ytConnected) 7 else 3
+                    val ytRowCount = if (ytConnected) 8 else 3
                     SettingsGroup(rowCount = ytRowCount) { index, position ->
                         if (!ytConnected) {
                             when (index) {
@@ -2299,6 +2313,18 @@ fun SettingsScreen(
                                     isHighlighted = (highlightedSettingId == "youtube.history"),
                                 )
                             }
+                            7 -> if (ytConnected) {
+                                SettingsActionCard(
+                                    icon = androidx.compose.material.icons.Icons.Filled.AutoFixHigh,
+                                    iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    title = "Playlist Export, Debug & Auto Fix",
+                                    subtitle = "Export full playlist diagnostics, save exact backup, or fix duplicates with Undo",
+                                    onClick = viewModel::openDiagnosticSheet,
+                                    position = position,
+                                    isHighlighted = (highlightedSettingId == "backup.playlist_diagnostics"),
+                                )
+                            }
                         }
                     }
                 }
@@ -2313,7 +2339,7 @@ fun SettingsScreen(
                                 SectionLabel("Spotify Account & Live Sync")
                                 val spotifyCanvasEnabled by viewModel.spotifyCanvasEnabled.collectAsStateWithLifecycle()
                                 val spotifyPreferCanvas by viewModel.spotifyPreferCanvas.collectAsStateWithLifecycle()
-                                SettingsGroup(rowCount = if (spotifyConnected) 5 else 3) { index, position ->
+                                SettingsGroup(rowCount = if (spotifyConnected) 6 else 3) { index, position ->
                                     when (index) {
                                         0 -> if (spotifyConnected) {
                                             SpotifyAccountRow(
@@ -2376,6 +2402,16 @@ fun SettingsScreen(
                                             onCheckedChange = viewModel::setSpotifyPlaylistsSyncEnabled,
                                             position = position,
                                             isHighlighted = (highlightedSettingId == "spotify.live_playlists"),
+                                        )
+                                        5 -> SettingsActionCard(
+                                            icon = androidx.compose.material.icons.Icons.Filled.AutoFixHigh,
+                                            iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            title = "Playlist Export, Debug & Auto Fix",
+                                            subtitle = "Export full playlist diagnostics, save exact backup, or fix duplicates with Undo",
+                                            onClick = viewModel::openDiagnosticSheet,
+                                            position = position,
+                                            isHighlighted = (highlightedSettingId == "backup.playlist_diagnostics"),
                                         )
                                     }
                                 }
@@ -2634,10 +2670,10 @@ fun SettingsScreen(
                                 isHighlighted = (highlightedSettingId == "backup.restore"),
                             )
                             2 -> SettingsActionCard(
-                                icon = Icons.Filled.CloudSync,
+                                icon = androidx.compose.material.icons.Icons.Filled.AutoFixHigh,
                                 iconContainer = MaterialTheme.colorScheme.secondaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                title = "Playlist Sync Diagnostics & Quick Fix",
+                                title = "Playlist Export, Debug & Auto Fix",
                                 subtitle = "Scan Onyx, Spotify & YouTube Music playlists, export full backups, fix duplicates, and undo changes",
                                 onClick = viewModel::openDiagnosticSheet,
                                 position = position,
@@ -3762,7 +3798,9 @@ fun SettingsScreen(
         onPickImportBackupUri = viewModel::loadImportBackupFromUri,
         onConfirmImportBackup = viewModel::confirmRestoreBackup,
         onDismissImportConfirm = viewModel::dismissImportBackupConfirm,
-        onApplyQuickFix = viewModel::applyQuickFix,
+        onApplyQuickFix = { includeRemote, selected ->
+            viewModel.applyQuickFix(includeRemote, selected)
+        },
         onUndoQuickFix = viewModel::undoLastQuickFix,
     )
 
