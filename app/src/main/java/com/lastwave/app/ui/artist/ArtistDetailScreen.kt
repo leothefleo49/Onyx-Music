@@ -770,6 +770,7 @@ fun ArtistDetailScreen(
                                             viewModel.playAll(startIndex = fullIndex)
                                         },
                                         onLongClick = { selectedTrackMenu = track },
+                                        onSwipeToQueue = { musicPlayer.addToQueue(track) },
                                         modifier = Modifier.fillMaxWidth(),
                                         leading = {
                                             Box(
@@ -1257,6 +1258,7 @@ fun ArtistDetailScreen(
                                     viewModel.playLikedSongs(startIndex = index, shuffled = false)
                                 },
                                 onLongClick = { selectedTrackMenu = track },
+                                onSwipeToQueue = { musicPlayer.addToQueue(track) },
                                 modifier = Modifier.fillMaxWidth(),
                                 leading = {
                                     Box(

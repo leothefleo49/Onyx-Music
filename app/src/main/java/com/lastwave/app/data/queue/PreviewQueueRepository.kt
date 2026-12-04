@@ -18,6 +18,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -81,7 +82,10 @@ class PreviewQueueRepository @Inject constructor(
             if (file.exists()) {
                 val text = file.readText()
                 val list = json.decodeFromString<List<PreviewQueue>>(text)
-                _previewQueues.value = trimToPolicy(list)
+                val trimmed = trimToPolicy(list)
+                val unique = trimmed.withUniqueIds()
+                _previewQueues.value = unique
+                if (unique !== trimmed) scheduleDiskFlush()
             }
         }.onFailure {
             android.util.Log.w("PreviewQueueRepo", "Failed to load preview queues", it)
@@ -95,6 +99,26 @@ class PreviewQueueRepository @Inject constructor(
         val maxAgeMs = (settings?.queueHistoryDays ?: 30).toLong() * 24L * 60L * 60L * 1000L
         val cutoff = System.currentTimeMillis() - maxAgeMs
         return list.filter { it.timestamp >= cutoff }.take(maxCount)
+    }
+
+    /**
+     * Repairs ids written by older builds, which used `"<millis>_<trackCount>"`.
+     * Two queues saved in the same millisecond collided, and the duplicate id
+     * crashed Compose's lazy list ("Key ... was already used"). Fix the ids on
+     * load so an already-corrupted `preview_queues.json` heals itself.
+     */
+    private fun List<PreviewQueue>.withUniqueIds(): List<PreviewQueue> {
+        val seen = HashSet<String>(size)
+        var changed = false
+        val fixed = map { queue ->
+            if (seen.add(queue.id)) {
+                queue
+            } else {
+                changed = true
+                queue.copy(id = UUID.randomUUID().toString())
+            }
+        }
+        return if (changed) fixed else this
     }
 
     /** Keeps the most recent snapshot's resume position current as playback
@@ -168,7 +192,9 @@ class PreviewQueueRepository @Inject constructor(
             ?: snapshotTracks.firstNotNullOfOrNull { it.artworkUrl?.takeIf(String::isNotBlank) }
         val safeOrder = if (shuffleEnabled && shuffleOrder.size == snapshotTracks.size) shuffleOrder else emptyList()
         val newEntry = PreviewQueue(
-            id = "${System.currentTimeMillis()}_${snapshotTracks.size}",
+            // A collision here crashed Compose: ids were "<millis>_<size>" and
+            // two queues could start in the same millisecond with the same size.
+            id = UUID.randomUUID().toString(),
             title = title,
             timestamp = System.currentTimeMillis(),
             tracks = snapshotTracks,

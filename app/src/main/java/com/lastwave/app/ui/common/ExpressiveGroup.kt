@@ -1,11 +1,13 @@
 package com.lastwave.app.ui.common
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material3.Card
@@ -34,9 +37,16 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +64,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 
 /**
@@ -78,6 +89,12 @@ val GroupOuterRadius = 28.dp
 val GroupInnerRadius = 6.dp
 val GroupGap = 3.dp
 internal val GroupIconBadgeShape = RoundedCornerShape(14.dp)
+
+/** How far a right-swipe must travel before a track is queued. High on
+ *  purpose: a vertical scroll's small horizontal drift, or a careless nudge,
+ *  must never reach it. */
+private const val SWIPE_QUEUE_TRIGGER_FRACTION = 0.45f
+private const val SWIPE_QUEUE_MIN_DRAG_DP = 120
 
 fun groupShape(
     position: GroupPosition,
@@ -313,6 +330,7 @@ fun ExpressiveGroupTrackRow(
     modifier: Modifier = Modifier,
     isPlaying: Boolean = false,
     onLongClick: (() -> Unit)? = null,
+    onSwipeToQueue: (() -> Unit)? = null,
     leading: @Composable () -> Unit,
     trailing: (@Composable () -> Unit)? = null,
 ) {
@@ -321,59 +339,136 @@ fun ExpressiveGroupTrackRow(
     val haptics = LocalHapticFeedback.current
     val shape = groupShape(position)
     val playingContainer = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val swipeOffset = remember { Animatable(0f) }
+    var rowWidthPx by remember { mutableIntStateOf(0) }
+    // Spotify-style swipe-right-to-queue, but intentionally harder to trigger
+    // than a scroll: the row must travel ~45% of its width (and at least a
+    // hard 120dp) before the action fires, so vertical scrolling never queues.
+    val triggerPx = (rowWidthPx * SWIPE_QUEUE_TRIGGER_FRACTION)
+        .coerceAtLeast(with(density) { SWIPE_QUEUE_MIN_DRAG_DP.dp.toPx() })
+    val maxDragPx = (rowWidthPx * 0.9f).coerceAtLeast(1f)
 
-    Card(
-        shape = shape,
-        colors = CardDefaults.cardColors(
-            containerColor = if (isPlaying) playingContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .combinedClickable(
-                interactionSource = interactionSource,
-                indication = androidx.compose.material3.ripple(),
-                onClick = onClick,
-                onLongClick = onLongClick?.let {
-                    {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        it()
-                    }
-                },
-            ),
+            .clip(shape)
+            .onSizeChanged { rowWidthPx = it.width },
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            leading()
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.Medium,
-                    color = if (isPlaying) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.scrollMarquee(),
+        if (onSwipeToQueue != null) {
+            val progress = (swipeOffset.value / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            Row(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(shape)
+                    .background(
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.30f + 0.5f * progress),
+                    )
+                    .padding(start = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.PlaylistAdd,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
+                Spacer(Modifier.width(10.dp))
                 Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isPlaying) MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.scrollMarquee(),
+                    stringResource(com.lastwave.app.R.string.menu_add_queue),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
             }
-            trailing?.invoke()
+        }
+        Card(
+            shape = shape,
+            colors = CardDefaults.cardColors(
+                containerColor = if (isPlaying) playingContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+            ),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = swipeOffset.value
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .then(
+                    if (onSwipeToQueue != null) {
+                        Modifier.pointerInput(triggerPx, maxDragPx) {
+                            detectHorizontalDragGestures(
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    scope.launch {
+                                        swipeOffset.snapTo(
+                                            (swipeOffset.value + dragAmount).coerceIn(0f, maxDragPx),
+                                        )
+                                    }
+                                },
+                                onDragEnd = {
+                                    val triggered = swipeOffset.value >= triggerPx
+                                    if (triggered) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onSwipeToQueue()
+                                    }
+                                    scope.launch {
+                                        swipeOffset.animateTo(
+                                            0f,
+                                            spring(stiffness = Spring.StiffnessMediumLow),
+                                        )
+                                    }
+                                },
+                                onDragCancel = {
+                                    scope.launch { swipeOffset.animateTo(0f, spring()) }
+                                },
+                            )
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = androidx.compose.material3.ripple(),
+                    onClick = onClick,
+                    onLongClick = onLongClick?.let {
+                        {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            it()
+                        }
+                    },
+                ),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                leading()
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isPlaying) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.scrollMarquee(),
+                    )
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isPlaying) MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.scrollMarquee(),
+                    )
+                }
+                trailing?.invoke()
+            }
         }
     }
 }

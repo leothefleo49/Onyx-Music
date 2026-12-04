@@ -596,6 +596,7 @@ fun AlbumDetailScreen(
                                 viewModel.playAll(startIndex = index)
                             },
                             onLongClick = { selectedTrackMenu = track },
+                            onSwipeToQueue = { musicPlayer.addToQueue(track) },
                             modifier = Modifier.padding(bottom = GroupGap),
                             leading = {
                                 Box(

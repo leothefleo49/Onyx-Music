@@ -1959,6 +1959,7 @@ private fun LocalTrackListRow(
     modifier: Modifier = Modifier,
 ) {
     val codec = remember(track.url) { formatBadgeForTrack(track) }
+    val rowMusicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     val subtitleParts = buildList {
         if (showTrackNumber && track.trackNumber != null) {
             add("#${track.trackNumber}")
@@ -1975,6 +1976,7 @@ private fun LocalTrackListRow(
         isPlaying = isPlaying || isSelected,
         onClick = onClick,
         onLongClick = onLongClick,
+        onSwipeToQueue = { rowMusicPlayer.addToQueue(track.toPlayableTrack()) },
         modifier = modifier,
         leading = {
             Box(modifier = Modifier.size(52.dp)) {

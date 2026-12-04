@@ -306,6 +306,7 @@ private fun DiscoverCard(
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     com.lastwave.app.ui.common.ExpressiveGroupTrackRow(
         title = track.name,
         subtitle = track.artist,
@@ -313,6 +314,7 @@ private fun DiscoverCard(
         isPlaying = isPlaying,
         onClick = onPlay,
         onLongClick = onLongClick,
+        onSwipeToQueue = { musicPlayer.addToQueue(track.toPlayableTrack()) },
         modifier = modifier,
         leading = {
             Box(modifier = Modifier.size(52.dp)) {

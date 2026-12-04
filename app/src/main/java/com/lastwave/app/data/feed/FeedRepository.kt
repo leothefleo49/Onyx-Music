@@ -497,6 +497,7 @@ class FeedRepository @Inject constructor(
             .take(8)
             .shuffled(random)
 
+        val artistSearchRequests = Semaphore(3)
         val topArtists = topArtistNames.map { name ->
             async(Dispatchers.IO) {
                 val cached = artistEntityCache[name.lowercase()]
@@ -510,8 +511,13 @@ class FeedRepository @Inject constructor(
                         return@async it
                     }
                 val entity = runCatching {
-                    innerTube.searchArtists(name, limit = 3)
-                        .firstOrNull { it.name.trim().equals(name, ignoreCase = true) }
+                    // Cap concurrent artist lookups: eight identical-shaped
+                    // searches fired at once helped saturate the YT Music
+                    // endpoint (the launch storm in device logs).
+                    artistSearchRequests.withPermit {
+                        innerTube.searchArtists(name, limit = 3)
+                            .firstOrNull { it.name.trim().equals(name, ignoreCase = true) }
+                    }
                 }.getOrNull()
                 val feedArtist = FeedArtist(
                     name = name,

@@ -1406,6 +1406,7 @@ private fun NativeTrackRow(
     dragHandle: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val rowMusicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     ExpressiveGroupTrackRow(
         title = track.name,
         subtitle = listOfNotNull(track.artist.takeIf(String::isNotBlank), track.album?.takeIf(String::isNotBlank))
@@ -1415,6 +1416,7 @@ private fun NativeTrackRow(
         isPlaying = isPlaying,
         onClick = onClick,
         onLongClick = onMenu,
+        onSwipeToQueue = { rowMusicPlayer.addToQueue(track.toPlayableTrack()) },
         modifier = modifier,
         leading = {
             Box(modifier = Modifier.size(52.dp)) {
