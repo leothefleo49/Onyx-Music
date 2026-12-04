@@ -24,7 +24,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -57,7 +59,9 @@ import kotlin.math.roundToInt
 
 /**
  * A draggable, movable floating download icon that remains visible on-screen
- * whenever downloads are active. Clicking it navigates directly to the downloads page.
+ * whenever downloads are active. Clicking it navigates directly to the downloads page;
+ * tapping its close badge or dragging it into the bottom hide target hides it while
+ * downloads continue uninterrupted in the background.
  */
 @Composable
 fun DraggableDownloadOverlay(
@@ -65,6 +69,7 @@ fun DraggableDownloadOverlay(
     latestProgressPercent: Int,
     modifier: Modifier = Modifier,
     onOpenDownloads: () -> Unit,
+    onHide: () -> Unit = {},
 ) {
     AnimatedVisibility(
         visible = activeDownloadsCount > 0,
@@ -90,6 +95,13 @@ fun DraggableDownloadOverlay(
             var offsetX by remember { mutableFloatStateOf(maxMarginX) }
             var offsetY by remember { mutableFloatStateOf(with(density) { 140.dp.toPx() }) }
             var isDragging by remember { mutableStateOf(false) }
+            val hideZoneCenterX = screenWidthPx / 2f
+            val hideZoneCenterY = screenHeightPx - with(density) { 112.dp.toPx() }
+            val hideZoneRadiusPx = with(density) { 68.dp.toPx() }
+            val bubbleCenterX = offsetX + iconSizePx / 2f
+            val bubbleCenterY = offsetY + iconSizePx / 2f
+            val overHideZone = isDragging &&
+                kotlin.math.hypot(bubbleCenterX - hideZoneCenterX, bubbleCenterY - hideZoneCenterY) <= hideZoneRadiusPx
             LaunchedEffect(minMarginX, maxMarginX, minMarginY, maxMarginY) {
                 offsetX = offsetX.coerceIn(minMarginX, maxMarginX)
                 offsetY = offsetY.coerceIn(minMarginY, maxMarginY)
@@ -132,8 +144,15 @@ fun DraggableDownloadOverlay(
                                 dragDistance = 0f
                             },
                             onDragEnd = {
+                                val droppedInHideZone = kotlin.math.hypot(
+                                    (offsetX + iconSizePx / 2f) - hideZoneCenterX,
+                                    (offsetY + iconSizePx / 2f) - hideZoneCenterY,
+                                ) <= hideZoneRadiusPx
                                 isDragging = false
-                                if (dragDistance < 15f) {
+                                if (droppedInHideZone) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onHide()
+                                } else if (dragDistance < 15f) {
                                     haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
                                     onOpenDownloads()
                                 }
@@ -212,6 +231,31 @@ fun DraggableDownloadOverlay(
                     }
                 }
 
+                // Quick Hide button on top-left corner so users can dismiss the floating circle
+                // with one tap while downloads keep running in the background.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = (-4).dp, y = (-4).dp)
+                        .size(22.dp)
+                        .shadow(4.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            onHide()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Hide download indicator",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+
                 // Badge showing count of remaining songs
                 if (activeDownloadsCount > 0) {
                     Box(
@@ -229,6 +273,42 @@ fun DraggableDownloadOverlay(
                             color = MaterialTheme.colorScheme.onPrimary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+
+            // Bottom drag-to-hide target shown while dragging the floating download bubble
+            AnimatedVisibility(
+                visible = isDragging,
+                enter = fadeIn(tween(150)) + scaleIn(tween(150)),
+                exit = fadeOut(tween(150)) + scaleOut(tween(150)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 84.dp),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (overHideZone) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.94f)
+                    },
+                    shadowElevation = if (overHideZone) 10.dp else 6.dp,
+                    modifier = Modifier
+                        .size(if (overHideZone) 64.dp else 54.dp)
+                        .border(
+                            width = 1.5.dp,
+                            color = if (overHideZone) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant,
+                            shape = CircleShape,
+                        ),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.VisibilityOff,
+                            contentDescription = "Drop here to hide download indicator",
+                            tint = if (overHideZone) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(24.dp),
                         )
                     }
                 }

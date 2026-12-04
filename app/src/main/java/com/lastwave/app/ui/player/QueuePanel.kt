@@ -333,6 +333,33 @@ import kotlin.math.abs
 
 internal var isQueueLockedState by mutableStateOf(false)
 
+/**
+ * Pure helper returning ONLY the upcoming queue indices in true playback order
+ * (never original playlist order when shuffled, never already-played songs above Now Playing).
+ */
+internal fun buildUpcomingQueueIndices(
+    queueSize: Int,
+    currentIndex: Int,
+    shuffleEnabled: Boolean,
+    engineUpcomingIndices: List<Int>,
+): List<Int> {
+    if (queueSize <= 1) return emptyList()
+    val validCurrent = currentIndex.takeIf { it in 0 until queueSize }
+    val fromEngine = engineUpcomingIndices
+        .filter { it in 0 until queueSize && it != validCurrent }
+        .distinct()
+    if (fromEngine.isNotEmpty()) return fromEngine
+    if (shuffleEnabled) return emptyList()
+    val start = (validCurrent ?: -1) + 1
+    return if (start in 0 until queueSize) (start until queueSize).toList() else emptyList()
+}
+
+internal data class UpcomingQueueRow(
+    val queueIndex: Int,
+    val stableKey: String,
+    val track: PlayableTrack,
+)
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 internal fun QueuePanel(
@@ -388,7 +415,7 @@ internal fun QueuePanel(
         onDispose { cancelEdgeScroll() }
     }
 
-    // Stable keys so animateItem() can animate moves instead of treating
+    // Stable keys per queue slot so animateItem() can animate moves instead of treating
     // every shifted row as a new item. Duplicates get occurrence suffixes.
     val queueKeys = remember(state.queue) {
         val counts = mutableMapOf<String, Int>()
@@ -400,71 +427,78 @@ internal fun QueuePanel(
             "$base#$n"
         }
     }
-    val currentQueue by rememberUpdatedState(state.queue)
-    val currentQueueKeys by rememberUpdatedState(queueKeys)
+    // Strictly Up Next tracks in the EXACT order they will play (shuffle/repeat/play-next aware) —
+    // never dumping the whole playlist in its original unshuffled order.
+    val upcomingRows = remember(
+        state.queue,
+        state.currentIndex,
+        state.shuffleEnabled,
+        state.repeatMode,
+        state.playOrderVersion,
+        queueKeys,
+    ) {
+        val engineOrder = runCatching {
+            player.peekUpcomingIndices(state.queue.size.coerceAtLeast(1))
+        }.getOrDefault(emptyList())
+        val orderedIndices = buildUpcomingQueueIndices(
+            queueSize = state.queue.size,
+            currentIndex = state.currentIndex,
+            shuffleEnabled = state.shuffleEnabled,
+            engineUpcomingIndices = engineOrder,
+        )
+        orderedIndices.mapNotNull { qIdx ->
+            val track = state.queue.getOrNull(qIdx) ?: return@mapNotNull null
+            val key = queueKeys.getOrNull(qIdx) ?: qIdx.toString()
+            UpcomingQueueRow(queueIndex = qIdx, stableKey = key, track = track)
+        }
+    }
+    val currentUpcomingRows by rememberUpdatedState(upcomingRows)
     fun moveDraggedItem() {
         val key = draggingKey ?: return
-        val source = currentQueueKeys.indexOf(key)
+        val rows = currentUpcomingRows
+        val sourceDisplayIdx = rows.indexOfFirst { it.stableKey == key }
         val visible = listState.layoutInfo.visibleItemsInfo
         val draggedInfo = visible.firstOrNull { it.key == key } ?: return
         // Wait for both composition and layout to acknowledge the last move; otherwise
         // another pointer/scroll callback can move the neighbor now at the old index.
-        if (source !in currentQueue.indices || source != draggingIndex || draggedInfo.index != source) return
+        if (sourceDisplayIdx !in rows.indices || sourceDisplayIdx != draggingIndex || draggedInfo.index != sourceDisplayIdx) return
         val center = dragStartOffsetY + dragOffsetY + draggedInfo.size / 2f
         val target = visible.firstOrNull { info ->
-            info.index != source && info.index in currentQueue.indices &&
+            info.index != sourceDisplayIdx && info.index in rows.indices &&
                 center >= info.offset && center <= info.offset + info.size &&
-                (if (info.index > source) center > info.offset + info.size / 2f
+                (if (info.index > sourceDisplayIdx) center > info.offset + info.size / 2f
                 else center < info.offset + info.size / 2f)
         } ?: return
+        val sourceQueueIdx = rows[sourceDisplayIdx].queueIndex
+        val targetQueueIdx = rows[target.index].queueIndex
         // Keep the viewport fixed when the first visible song changes index.
         listState.requestScrollToItem(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
         draggingIndex = target.index
-        player.moveQueueItem(source, target.index)
+        player.moveInPlayOrder(sourceQueueIdx, targetQueueIdx)
         runCatching { haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick) }
     }
     // Abort a stale drag if the queue itself changes underneath us
     // (track ended, clear-upcoming, fresh playQueue, …).
-    LaunchedEffect(queueKeys) {
+    LaunchedEffect(upcomingRows) {
         val key = draggingKey ?: return@LaunchedEffect
-        if (key !in queueKeys) {
+        val newDisplayIdx = upcomingRows.indexOfFirst { it.stableKey == key }
+        if (newDisplayIdx < 0) {
             cancelEdgeScroll()
             draggingKey = null
             dragOffsetY = 0f
         } else {
-            // A rejected move would otherwise leave the move guard waiting on an index that never arrives.
-            draggingIndex = queueKeys.indexOf(key)
+            draggingIndex = newDisplayIdx
         }
     }
-    // Follow the now-playing song in long queues: auto-scroll on every track
-    // change (and on first open), unless the user is dragging or has manually
-    // scrolled within the last few seconds. The eye button still jumps on demand.
     var userScrollHoldUntil by remember { mutableLongStateOf(0L) }
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress) userScrollHoldUntil = System.currentTimeMillis() + 3_000L
     }
-    LaunchedEffect(state.currentIndex, state.queue.size) {
-        if (draggingKey != null || state.queue.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(state.currentIndex, state.playOrderVersion) {
+        if (draggingKey != null || upcomingRows.isEmpty()) return@LaunchedEffect
         if (System.currentTimeMillis() < userScrollHoldUntil) return@LaunchedEffect
-        // When prior songs exist above the current track, peek 1 track above Now Playing
-        // so previously played queue history is immediately visible (and reachable via Back/scroll).
-        val target = if (state.currentIndex > 0 && !state.shuffleEnabled) {
-            (state.currentIndex - 1).coerceIn(0, state.queue.size - 1)
-        } else {
-            state.currentIndex.coerceIn(0, state.queue.size - 1)
-        }
-        runCatching { listState.animateScrollToItem(target) }
+        runCatching { listState.animateScrollToItem(0) }
     }
-    // True upcoming play order (shuffle/repeat aware). Under shuffle the list
-    // below stays in playlist order, so without this strip you can never tell
-    // what plays next â€” and Play-next adds look "lost".
-    val shuffleUpcoming = remember(state.queue, state.currentIndex, state.shuffleEnabled, state.repeatMode) {
-        if (state.shuffleEnabled) {
-            runCatching { player.peekUpcomingIndices(state.queue.size.coerceAtLeast(1)) }.getOrDefault(emptyList())
-        } else {
-            emptyList()
-        }
-    }.filter { it in state.queue.indices && it != state.currentIndex }
 
     var recentlyRemoved by remember { mutableStateOf<Pair<PlayableTrack, Int>?>(null) }
     var clearedQueue by remember { mutableStateOf<ClearedQueueSnapshot?>(null) }
@@ -597,40 +631,6 @@ internal fun QueuePanel(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (state.currentIndex > 0 && !state.shuffleEnabled) {
-                        val viewingPrior by remember(listState, state.currentIndex) {
-                            derivedStateOf { listState.firstVisibleItemIndex == 0 && state.currentIndex > 1 }
-                        }
-                        Surface(
-                            onClick = {
-                                scope.launch {
-                                    userScrollHoldUntil = System.currentTimeMillis() + 4_000L
-                                    val dest = if (viewingPrior) state.currentIndex else 0
-                                    runCatching { listState.animateScrollToItem(dest.coerceIn(0, (state.queue.size - 1).coerceAtLeast(0))) }
-                                }
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.White.copy(alpha = 0.14f),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    Icons.Filled.History,
-                                    contentDescription = "View previously played tracks",
-                                    tint = Color.White.copy(alpha = 0.90f),
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    if (viewingPrior) "Now playing" else "${state.currentIndex} played",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.92f),
-                                )
-                            }
-                        }
-                    }
                     if (isQueueLocked) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -670,16 +670,19 @@ internal fun QueuePanel(
                     }
                 }
                 if (state.queue.isNotEmpty()) {
-                    val upcomingTracks = if (state.shuffleEnabled && shuffleUpcoming.isNotEmpty()) {
-                        shuffleUpcoming.mapNotNull { state.queue.getOrNull(it) }
-                    } else {
-                        state.queue.drop(state.currentIndex.coerceAtLeast(0) + 1)
-                    }
+                    val upcomingTracks = upcomingRows.map { it.track }
                     val remainingStats = QueueStatsFormatter.formatQueueStats(upcomingTracks)
+                    val subtitleText = buildString {
+                        if (upcomingTracks.isNotEmpty()) {
+                            append("$remainingStats up next")
+                        } else {
+                            append("End of queue")
+                        }
+                        if (state.shuffleEnabled) append(" \u2022 Shuffled")
+                        if (state.isEndlessQueue) append(" \u2022 Unlimited")
+                    }
                     Text(
-                        "${state.currentIndex.coerceAtLeast(0) + 1} playing" +
-                            if (upcomingTracks.isNotEmpty()) " \u2022 $remainingStats left" else "" +
-                            if (state.isEndlessQueue) " \u2022 Unlimited" else "",
+                        subtitleText,
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.72f),
                         maxLines = 1,
@@ -756,70 +759,6 @@ internal fun QueuePanel(
                 }
             }
         }
-        if (shuffleUpcoming.isNotEmpty()) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 260.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.White.copy(alpha = 0.08f))
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    "Play order \u2022 ${shuffleUpcoming.size} up next",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.60f),
-                    fontWeight = FontWeight.Bold,
-                )
-                shuffleUpcoming.forEachIndexed { order, queueIndex ->
-                    val item = state.queue[queueIndex]
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { player.seekToQueueItem(queueIndex) }
-                            .padding(horizontal = 4.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "${order + 1}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.width(20.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        PlayerArtwork(item, Modifier.size(36.dp), 8.dp)
-                        Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                            Text(
-                                item.title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White.copy(alpha = 0.92f),
-                            )
-                            Text(
-                                item.artist,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.60f),
-                            )
-                        }
-                        Text(
-                            "#${queueIndex + 1}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.40f),
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-        }
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -828,25 +767,43 @@ internal fun QueuePanel(
             contentPadding = PaddingValues(bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(GroupGap),
         ) {
-            itemsIndexed(
-                state.queue,
-                key = { index, _ -> queueKeys.getOrNull(index) ?: index.toString() },
-                contentType = { _, _ -> "queue_item" },
-            ) { index, item ->
-                val currentIndex by rememberUpdatedState(index)
-                val isCurrent = index == state.currentIndex
-                val isPrevious = !state.shuffleEnabled && state.currentIndex > 0 && index < state.currentIndex
-                val sectionHeaderLabel: String? = if (!state.shuffleEnabled && state.currentIndex > 0) {
-                    when (index) {
-                        0 -> "Previously played (${state.currentIndex})"
-                        state.currentIndex -> "Now playing"
-                        state.currentIndex + 1 -> "Up next (${state.queue.size - index})"
-                        else -> null
+            if (upcomingRows.isEmpty()) {
+                item(key = "empty_up_next") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 40.dp, horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.QueueMusic,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.45f),
+                            modifier = Modifier.size(34.dp),
+                        )
+                        Text(
+                            text = if (state.isEndlessQueue) "Loading more songs up next…" else "No more songs up next",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.85f),
+                        )
+                        Text(
+                            text = "Add songs with Play Next or Add to Queue",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.56f),
+                        )
                     }
-                } else {
-                    null
                 }
-                val stableKey = queueKeys.getOrNull(index) ?: index.toString()
+            }
+            itemsIndexed(
+                upcomingRows,
+                key = { _, row -> row.stableKey },
+                contentType = { _, _ -> "queue_item" },
+            ) { displayIndex, row ->
+                val item = row.track
+                val stableKey = row.stableKey
+                val currentRow by rememberUpdatedState(row)
                 val isDragging = stableKey == draggingKey
                 val dragTranslationY by remember(stableKey) {
                     derivedStateOf {
@@ -867,15 +824,16 @@ internal fun QueuePanel(
                         rowOffsetY.animateTo(0f, ExpressiveMotion.effectsDefault())
                     }
                 }
-                val position = groupPositionFor(index, state.queue.size)
+                val position = groupPositionFor(displayIndex, upcomingRows.size)
                 val itemShape = groupShape(position)
 
                 val dismissState = androidx.compose.material3.rememberSwipeToDismissBoxState(
                     confirmValueChange = { dismissValue ->
                         if (dismissValue == androidx.compose.material3.SwipeToDismissBoxValue.EndToStart) {
-                            val resolvedIndex = currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex
-                            if (resolvedIndex in currentQueue.indices) {
-                                val removedTrack = currentQueue[resolvedIndex]
+                            val resolvedRow = currentUpcomingRows.firstOrNull { it.stableKey == stableKey } ?: currentRow
+                            val resolvedIndex = resolvedRow.queueIndex
+                            if (resolvedIndex in state.queue.indices) {
+                                val removedTrack = resolvedRow.track
                                 player.removeQueueItem(resolvedIndex)
                                 recentlyRemoved = removedTrack to resolvedIndex
                                 undoJob?.cancel()
@@ -907,43 +865,9 @@ internal fun QueuePanel(
                             // Compensate the new layout origin immediately, without an animation frame of lag.
                             translationY = if (isDragging) dragTranslationY else rowOffsetY.value
                             shadowElevation = if (isDragging) 18f else 0f
-                            alpha = when {
-                                isDragging -> 0.96f
-                                isPrevious -> 0.72f
-                                else -> 1f
-                            }
+                            alpha = if (isDragging) 0.96f else 1f
                         },
                 ) {
-                    if (sectionHeaderLabel != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(
-                                    start = 8.dp,
-                                    end = 8.dp,
-                                    top = if (index == 0) 2.dp else 10.dp,
-                                    bottom = 4.dp,
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            if (index == 0) {
-                                Icon(
-                                    imageVector = Icons.Filled.History,
-                                    contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.62f),
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            }
-                            Text(
-                                text = sectionHeaderLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isCurrent) MaterialTheme.colorScheme.primary
-                                else Color.White.copy(alpha = 0.64f),
-                            )
-                        }
-                    }
                     androidx.compose.material3.SwipeToDismissBox(
                         state = dismissState,
                         enableDismissFromStartToEnd = false,
@@ -971,15 +895,12 @@ internal fun QueuePanel(
                             val queueRowHaptic = androidx.compose.ui.platform.LocalHapticFeedback.current
                             Surface(
                                 shape = itemShape,
-                                color = if (isCurrent) {
-                                    if (LocalLiquidGlass.current) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
-                                    else MaterialTheme.colorScheme.primaryContainer
+                                color = if (LocalLiquidGlass.current) {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.70f)
                                 } else {
-                                    if (LocalLiquidGlass.current) MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.70f)
-                                    else MaterialTheme.colorScheme.surfaceContainerHighest
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
                                 },
-                                contentColor = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurface,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Box(
@@ -988,10 +909,15 @@ internal fun QueuePanel(
                                         .liquidGlassChrome(itemShape, LocalLiquidGlass.current)
                                         .clip(itemShape)
                                         .combinedClickable(
-                                            onClick = { player.seekToQueueItem(currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex) },
+                                            onClick = {
+                                                val targetIdx = currentUpcomingRows.firstOrNull { it.stableKey == stableKey }?.queueIndex
+                                                    ?: currentRow.queueIndex
+                                                player.seekToQueueItem(targetIdx)
+                                            },
                                             onLongClick = {
                                                 queueRowHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                                                menuIndex = currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex
+                                                menuIndex = currentUpcomingRows.firstOrNull { it.stableKey == stableKey }?.queueIndex
+                                                    ?: currentRow.queueIndex
                                             },
                                         ),
                                 ) {
@@ -1000,11 +926,11 @@ internal fun QueuePanel(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "${index + 1}",
+                                        "${displayIndex + 1}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isCurrent) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (displayIndex == 0) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
                                         textAlign = TextAlign.Center,
                                         modifier = Modifier.width(30.dp),
                                     )
@@ -1015,21 +941,23 @@ internal fun QueuePanel(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontWeight = FontWeight.SemiBold,
                                             modifier = Modifier.scrollMarquee(),
                                         )
                                         Text(
                                             item.artist,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.76f)
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.scrollMarquee(),
                                         )
                                     }
                                     IconButton(
-                                        onClick = { menuIndex = currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex },
+                                        onClick = {
+                                            menuIndex = currentUpcomingRows.firstOrNull { it.stableKey == stableKey }?.queueIndex
+                                                ?: currentRow.queueIndex
+                                        },
                                         modifier = Modifier.size(36.dp)
                                     ) {
                                         Icon(
@@ -1362,7 +1290,7 @@ internal fun QueuePanel(
                     onClick = {
                         showQueueOptionsSheet = false
                         userScrollHoldUntil = 0L
-                        scope.launch { listState.animateScrollToItem(state.currentIndex.coerceAtLeast(0)) }
+                        scope.launch { listState.animateScrollToItem(0) }
                     },
                     enabled = state.currentIndex in state.queue.indices,
                     shape = RoundedCornerShape(16.dp),

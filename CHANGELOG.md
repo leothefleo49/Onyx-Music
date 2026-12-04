@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.4.11] - 2026-12-04
+
+### 🎛️ Queue & Now Playing Polish
+* **Queue now shows strictly "Up next" in actual playback order** (`QueuePanel`, `MusicPlayer`, `MusicPlayerState`): replaced the raw original-playlist dump (and duplicate shuffle strip) with a single clean Up Next list showing only upcoming tracks in the exact order they will actually play (shuffle, Play Next, and Repeat aware). Added `moveInPlayOrder` + `playOrderVersion` so drag-to-reorder directly controls upcoming playback order even while shuffled, and fixed `peekUpcomingIndices` when Repeat One is active.
+* **Hidden album title when Queue is open** (`FullPlayer`): the centered album title in the top player bar is now hidden while viewing Queue so the Up Next header stays uncluttered.
+
+### ⬇️ Hideable Floating Download Indicator
+* **Made the floating download circle hideable** (`DraggableDownloadOverlay`, `PlayerHost`): added a one-tap `X` close badge on the top-left of the floating download bubble plus a bottom drag-to-hide drop zone so you can tuck the download circle away anytime while downloads keep running uninterrupted in the background (re-enabling automatically for future download batches).
+
+### 🎵 Fixed Home Song Tap Switching to Another Song
+* **Fixed clicking a song on Home jumping to a different radio track** (`MusicPlayer`): deferred `startRadioQueue` until after the clicked song has finished resolving and started preparing in `startResolvedQueuePlayback`, ignored stale `STATE_ENDED` events from a previously finished queue while a new song is loading, and guarded `startRadioQueue` / `extendRadioQueueIfNeeded` / `appendMissingDiscoverTracks` with `shouldAutoResumeAppendedQueue` so background radio/discover refills can never cancel or skip the song you just tapped.
+
+### ✅ Verification
+* Added `V1411RegressionTest` covering Up Next queue ordering (shuffled & linear), shuffle-aware `reorderPlayOrder`, and `shouldAutoResumeAppendedQueue` race guards.
+
 ## [1.4.10] - 2026-12-04
 
 ### 💥 Crash, OOM Memory Leak & Background Sync Storm Fixes (From Device Logs)

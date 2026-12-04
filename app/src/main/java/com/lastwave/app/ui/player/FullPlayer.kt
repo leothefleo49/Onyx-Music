@@ -1215,25 +1215,27 @@ internal fun FullPlayer(
                             val headerText = when (currentTab) {
                                 FullPlayerTab.NOW_PLAYING -> albumOrSource
                                 FullPlayerTab.LYRICS -> "${track.title} • ${track.artist}"
-                                FullPlayerTab.QUEUE -> albumOrSource
+                                FullPlayerTab.QUEUE -> ""
                             }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = symmetricHeaderInset),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = headerText,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (isThemeLight) Color(0xFF222226) else Color.White.copy(alpha = 0.94f),
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.scrollMarquee(enabled = windowActive),
-                                )
+                            if (headerText.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = symmetricHeaderInset),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = headerText,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isThemeLight) Color(0xFF222226) else Color.White.copy(alpha = 0.94f),
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.scrollMarquee(enabled = windowActive),
+                                    )
+                                }
                             }
                             Row(
                                 modifier = Modifier.align(Alignment.CenterEnd),

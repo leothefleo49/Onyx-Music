@@ -1289,6 +1289,10 @@ class MusicPlayer @Inject constructor(
             // lossless-first advance; the call is debounced and a no-op
             // when ExoPlayer already moved on.
             if (playbackState == Player.STATE_ENDED) {
+                if (playRequest?.isActive == true) {
+                    refresh(live)
+                    return
+                }
                 checkpointPodcastProgress(completed = true)
                 if (live.repeatMode == Player.REPEAT_MODE_ONE || _state.value.repeatMode == Player.REPEAT_MODE_ONE) {
                     onMain {
@@ -3227,11 +3231,8 @@ class MusicPlayer @Inject constructor(
             sourceLabel = sourceLabel,
             endlessDiscover = false,
             playWhenReady = playWhenReady,
+            radioSeedAfterPrepare = if (radioAllowed) track else null,
         )
-        if (radioAllowed) {
-            _state.update { it.copy(isEndlessQueue = true) }
-            startRadioQueue(track)
-        }
     }
 
     fun playQueue(
@@ -3456,6 +3457,7 @@ class MusicPlayer @Inject constructor(
         playWhenReady: Boolean = true,
         savedShuffleOrder: List<Int> = emptyList(),
         forceYouTube: Boolean = false,
+        radioSeedAfterPrepare: PlayableTrack? = null,
     ) {
         if (playWhenReady && shouldBlockPlayForZeroVolume()) return
         if (playWhenReady) zeroVolumePlaybackObserver.onManualAction()
@@ -3617,6 +3619,10 @@ class MusicPlayer @Inject constructor(
                         preloadNextQueueItem(selectedIndex)
                         scheduleDeferredRecommendations()
                     }
+                    if (radioSeedAfterPrepare != null && radioQueueActive && generation == playRequestGeneration.get()) {
+                        _state.update { it.copy(isEndlessQueue = true) }
+                        startRadioQueue(playbackTrack)
+                    }
                 }
             } catch (error: Throwable) {
                 if (error is CancellationException &&
@@ -3721,6 +3727,10 @@ class MusicPlayer @Inject constructor(
                             )
                             scheduleDeferredRecommendations()
                             preloadNextQueueItem(selectedIndex)
+                            if (radioSeedAfterPrepare != null && radioQueueActive && generation == playRequestGeneration.get()) {
+                                _state.update { it.copy(isEndlessQueue = true) }
+                                startRadioQueue(fallbackTrack)
+                            }
                         }
                         return@launch
                     }
@@ -3820,6 +3830,7 @@ class MusicPlayer @Inject constructor(
         // pin it directly after the current track so it truly plays next.
         placeInsertedIndexInShuffleOrder(index, last = false)
         refresh(player)
+        bumpPlayOrderVersion()
         enrichUpcomingQueue(currentIndex.coerceAtLeast(0))
         val nextIndex = if (player.shuffleModeEnabled) player.nextMediaItemIndex else (currentIndex + 1)
         if (nextIndex != C.INDEX_UNSET && nextIndex in 0 until player.mediaItemCount) {
@@ -3848,6 +3859,7 @@ class MusicPlayer @Inject constructor(
             // spot; pin it at the end of the actual play order.
             placeInsertedIndexInShuffleOrder(player.mediaItemCount - 1, last = true)
             refresh(player)
+            bumpPlayOrderVersion()
             val currentIndex = player.currentMediaItemIndex
             enrichUpcomingQueue(currentIndex.coerceAtLeast(0))
             val nextIndex = if (player.shuffleModeEnabled) player.nextMediaItemIndex else currentIndex + 1
@@ -4947,27 +4959,39 @@ class MusicPlayer @Inject constructor(
      * queue order when the engine isn't initialized yet.
      */
     fun peekUpcomingIndices(limit: Int = 3): List<Int> {
-        val safeLimit = limit.coerceIn(1, 500)
+        val safeLimit = limit.coerceIn(1, 2_000)
         if (playerDelegate.isInitialized() && !player.currentTimeline.isEmpty) {
+            val current = player.currentMediaItemIndex
+            val walkRepeat = if (player.repeatMode == Player.REPEAT_MODE_ONE) {
+                Player.REPEAT_MODE_OFF
+            } else {
+                player.repeatMode
+            }
             val out = mutableListOf<Int>()
+            val visited = HashSet<Int>()
+            if (current >= 0) visited.add(current)
             var next = player.currentTimeline.getNextWindowIndex(
-                player.currentMediaItemIndex, player.repeatMode, player.shuffleModeEnabled,
+                current, walkRepeat, player.shuffleModeEnabled,
             )
             var guard = 0
             while (next != C.INDEX_UNSET && out.size < safeLimit && guard++ < player.mediaItemCount + 2) {
-                if (next == player.currentMediaItemIndex) break
+                if (!visited.add(next)) break
                 if (next in 0 until player.mediaItemCount &&
                     player.getMediaItemAt(next).mediaId !in unavailableMediaIds
                 ) {
                     out.add(next)
                 }
-                next = player.currentTimeline.getNextWindowIndex(next, player.repeatMode, player.shuffleModeEnabled)
+                next = player.currentTimeline.getNextWindowIndex(next, walkRepeat, player.shuffleModeEnabled)
             }
             return out
         }
         val snapshot = _state.value
         if (snapshot.queue.isEmpty() || snapshot.currentIndex !in snapshot.queue.indices) return emptyList()
         return ((snapshot.currentIndex + 1) until minOf(snapshot.currentIndex + 1 + safeLimit, snapshot.queue.size)).toList()
+    }
+
+    private fun bumpPlayOrderVersion() {
+        _state.update { it.copy(playOrderVersion = it.playOrderVersion + 1L) }
     }
 
     /** The live play order: shuffle order when shuffling, list order otherwise. */
@@ -4999,7 +5023,7 @@ class MusicPlayer @Inject constructor(
         }
         player.shuffleModeEnabled = enabled
         preloadNextQueueItem(player.currentMediaItemIndex)
-        _state.update { it.copy(shuffleEnabled = enabled) }
+        _state.update { it.copy(shuffleEnabled = enabled, playOrderVersion = it.playOrderVersion + 1L) }
         persistPlaybackSession()
     }
 
@@ -5327,6 +5351,30 @@ class MusicPlayer @Inject constructor(
         }
         if (fromIndex in 0 until player.mediaItemCount && toIndex in 0 until player.mediaItemCount) {
             player.moveMediaItem(fromIndex, toIndex)
+            bumpPlayOrderVersion()
+        }
+    }
+
+    /**
+     * Reorders two items by their real queue indices according to the active play order:
+     * in linear mode moves the underlying media item; in shuffle mode updates ExoPlayer's
+     * ShuffleOrder so dragging in the Up Next list directly controls what plays next.
+     */
+    fun moveInPlayOrder(fromQueueIndex: Int, toQueueIndex: Int) = onMain {
+        if (fromQueueIndex == toQueueIndex) return@onMain
+        if (isCasting || !playerDelegate.isInitialized() || !player.shuffleModeEnabled) {
+            moveQueueItem(fromQueueIndex, toQueueIndex)
+            return@onMain
+        }
+        if (fromQueueIndex !in 0 until player.mediaItemCount || toQueueIndex !in 0 until player.mediaItemCount) {
+            return@onMain
+        }
+        val updatedOrder = reorderPlayOrder(currentPlayOrder(), fromQueueIndex, toQueueIndex)
+        if (updatedOrder.size == player.mediaItemCount) {
+            player.setShuffleOrder(DefaultShuffleOrder(updatedOrder.toIntArray(), Random.nextLong()))
+            preloadNextQueueItem(player.currentMediaItemIndex)
+            bumpPlayOrderVersion()
+            persistPlaybackSession()
         }
     }
     fun clearError() = _state.update { it.copy(error = null) }
@@ -5943,10 +5991,12 @@ class MusicPlayer @Inject constructor(
     /** Keeps a Discover-started queue supplied before its loaded tail is reached. */
     private fun extendDiscoverQueueIfNeeded(currentIndex: Int) {
         if (!discoverQueueActive || discoverQueueLoadJob?.isActive == true) return
+        val expectedGeneration = playRequestGeneration.get()
         discoverQueueLoadJob = applicationScope.launch {
             try {
                 val shouldLoad = withContext(Dispatchers.Main.immediate) {
-                    discoverQueueActive &&
+                    expectedGeneration == playRequestGeneration.get() &&
+                        discoverQueueActive &&
                         currentIndex >= 0 &&
                         player.mediaItemCount - currentIndex - 1 <= DISCOVER_QUEUE_REFILL_THRESHOLD
                 }
@@ -5957,16 +6007,24 @@ class MusicPlayer @Inject constructor(
                 }.onFailure { error ->
                     android.util.Log.d("MusicPlayer", "Discover queue refill failed", error)
                 }.getOrDefault(emptyList())
-                appendMissingDiscoverTracks(batch.map(GeneratedTrack::toPlayableTrack))
+                appendMissingDiscoverTracks(
+                    tracks = batch.map(GeneratedTrack::toPlayableTrack),
+                    expectedGeneration = expectedGeneration,
+                )
             } finally {
                 discoverQueueLoadJob = null
             }
         }
     }
 
-    private fun appendMissingDiscoverTracks(tracks: List<PlayableTrack>) {
+    private fun appendMissingDiscoverTracks(
+        tracks: List<PlayableTrack>,
+        expectedGeneration: Long? = null,
+    ) {
         if (tracks.isEmpty()) return
         onMain {
+            if (expectedGeneration != null && expectedGeneration != playRequestGeneration.get()) return@onMain
+            if (!discoverQueueActive || !playerDelegate.isInitialized()) return@onMain
             val known = (0 until player.mediaItemCount).map {
                 player.getMediaItemAt(it).toPlayableTrack().queueKey()
             }.toSet()
@@ -5975,7 +6033,15 @@ class MusicPlayer @Inject constructor(
                 val previousCount = player.mediaItemCount
                 appendToQueueEnd(fresh.map(PlayableTrack::toMediaItem))
                 refresh(player)
-                if (player.playbackState == Player.STATE_ENDED) {
+                val shouldAdvance = shouldAutoResumeAppendedQueue(
+                    playbackState = player.playbackState,
+                    resumePlaybackImmediately = false,
+                    playRequestActive = playRequest?.isActive == true,
+                    currentUriScheme = player.currentMediaItem?.localConfiguration?.uri?.scheme,
+                    currentPositionMs = runCatching { player.currentPosition }.getOrDefault(0L),
+                    currentDurationMs = player.duration,
+                )
+                if (shouldAdvance) {
                     val nextToPlay = previousCount.coerceIn(0, player.mediaItemCount - 1)
                     resolveAndPlayQueueItem(nextToPlay)
                 }
@@ -6240,7 +6306,15 @@ class MusicPlayer @Inject constructor(
                             _state.update { it.copy(isEndlessQueue = true) }
                             enrichUpcomingQueue(player.currentMediaItemIndex)
 
-                            if (player.playbackState == Player.STATE_ENDED || resumePlaybackImmediately) {
+                            val shouldAutoResume = shouldAutoResumeAppendedQueue(
+                                playbackState = player.playbackState,
+                                resumePlaybackImmediately = resumePlaybackImmediately,
+                                playRequestActive = playRequest?.isActive == true,
+                                currentUriScheme = player.currentMediaItem?.localConfiguration?.uri?.scheme,
+                                currentPositionMs = runCatching { player.currentPosition }.getOrDefault(0L),
+                                currentDurationMs = player.duration,
+                            )
+                            if (shouldAutoResume) {
                                 val nextToPlay = previousCount.coerceIn(0, player.mediaItemCount - 1)
                                 android.util.Log.i("MusicPlayer", "Queue expired/started: auto-resuming endless playback at index $nextToPlay")
                                 resolveAndPlayQueueItem(nextToPlay)
@@ -6387,7 +6461,15 @@ class MusicPlayer @Inject constructor(
                         _state.update { it.copy(isEndlessQueue = true) }
                         enrichUpcomingQueue(player.currentMediaItemIndex)
 
-                        if (player.playbackState == Player.STATE_ENDED) {
+                        val shouldAutoResume = shouldAutoResumeAppendedQueue(
+                            playbackState = player.playbackState,
+                            resumePlaybackImmediately = false,
+                            playRequestActive = playRequest?.isActive == true,
+                            currentUriScheme = player.currentMediaItem?.localConfiguration?.uri?.scheme,
+                            currentPositionMs = runCatching { player.currentPosition }.getOrDefault(0L),
+                            currentDurationMs = player.duration,
+                        )
+                        if (shouldAutoResume) {
                             val nextToPlay = previousCount.coerceIn(0, player.mediaItemCount - 1)
                             android.util.Log.i("MusicPlayer", "End of queue reached: auto-resuming infinite playback at index $nextToPlay")
                             resolveAndPlayQueueItem(nextToPlay)
@@ -11749,6 +11831,40 @@ class MusicPlayer @Inject constructor(
                 add(safeCurrent)
                 addAll(unplayed)
                 addAll(played)
+            }
+        }
+
+        /**
+         * Decides whether an asynchronously appended radio/discover batch may auto-advance
+         * playback onto the first newly appended track. Never steals playback from a song
+         * the user just clicked that is still resolving or freshly queued at 0 ms!
+         */
+        internal fun shouldAutoResumeAppendedQueue(
+            playbackState: Int,
+            resumePlaybackImmediately: Boolean,
+            playRequestActive: Boolean,
+            currentUriScheme: String?,
+            currentPositionMs: Long,
+            currentDurationMs: Long,
+        ): Boolean {
+            if (playRequestActive || currentUriScheme == "lastwave") return false
+            if (resumePlaybackImmediately) return true
+            if (playbackState != Player.STATE_ENDED) return false
+            if (currentPositionMs < 2_000L && currentDurationMs > 5_000L) return false
+            return true
+        }
+
+        internal fun reorderPlayOrder(
+            order: List<Int>,
+            fromQueueIndex: Int,
+            toQueueIndex: Int,
+        ): List<Int> {
+            val fromSlot = order.indexOf(fromQueueIndex)
+            val toSlot = order.indexOf(toQueueIndex)
+            if (fromSlot < 0 || toSlot < 0 || fromSlot == toSlot) return order
+            return order.toMutableList().apply {
+                val moved = removeAt(fromSlot)
+                add(toSlot, moved)
             }
         }
 

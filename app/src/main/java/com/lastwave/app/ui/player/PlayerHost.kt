@@ -824,12 +824,24 @@ fun PlayerHost(
                     onClose = viewModel.player::stopAndClear,
                 )
             }
-            if (activeDownloads.isNotEmpty() && !expanded) {
+            var downloadOverlayHidden by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(activeDownloads.isEmpty()) {
+                if (activeDownloads.isEmpty()) downloadOverlayHidden = false
+            }
+            if (activeDownloads.isNotEmpty() && !expanded && !downloadOverlayHidden) {
                 val latestProgress = activeDownloads.firstOrNull()?.progressPercent ?: 0
                 com.lastwave.app.ui.download.DraggableDownloadOverlay(
                     activeDownloadsCount = activeDownloads.size,
                     latestProgressPercent = latestProgress,
                     onOpenDownloads = { viewModel.navigateToDownloads() },
+                    onHide = {
+                        downloadOverlayHidden = true
+                        android.widget.Toast.makeText(
+                            context.applicationContext,
+                            "Download bubble hidden • Downloads continue in background",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    },
                 )
             }
             if ((playerLayerShown || playerMounted) && state.current != null) {

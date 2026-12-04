@@ -227,6 +227,8 @@ data class MusicPlayerState(
     val qualitySwitch: QualitySwitch? = null,
     val appVolume: Float = 1f,
     val isCasting: Boolean = false,
+    /** Incremented whenever the active play order changes (reshuffle, play-next, drag-reorder). */
+    val playOrderVersion: Long = 0L,
 )
 
 
@@ -288,6 +290,7 @@ internal fun MusicPlayerState.withSubsystemStateFrom(live: MusicPlayerState): Mu
         isJamActive = live.isJamActive,
         appVolume = live.appVolume,
         isCasting = live.isCasting,
+        playOrderVersion = live.playOrderVersion,
     )
 
 /** The small, frequently changing state consumed only by progress UI. */
