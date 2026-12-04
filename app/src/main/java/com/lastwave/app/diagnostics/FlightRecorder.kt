@@ -79,7 +79,7 @@ object FlightRecorder {
 
     private const val MAX_MEMORY_EVENTS = 2_000
     private const val MAX_FILE_BYTES = 1_024 * 1_024L
-    private const val MAX_ROTATED_FILES = 4
+    private const val MAX_ROTATED_FILES = 20
     private const val DIR_PATH = "diagnostics/flight"
 
     private val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }

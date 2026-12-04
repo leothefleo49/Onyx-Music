@@ -622,7 +622,7 @@ fun SettingsScreen(
         val searching = isSearchBarVisible || searchQuery.isNotBlank()
         val activeBusyBanner = state.busyMessage
             ?: if (updateInfo.isInstalling) updateInfo.installMessage ?: "Updating Onyx Music…"
-            else if (updateInfo.isChecking) "Checking GitHub releases…"
+            else if (updateInfo.isChecking) "Update initializing…"
             else null
         val listTopInset = if (searching || activeBusyBanner != null) 0.dp else headerInset
         Column(Modifier.fillMaxSize().padding(top = headerInset - listTopInset)) {
@@ -2915,7 +2915,7 @@ fun SettingsScreen(
                                     else -> "Check for Updates"
                                 },
                                 subtitle = when {
-                                    updateInfo.isChecking -> "Checking GitHub releases…"
+                                    updateInfo.isChecking -> "Update initializing…"
                                     updateInfo.isStagedReady -> "Downloaded & ready • tap to initiate Android authentication and install v${updateInfo.latestVersion}"
                                     updateInfo.isUpdateAvailable -> {
                                         val fileName = updateInfo.downloadFileName

@@ -12,17 +12,18 @@ import java.io.File
  */
 object Retention {
 
-    /** Distinct crashes retained, newest first. */
-    const val KEEP_CRASHES = 10
+    /** Distinct crashes retained, newest first. Raised so history survives
+     *  until the user explicitly clears it. */
+    const val KEEP_CRASHES = 200
 
     /** Rotated operational log files retained, including the active one. */
-    const val KEEP_LOG_FILES = 5
+    const val KEEP_LOG_FILES = 50
 
     /** Size at which the active log rotates. */
-    const val MAX_LOG_BYTES = 256L * 1024
+    const val MAX_LOG_BYTES = 1024L * 1024
 
     /** Startup launches retained in the trail. */
-    const val KEEP_LAUNCHES = 10
+    const val KEEP_LAUNCHES = 200
 
     /** Operational log entries captured as the lead-up inside a crash report. */
     const val CRASH_LEAD_UP_LINES = 40

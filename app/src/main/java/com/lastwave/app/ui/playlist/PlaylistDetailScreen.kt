@@ -23,6 +23,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.scrollBy
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +48,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -58,6 +63,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragHandle
@@ -66,6 +72,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Search
@@ -268,8 +275,13 @@ fun PlaylistDetailScreen(
 
     val isThisPlaylistPlaying = playbackState.isPlaying &&
         playbackState.sourceLabel == playlist.title
+    // Active = this playlist is the loaded queue, even while paused. Shuffle
+    // and Play must act on it then instead of starting a brand-new queue.
+    val isThisPlaylistActive = playbackState.sourceLabel == playlist.title
 
     var coverEditorOpen by remember { mutableStateOf(false) }
+    var shuffleRequested by remember(playlistId) { mutableStateOf(false) }
+    var coverSelection by remember(playlistId) { mutableStateOf<List<String>>(emptyList()) }
     var coverPickerPending by remember { mutableStateOf(false) }
     val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -460,46 +472,40 @@ fun PlaylistDetailScreen(
 
                     Spacer(Modifier.height(18.dp))
 
-                    // Hero Action Buttons (Shuffle • Big Play Pill)
+                    // Hero Action Buttons (Shuffle • Play • Download • Bookmark)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // Circular Shuffle Button
+                        // Shuffle is a pure toggle (Spotify-style). It never starts
+                        // playback; the Play pill honors the selected mode.
+                        val shuffleOn = if (isThisPlaylistActive) playbackState.shuffleEnabled else shuffleRequested
                         FilledTonalIconButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                if (isThisPlaylistPlaying) {
+                                if (isThisPlaylistActive) {
                                     musicPlayer.toggleShuffle()
-                                } else if (displayTracks.isNotEmpty()) {
-                                    viewModel.markPlaylistPlayed(playlist)
-                                    val playableTracks = displayTracks.map(GeneratedTrack::toPlayableTrack)
-                                    val randomIndex = playableTracks.indices.random()
-                                    musicPlayer.playQueue(
-                                        playableTracks,
-                                        startIndex = randomIndex,
-                                        sourceLabel = currentSourceLabel,
-                                        startShuffled = true,
-                                    )
+                                } else {
+                                    shuffleRequested = !shuffleRequested
                                 }
                             },
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = if (isThisPlaylistPlaying && playbackState.shuffleEnabled) {
+                                containerColor = if (shuffleOn) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
                                     MaterialTheme.colorScheme.secondaryContainer
                                 },
-                                contentColor = if (isThisPlaylistPlaying && playbackState.shuffleEnabled) {
+                                contentColor = if (shuffleOn) {
                                     MaterialTheme.colorScheme.onPrimary
                                 } else {
                                     MaterialTheme.colorScheme.onSecondaryContainer
                                 },
                             ),
-                            modifier = Modifier.size(50.dp),
+                            modifier = Modifier.size(46.dp),
                         ) {
-                            Icon(Icons.Filled.Shuffle, contentDescription = stringResource(com.lastwave.app.R.string.pd_shuffle_cd), modifier = Modifier.size(22.dp))
+                            Icon(Icons.Filled.Shuffle, contentDescription = stringResource(com.lastwave.app.R.string.pd_shuffle_cd), modifier = Modifier.size(20.dp))
                         }
                         // Prominent Center Play / Playing Pill Button with Spring Physics
                         val playInteractionSource = remember { MutableInteractionSource() }
@@ -513,12 +519,15 @@ fun PlaylistDetailScreen(
                         Button(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                if (displayTracks.isNotEmpty()) {
+                                if (isThisPlaylistActive) {
+                                    musicPlayer.togglePlayPause()
+                                } else if (displayTracks.isNotEmpty()) {
                                     viewModel.markPlaylistPlayed(playlist)
                                     musicPlayer.playQueue(
                                         displayTracks.map(GeneratedTrack::toPlayableTrack),
                                         startIndex = 0,
                                         sourceLabel = currentSourceLabel,
+                                        startShuffled = shuffleRequested,
                                     )
                                 }
                             },
@@ -531,7 +540,7 @@ fun PlaylistDetailScreen(
                             elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp, pressedElevation = 8.dp),
                             modifier = Modifier
                                 .height(50.dp)
-                                .padding(horizontal = 4.dp)
+                                .padding(horizontal = 2.dp)
                                 .graphicsLayer {
                                     scaleX = playScale
                                     scaleY = playScale
@@ -542,32 +551,49 @@ fun PlaylistDetailScreen(
                                 contentDescription = null,
                                 modifier = Modifier.size(26.dp),
                             )
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 if (isThisPlaylistPlaying) stringResource(com.lastwave.app.R.string.pd_playing) else stringResource(com.lastwave.app.R.string.pd_play),
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
                         }
-                        // Locate current song
+                        // Download the whole playlist without digging into the menu.
                         FilledTonalIconButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                val playingTrack = playbackState.current
-                                if (playingTrack != null && isThisPlaylistPlaying) {
-                                    val index = displayTracks.indexOfFirst { it.name.equals(playingTrack.title, ignoreCase = true) && it.artist.equals(playingTrack.artist, ignoreCase = true) }
-                                    if (index >= 0) {
-                                        dragScope.launch { listState.animateScrollToItem(index + 1) } // +1 for the hero section
-                                    }
+                                viewModel.downloadPlaylist(playlistId)
+                            },
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            ),
+                            modifier = Modifier.size(46.dp),
+                        ) {
+                            Icon(Icons.Filled.Download, contentDescription = stringResource(com.lastwave.app.R.string.pl_download_all), modifier = Modifier.size(20.dp))
+                        }
+                        // Library bookmark: add a connected playlist, or remove a
+                        // local one (the existing confirm dialog asks first).
+                        FilledTonalIconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                if (playlist.isYouTubeOnly) {
+                                    viewModel.makeLocal(playlistId)
+                                } else {
+                                    viewModel.requestDelete(playlistId)
                                 }
                             },
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             ),
-                            modifier = Modifier.size(50.dp),
+                            modifier = Modifier.size(46.dp),
                         ) {
-                            Icon(Icons.Rounded.MyLocation, contentDescription = stringResource(com.lastwave.app.R.string.pd_locate_cd), modifier = Modifier.size(22.dp))
+                            Icon(
+                                if (playlist.isYouTubeOnly) Icons.Filled.BookmarkAdd else Icons.Filled.Bookmark,
+                                contentDescription = "Library bookmark",
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
                     }
 
@@ -1163,6 +1189,7 @@ fun PlaylistDetailScreen(
                                     text = { Text(stringResource(com.lastwave.app.R.string.pd_change_cover)) },
                                     leadingIcon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
                                     onClick = {
+                                        coverSelection = emptyList()
                                         coverEditorOpen = true
                                         overflowMenuOpen = false
                                     },
@@ -1286,7 +1313,7 @@ fun PlaylistDetailScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     PlaylistCover(playlist = playlist, modifier = Modifier.size(140.dp), cornerRadius = 26.dp)
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                     Text(
                         if (playlist.customCoverUri.isNullOrBlank()) {
                             stringResource(com.lastwave.app.R.string.pl_cover_auto_desc)
@@ -1297,17 +1324,90 @@ fun PlaylistDetailScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )
+                    val coverArtCandidates = remember(playlist.id, playlist.tracks) {
+                        playlist.tracks.mapNotNull { it.artworkUrl?.takeIf(String::isNotBlank) }
+                            .distinct()
+                            .take(24)
+                    }
+                    if (coverArtCandidates.isNotEmpty()) {
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "Tap song art to build a cover — choose 1, or 2–4 for a collage.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(4),
+                            modifier = Modifier.fillMaxWidth().height(180.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            gridItems(coverArtCandidates, key = { it }) { url ->
+                                val selected = url in coverSelection
+                                Box(
+                                    modifier = Modifier
+                                        .aspectRatio(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            coverSelection = if (selected) {
+                                                coverSelection - url
+                                            } else {
+                                                (coverSelection + url).takeLast(4)
+                                            }
+                                        },
+                                ) {
+                                    ArtworkImage(
+                                        name = "",
+                                        artist = "",
+                                        embeddedUrl = url,
+                                        fallbackIcon = Icons.Filled.MusicNote,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    if (selected) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxSize()
+                                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        coverPickerPending = true
-                        coverEditorOpen = false
-                        coverPicker.launch(arrayOf("image/*"))
-                    },
-                ) {
-                    Text(if (playlist.customCoverUri.isNullOrBlank()) stringResource(com.lastwave.app.R.string.pl_choose_image) else stringResource(com.lastwave.app.R.string.pl_change_image))
+                Row {
+                    if (coverSelection.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                val uri = if (coverSelection.size == 1) {
+                                    coverSelection.first()
+                                } else {
+                                    "collage:" + coverSelection.joinToString("|")
+                                }
+                                viewModel.setCustomCover(playlistId, uri)
+                                coverSelection = emptyList()
+                                coverEditorOpen = false
+                            },
+                        ) {
+                            Text(if (coverSelection.size == 1) "Use this art" else "Use collage (${coverSelection.size})")
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            coverPickerPending = true
+                            coverEditorOpen = false
+                            coverPicker.launch(arrayOf("image/*"))
+                        },
+                    ) {
+                        Text(if (playlist.customCoverUri.isNullOrBlank()) stringResource(com.lastwave.app.R.string.pl_choose_image) else stringResource(com.lastwave.app.R.string.pl_change_image))
+                    }
                 }
             },
             dismissButton = {

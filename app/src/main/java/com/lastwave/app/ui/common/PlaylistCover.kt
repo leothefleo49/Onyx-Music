@@ -2,6 +2,8 @@ package com.lastwave.app.ui.common
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,6 +48,17 @@ fun PlaylistCover(
         }
     }
     val effectiveCover = directCover?.takeIf(String::isNotBlank) ?: lastValidCover
+    // A "collage:" custom cover stores 2–4 artwork URLs joined by "|", so the
+    // user can build a Spotify-style mosaic straight from the playlist's own
+    // song art without generating a bitmap.
+    val collageUrls = remember(effectiveCover) {
+        effectiveCover?.takeIf { it.startsWith("collage:") }
+            ?.removePrefix("collage:")
+            ?.split("|")
+            ?.filter { it.isNotBlank() }
+            ?.take(4)
+            .orEmpty()
+    }
     var customCoverFailed by remember(effectiveCover) { mutableStateOf(false) }
 
     val automaticTrack = remember(playlist.tracks) {
@@ -64,7 +77,20 @@ fun PlaylistCover(
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (!effectiveCover.isNullOrBlank() && (!customCoverFailed || lastSuccessfulPainter != null)) {
+        if (collageUrls.size >= 2) {
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.weight(1f)) {
+                    CollageCell(collageUrls.getOrNull(0), Modifier.weight(1f))
+                    CollageCell(collageUrls.getOrNull(1), Modifier.weight(1f))
+                }
+                if (collageUrls.size > 2) {
+                    Row(Modifier.weight(1f)) {
+                        CollageCell(collageUrls.getOrNull(2), Modifier.weight(1f))
+                        CollageCell(collageUrls.getOrNull(3), Modifier.weight(1f))
+                    }
+                }
+            }
+        } else if (!effectiveCover.isNullOrBlank() && (!customCoverFailed || lastSuccessfulPainter != null)) {
             val imageRequest = remember(effectiveCover, context) {
                 ImageRequest.Builder(context)
                     .data(effectiveCover)
@@ -91,5 +117,26 @@ fun PlaylistCover(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+@Composable
+private fun CollageCell(url: String?, modifier: Modifier = Modifier) {
+    if (url.isNullOrBlank()) {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        )
+    } else {
+        val context = LocalContext.current
+        AsyncImage(
+            model = remember(url, context) {
+                ImageRequest.Builder(context).data(url).size(240).crossfade(false).build()
+            },
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier.fillMaxSize(),
+        )
     }
 }

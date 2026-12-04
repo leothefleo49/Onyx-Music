@@ -117,6 +117,9 @@ class TrackDownloadManager @Inject constructor(
 ) {
     companion object {
         const val CHANNEL_ID = "lastwave_downloads"
+        /** One shared notification for the whole download queue: the user asked
+         *  for a single progress notification, not one per file. */
+        const val DOWNLOAD_NOTIFICATION_ID = 0x0D0D
         const val ACTION_CANCEL_DOWNLOAD = "com.lastwave.app.ACTION_CANCEL_DOWNLOAD"
         const val ACTION_RECONNECT_DOWNLOAD = "com.lastwave.app.ACTION_RECONNECT_DOWNLOAD"
         const val ACTION_VIEW_DOWNLOADS = "com.lastwave.app.ACTION_VIEW_DOWNLOADS"
@@ -585,7 +588,7 @@ class TrackDownloadManager @Inject constructor(
                     return
                 }
             }
-            val notifId = key.hashCode()
+            val notifId = DOWNLOAD_NOTIFICATION_ID
             updateProgress(DownloadProgress(key = key, title = title, artist = artist, progressPercent = 0))
             // Notifications are best-effort: a PendingIntent/Notification
             // failure must never escape the coroutine and kill the app.
