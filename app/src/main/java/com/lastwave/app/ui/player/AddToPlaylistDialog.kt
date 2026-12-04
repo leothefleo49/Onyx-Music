@@ -341,6 +341,21 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 
+internal data class PlaylistMembershipDiff<T>(
+    val toAdd: Set<T>,
+    val toRemove: Set<T>,
+) {
+    val hasChanges: Boolean get() = toAdd.isNotEmpty() || toRemove.isNotEmpty()
+}
+
+internal fun <T> computePlaylistMembershipDiff(
+    initialIds: Set<T>,
+    selectedIds: Set<T>,
+): PlaylistMembershipDiff<T> = PlaylistMembershipDiff(
+    toAdd = selectedIds - initialIds,
+    toRemove = initialIds - selectedIds,
+)
+
 @Composable
 internal fun AddToPlaylistDialogHost(
     viewModel: PlayerViewModel,
@@ -357,8 +372,8 @@ internal fun AddToPlaylistDialogHost(
             track = track,
             playlists = offlinePlaylists,
             onDismiss = onDismiss,
-            onAdd = { selectedIds ->
-                viewModel.addToOfflinePlaylists(selectedIds, track)
+            onApplyChanges = { toAdd, toRemove ->
+                viewModel.updateOfflinePlaylistMembership(toAdd, toRemove, track)
                 onDismiss()
             },
             onCreate = { name ->
@@ -369,6 +384,10 @@ internal fun AddToPlaylistDialogHost(
         return
     }
     val allPlaylists by viewModel.customPlaylists.collectAsStateWithLifecycle()
+    val likedTrackKeys by viewModel.likedTrackKeys.collectAsStateWithLifecycle()
+    val isTrackLiked = remember(track, likedTrackKeys) {
+        viewModel.isTrackLiked(track, likedTrackKeys)
+    }
     // An imported file can't live in a YouTube Music playlist (no videoId).
     val playlists = remember(allPlaylists, track) {
         if (track.isImportedLocalFile()) allPlaylists.filterNot { it.remotePlaylistId != null } else allPlaylists
@@ -376,7 +395,12 @@ internal fun AddToPlaylistDialogHost(
     AddToPlaylistDialog(
         track = track,
         playlists = playlists,
+        isTrackLiked = isTrackLiked,
         onDismiss = onDismiss,
+        onApplyChanges = { toAdd, toRemove ->
+            viewModel.updatePlaylistMembership(toAdd, toRemove, track)
+            onDismiss()
+        },
         onAdd = onAdd,
         onFindDuplicates = onFindDuplicates,
         onFindCachedDuplicates = onFindCachedDuplicates,
@@ -389,28 +413,51 @@ internal fun AddToPlaylistDialogHost(
 internal fun AddToPlaylistDialog(
     track: PlayableTrack,
     playlists: List<SavedPlaylist>,
+    isTrackLiked: Boolean = false,
     onDismiss: () -> Unit,
+    onApplyChanges: ((toAdd: Set<Long>, toRemove: Set<Long>) -> Unit)? = null,
     onAdd: (Set<Long>, Set<Long>) -> Unit,
     onFindDuplicates: suspend (Set<Long>) -> Set<Long>,
     onFindCachedDuplicates: suspend (Set<Long>) -> Set<Long>,
     onCreate: (String) -> Unit,
 ) {
     val sanitizedPlaylists = remember(playlists) { playlists.distinctBy { it.id } }
+    val trackKey = remember(track.title, track.artist) { track.toGeneratedTrack().key }
     var newPlaylistName by remember(track) { mutableStateOf("") }
-    var selectedPlaylistIds by remember(track) { mutableStateOf(emptySet<Long>()) }
+    var knownDuplicatePlaylistIds by remember(track) { mutableStateOf(emptySet<Long>()) }
+    val baseMemberPlaylistIds = remember(sanitizedPlaylists, trackKey, track.title, track.artist, isTrackLiked, knownDuplicatePlaylistIds) {
+        sanitizedPlaylists.filter { playlist ->
+            when {
+                playlist.mode == LIKED_SONGS_MODE -> isTrackLiked
+                playlist.id in knownDuplicatePlaylistIds -> true
+                else -> playlist.tracks.any {
+                    it.key == trackKey ||
+                        (it.name.equals(track.title, ignoreCase = true) && it.artist.equals(track.artist, ignoreCase = true))
+                }
+            }
+        }.mapTo(mutableSetOf(), SavedPlaylist::id)
+    }
+    var selectedPlaylistIds by remember(track) { mutableStateOf<Set<Long>>(baseMemberPlaylistIds) }
+    var userTouchedIds by remember(track) { mutableStateOf(emptySet<Long>()) }
     var duplicateConfirmation by remember(track) { mutableStateOf<Set<Long>?>(null) }
     var duplicatePlaylistIds by remember(track) { mutableStateOf(emptySet<Long>()) }
-    var knownDuplicatePlaylistIds by remember(track) { mutableStateOf(emptySet<Long>()) }
     var isCheckingDuplicates by remember(track) { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val trackKey = remember(track.title, track.artist) { track.toGeneratedTrack().key }
-    val selectedPlaylists = sanitizedPlaylists.filter { it.id in selectedPlaylistIds }
+    val membershipDiff = remember(baseMemberPlaylistIds, selectedPlaylistIds) {
+        computePlaylistMembershipDiff(baseMemberPlaylistIds, selectedPlaylistIds)
+    }
     val playlistListMaxHeight = (LocalConfiguration.current.screenHeightDp.dp - 360.dp)
         .coerceIn(180.dp, 410.dp)
 
-    LaunchedEffect(sanitizedPlaylists.map(SavedPlaylist::id)) {
-        selectedPlaylistIds = selectedPlaylistIds.intersect(sanitizedPlaylists.mapTo(mutableSetOf(), SavedPlaylist::id))
+    // Sync initial membership (including async cached-remote duplicate discoveries & live liked state)
+    // for any row the user hasn't manually toggled yet.
+    LaunchedEffect(sanitizedPlaylists.map(SavedPlaylist::id), baseMemberPlaylistIds) {
+        val validIds = sanitizedPlaylists.mapTo(mutableSetOf(), SavedPlaylist::id)
+        val preserved = selectedPlaylistIds.intersect(validIds)
+        val autoChecked = baseMemberPlaylistIds - userTouchedIds
+        val autoUnchecked = (preserved - baseMemberPlaylistIds) - userTouchedIds
+        selectedPlaylistIds = (preserved - autoUnchecked) + autoChecked
     }
 
     LaunchedEffect(trackKey, sanitizedPlaylists.map(SavedPlaylist::id)) {
@@ -422,35 +469,36 @@ internal fun AddToPlaylistDialog(
         }
     }
 
-    fun requestAdd(playlistIds: Set<Long>) {
-        if (playlistIds.isEmpty() || isCheckingDuplicates) return
-        val immediateDuplicates = playlistIds.filter { id ->
-            id in knownDuplicatePlaylistIds ||
-                sanitizedPlaylists.firstOrNull { it.id == id }?.tracks?.any {
-                    it.key == trackKey ||
-                        (it.name.equals(track.title, ignoreCase = true) && it.artist.equals(track.artist, ignoreCase = true))
-                } == true
-        }.toSet()
-        if (immediateDuplicates.isNotEmpty()) {
-            duplicatePlaylistIds = emptySet()
-            duplicateConfirmation = immediateDuplicates
+    fun requestSaveChanges() {
+        if (isCheckingDuplicates) return
+        val diff = computePlaylistMembershipDiff(baseMemberPlaylistIds, selectedPlaylistIds)
+        if (!diff.hasChanges) {
+            onDismiss()
+            return
+        }
+        if (onApplyChanges != null) {
+            onApplyChanges(diff.toAdd, diff.toRemove)
+            return
+        }
+        if (diff.toAdd.isEmpty()) {
+            onDismiss()
             return
         }
         scope.launch {
             runCatching {
                 isCheckingDuplicates = true
-                val duplicates = onFindDuplicates(playlistIds)
+                val duplicates = onFindDuplicates(diff.toAdd)
                 isCheckingDuplicates = false
-                knownDuplicatePlaylistIds = (knownDuplicatePlaylistIds - playlistIds) + duplicates
+                knownDuplicatePlaylistIds = (knownDuplicatePlaylistIds - diff.toAdd) + duplicates
                 if (duplicates.isEmpty()) {
-                    onAdd(playlistIds, emptySet())
+                    onAdd(diff.toAdd, emptySet())
                 } else {
                     duplicatePlaylistIds = emptySet()
                     duplicateConfirmation = duplicates
                 }
             }.onFailure {
                 isCheckingDuplicates = false
-                onAdd(playlistIds, emptySet())
+                onAdd(diff.toAdd, emptySet())
             }
         }
     }
@@ -620,8 +668,9 @@ internal fun AddToPlaylistDialog(
                             if (existingPlaylist == null) {
                                 onCreate(cleanName)
                             } else {
-                                selectedPlaylistIds = setOf(existingPlaylist.id)
-                                requestAdd(setOf(existingPlaylist.id))
+                                userTouchedIds = userTouchedIds + existingPlaylist.id
+                                selectedPlaylistIds = selectedPlaylistIds + existingPlaylist.id
+                                requestSaveChanges()
                             }
                             showCreateDialog = false
                         },
@@ -720,11 +769,6 @@ internal fun AddToPlaylistDialog(
                             else -> GroupPosition.MIDDLE
                         }
                         val selected = playlist.id in selectedPlaylistIds
-                        val alreadyAdded = playlist.id in knownDuplicatePlaylistIds ||
-                            playlist.tracks.any {
-                                it.key == trackKey ||
-                                    (it.name.equals(track.title, ignoreCase = true) && it.artist.equals(track.artist, ignoreCase = true))
-                            }
                         val trackCount = playlist.remoteTrackCount
                             ?: playlist.tracks.size.takeIf { playlist.remotePlaylistId == null }
                         val countLabel = when (trackCount) {
@@ -743,6 +787,7 @@ internal fun AddToPlaylistDialog(
                         )
                         Surface(
                             onClick = {
+                                userTouchedIds = userTouchedIds + playlist.id
                                 selectedPlaylistIds = if (selected) {
                                     selectedPlaylistIds - playlist.id
                                 } else {
@@ -780,13 +825,10 @@ internal fun AddToPlaylistDialog(
                                     Text(
                                         when {
                                             isCheckingDuplicates && selected -> "$sourcePrefix$countLabel \u2022 Checking contents..."
-                                            alreadyAdded -> "$sourcePrefix$countLabel \u2022 Already added"
                                             else -> "$sourcePrefix$countLabel"
                                         },
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = if (alreadyAdded) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else if (isSpotifyPl) {
+                                        color = if (isSpotifyPl) {
                                             androidx.compose.ui.graphics.Color(0xFF1DB954)
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -810,8 +852,8 @@ internal fun AddToPlaylistDialog(
                 TextButton(onClick = onDismiss) { Text(stringResource(com.lastwave.app.R.string.common_cancel)) }
                 Spacer(Modifier.width(8.dp))
                 Button(
-                    onClick = { requestAdd(selectedPlaylistIds) },
-                    enabled = selectedPlaylistIds.isNotEmpty() && !isCheckingDuplicates,
+                    onClick = { requestSaveChanges() },
+                    enabled = membershipDiff.hasChanges && !isCheckingDuplicates,
                 ) {
                     if (isCheckingDuplicates) {
                         ExpressiveInlineLoadingIndicator(
@@ -825,9 +867,11 @@ internal fun AddToPlaylistDialog(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         when {
-                            selectedPlaylistIds.isEmpty() -> "Add"
                             isCheckingDuplicates -> "Checking"
-                            else -> "Add to ${selectedPlaylists.size}"
+                            membershipDiff.toAdd.isNotEmpty() && membershipDiff.toRemove.isNotEmpty() -> "Save changes"
+                            membershipDiff.toAdd.isNotEmpty() -> "Add to ${membershipDiff.toAdd.size}"
+                            membershipDiff.toRemove.isNotEmpty() -> "Remove from ${membershipDiff.toRemove.size}"
+                            else -> "Save"
                         },
                     )
                 }
@@ -842,16 +886,25 @@ private fun AddToOfflinePlaylistDialog(
     track: PlayableTrack,
     playlists: List<LocalOfflineRepository.OfflinePlaylist>,
     onDismiss: () -> Unit,
-    onAdd: (Set<String>) -> Unit,
+    onApplyChanges: (toAdd: Set<String>, toRemove: Set<String>) -> Unit,
     onCreate: (String) -> Unit,
 ) {
-    var selectedIds by remember(track) { mutableStateOf(emptySet<String>()) }
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var newName by remember(track) { mutableStateOf("") }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val trackUrlNorm = remember(track.playbackUrl) {
         track.playbackUrl?.let(LocalOfflineRepository.Companion::normalizeUrl)
     }
+    val initialIds = remember(playlists, trackUrlNorm) {
+        if (trackUrlNorm == null) emptySet()
+        else playlists.filter { p ->
+            p.trackUrls.any { LocalOfflineRepository.normalizeUrl(it) == trackUrlNorm }
+        }.mapTo(mutableSetOf(), LocalOfflineRepository.OfflinePlaylist::id)
+    }
+    var selectedIds by remember(track) { mutableStateOf<Set<String>>(initialIds) }
+    val diff = remember(initialIds, selectedIds) {
+        computePlaylistMembershipDiff(initialIds, selectedIds)
+    }
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var newName by remember(track) { mutableStateOf("") }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val playlistListMaxHeight = (LocalConfiguration.current.screenHeightDp.dp - 360.dp)
         .coerceIn(180.dp, 410.dp)
 
@@ -981,9 +1034,6 @@ private fun AddToOfflinePlaylistDialog(
                 ) {
                     itemsIndexed(playlists, key = { _, p -> p.id }) { _, playlist ->
                         val selected = playlist.id in selectedIds
-                        val alreadyAdded = trackUrlNorm != null && playlist.trackUrls.any {
-                            LocalOfflineRepository.normalizeUrl(it) == trackUrlNorm
-                        }
                         val rowColor by animateColorAsState(
                             targetValue = if (selected) {
                                 MaterialTheme.colorScheme.secondaryContainer
@@ -1029,9 +1079,9 @@ private fun AddToOfflinePlaylistDialog(
                                     val count = playlist.trackUrls.size
                                     val countText = if (count == 1) "1 track" else "$count tracks"
                                     Text(
-                                        if (alreadyAdded) "$countText • Already added" else countText,
+                                        countText,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = if (alreadyAdded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1051,12 +1101,19 @@ private fun AddToOfflinePlaylistDialog(
                 TextButton(onClick = onDismiss) { Text(stringResource(com.lastwave.app.R.string.common_cancel)) }
                 Spacer(Modifier.width(8.dp))
                 Button(
-                    onClick = { onAdd(selectedIds) },
-                    enabled = selectedIds.isNotEmpty(),
+                    onClick = { onApplyChanges(diff.toAdd, diff.toRemove) },
+                    enabled = diff.hasChanges,
                 ) {
                     Icon(Icons.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(19.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(if (selectedIds.isEmpty()) "Add" else "Add to ${selectedIds.size}")
+                    Text(
+                        when {
+                            diff.toAdd.isNotEmpty() && diff.toRemove.isNotEmpty() -> "Save changes"
+                            diff.toAdd.isNotEmpty() -> "Add to ${diff.toAdd.size}"
+                            diff.toRemove.isNotEmpty() -> "Remove from ${diff.toRemove.size}"
+                            else -> "Save"
+                        },
+                    )
                 }
             }
         }

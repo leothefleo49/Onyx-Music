@@ -1519,6 +1519,7 @@ internal fun FullPlayer(
                                     state = state,
                                     player = player,
                                     bottomPadding = tabBottomInset,
+                                    onBack = { onTabChange(FullPlayerTab.NOW_PLAYING) },
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .adaptiveContentWidth(maxWidth = if (isTabletLandscape) 960.dp else 720.dp)

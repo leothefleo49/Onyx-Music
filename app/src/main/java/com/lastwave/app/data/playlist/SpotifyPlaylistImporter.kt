@@ -284,8 +284,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                 remainingOffsets += nextOff
                 nextOff += pageSize
             }
-            val pageSem = Semaphore(4)
-            for (batch in remainingOffsets.chunked(4)) {
+            val pageConcurrency = if (remainingOffsets.size > 4) 2 else 4
+            val pageSem = Semaphore(pageConcurrency)
+            for (batch in remainingOffsets.chunked(pageConcurrency)) {
                 val batchResults = coroutineScope {
                     batch.map { off ->
                         async(Dispatchers.IO) {
@@ -311,6 +312,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                     }
                 }
                 if (!addedAny) break
+                if (remainingOffsets.size > 4) {
+                    kotlinx.coroutines.delay(100L)
+                }
                 if (onPageLoaded != null && rows.isNotEmpty()) {
                     onPageLoaded.invoke(buildResult(title, author, artworkUrl, rows.toList(), snapshotId))
                 }
@@ -954,7 +958,15 @@ class SpotifyPlaylistImporter @Inject constructor(
                 .get()
                 .build()
             val body = runCatching {
-                client.newCall(req).execute().use { resp -> if (resp.isSuccessful) resp.body?.string() else null }
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429) {
+                        val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 60L
+                        rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
+                        Log.w(TAG, "Web API playlist tracks rate-limited (HTTP 429) — backing off ${retryAfter}s")
+                        return@use null
+                    }
+                    if (resp.isSuccessful) resp.body?.string() else null
+                }
             }.getOrNull() ?: break
             val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: break
             val items = root["items"]?.jsonArray.orEmpty()

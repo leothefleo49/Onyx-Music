@@ -141,6 +141,78 @@ class FileExportHelper @Inject constructor(
         }
     }
 
+    /** Copies a local [sourceFile] to a SAF [uri] in 16 KB chunks (OOM-safe for large exports). */
+    suspend fun copyFileToUri(sourceFile: File, uri: Uri): Long = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        runCatching {
+            resolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        var totalBytes = 0L
+        var writeSucceeded = false
+        val pfd = runCatching {
+            resolver.openFileDescriptor(uri, "rwt")
+                ?: resolver.openFileDescriptor(uri, "wt")
+                ?: resolver.openFileDescriptor(uri, "w")
+        }.getOrNull()
+        if (pfd != null) {
+            try {
+                pfd.use { descriptor ->
+                    java.io.FileInputStream(sourceFile).use { fis ->
+                        java.io.FileOutputStream(descriptor.fileDescriptor).use { fos ->
+                            totalBytes = fis.copyTo(fos, bufferSize = 16 * 1024)
+                            fos.flush()
+                            runCatching { descriptor.fileDescriptor.sync() }
+                        }
+                    }
+                }
+                writeSucceeded = true
+            } catch (_: Exception) {
+                writeSucceeded = false
+            }
+        }
+        if (!writeSucceeded) {
+            val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
+                ?: runCatching { resolver.openOutputStream(uri, "w") }.getOrNull()
+                ?: resolver.openOutputStream(uri)
+                ?: throw IOException("Couldn't open output stream for $uri")
+            java.io.FileInputStream(sourceFile).use { fis ->
+                stream.use { output ->
+                    totalBytes = fis.copyTo(output, bufferSize = 16 * 1024)
+                    output.flush()
+                }
+            }
+        }
+        totalBytes
+    }
+
+    /** Shares an already-written file via FileProvider without loading it into RAM. */
+    fun shareExistingFile(sourceFile: File, shareFilename: String, mimeType: String, chooserTitle: String = "Share playlist"): File {
+        documentsDir().listFiles { f ->
+            (f.name.startsWith("lastwave-diagnostics-") || f.name.startsWith("onyx-playlist-")) &&
+                f.lastModified() < System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        }?.forEach { it.delete() }
+        val target = File(documentsDir(), shareFilename)
+        if (sourceFile.canonicalPath != target.canonicalPath) {
+            sourceFile.inputStream().use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            }
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", target)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, chooserTitle).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return target
+    }
+
     /** Opens the system share sheet for [filename]/[content] via
      *  FileProvider — mirrors shareFileContent()'s mime-typed file share. */
     fun shareFile(filename: String, content: String, mimeType: String) {

@@ -237,7 +237,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -466,10 +470,118 @@ internal fun QueuePanel(
     var clearedQueue by remember { mutableStateOf<ClearedQueueSnapshot?>(null) }
     var undoJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    Box(modifier = modifier) {
+    // Swipe down to close Queue when already scrolled to the very top (matching swipe-up to open).
+    val dismissThresholdPx = with(LocalDensity.current) { 76.dp.toPx() }
+    val dismissFlingMinDragPx = with(LocalDensity.current) { 20.dp.toPx() }
+    val pullDismissY = remember { Animatable(0f) }
+    val currentOnBack by rememberUpdatedState(onBack)
+    val currentDraggingKey by rememberUpdatedState(draggingKey)
+    val queueSwipeDownConnection = remember(listState, dismissThresholdPx, dismissFlingMinDragPx) {
+        object : NestedScrollConnection {
+            private fun atTop(): Boolean =
+                listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (currentOnBack == null || currentDraggingKey != null || source != NestedScrollSource.UserInput) {
+                    return Offset.Zero
+                }
+                val currentPull = pullDismissY.value
+                // If user already started pulling down to dismiss and reverses direction upward, unwind pull first.
+                if (currentPull > 0f && available.y < 0f) {
+                    val consumedY = available.y.coerceAtLeast(-currentPull)
+                    scope.launch { pullDismissY.snapTo((currentPull + consumedY).coerceAtLeast(0f)) }
+                    return Offset(0f, consumedY)
+                }
+                // Pulling down while already resting at top of Queue begins smooth dismiss drag.
+                if (available.y > 0f && atTop()) {
+                    val next = (currentPull + available.y * 0.72f).coerceIn(0f, dismissThresholdPx * 2.2f)
+                    scope.launch { pullDismissY.snapTo(next) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (currentOnBack == null || currentDraggingKey != null || source != NestedScrollSource.UserInput) {
+                    return Offset.Zero
+                }
+                if (available.y > 0f && atTop()) {
+                    val next = (pullDismissY.value + available.y * 0.72f).coerceIn(0f, dismissThresholdPx * 2.2f)
+                    scope.launch { pullDismissY.snapTo(next) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val pulled = pullDismissY.value
+                if (pulled <= 0f) return Velocity.Zero
+                val shouldClose = pulled >= dismissThresholdPx ||
+                    (pulled >= dismissFlingMinDragPx && available.y > 650f)
+                if (shouldClose) {
+                    pullDismissY.snapTo(0f)
+                    currentOnBack?.invoke()
+                } else {
+                    pullDismissY.animateTo(0f, ExpressiveMotion.effectsDefault())
+                }
+                return available
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (pullDismissY.value > 0f) {
+                    val pulled = pullDismissY.value
+                    if (pulled >= dismissThresholdPx) {
+                        pullDismissY.snapTo(0f)
+                        currentOnBack?.invoke()
+                    } else {
+                        pullDismissY.animateTo(0f, ExpressiveMotion.effectsDefault())
+                    }
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .nestedScroll(queueSwipeDownConnection)
+            .graphicsLayer {
+                val dy = pullDismissY.value.coerceAtLeast(0f)
+                translationY = dy
+                alpha = (1f - (dy / (dismissThresholdPx * 4.5f))).coerceIn(0.65f, 1f)
+            },
+    ) {
         Column(Modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 4.dp),
+            Modifier
+                .fillMaxWidth()
+                .pointerInput(currentOnBack != null) {
+                    if (currentOnBack == null) return@pointerInput
+                    var headerDragY = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { headerDragY = 0f },
+                        onVerticalDrag = { _, dragAmount ->
+                            headerDragY = (headerDragY + dragAmount).coerceAtLeast(0f)
+                            scope.launch { pullDismissY.snapTo((headerDragY * 0.72f).coerceIn(0f, dismissThresholdPx * 2.2f)) }
+                        },
+                        onDragEnd = {
+                            if (pullDismissY.value >= dismissThresholdPx) {
+                                scope.launch { pullDismissY.snapTo(0f) }
+                                currentOnBack?.invoke()
+                            } else {
+                                scope.launch { pullDismissY.animateTo(0f, ExpressiveMotion.effectsDefault()) }
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch { pullDismissY.animateTo(0f, ExpressiveMotion.effectsDefault()) }
+                        },
+                    )
+                }
+                .padding(vertical = 10.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {

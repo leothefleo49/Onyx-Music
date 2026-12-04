@@ -1008,6 +1008,162 @@ class PlayerViewModel @Inject constructor(
         loadLyrics(track, forceRefresh = true)
     }
 
+    /**
+     * Applies checked/unchecked playlist membership changes from the Add-to-Playlist checklist.
+     * Adding/removing Liked Songs routes directly through [TrackLikeController.setLiked] so the
+     * visual heart flips immediately everywhere across Onyx, YouTube Music, Spotify & Last.fm.
+     */
+    fun updatePlaylistMembership(
+        toAdd: Set<Long>,
+        toRemove: Set<Long>,
+        track: PlayableTrack,
+    ) {
+        if (toAdd.isEmpty() && toRemove.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val generatedTrack = track.toGeneratedTrack()
+                val byId = _customPlaylists.value.associateBy { it.id }
+                var ytRemoteChanged = false
+                var spotifyChanged = false
+                var lastSpotifyError: String? = null
+                var addedCount = 0
+                var removedCount = 0
+                var likedStateChanged: Boolean? = null
+
+                for (playlistId in toAdd) {
+                    val target = byId[playlistId]
+                    val remoteId = target?.remotePlaylistId
+                    try {
+                        when {
+                            target?.mode == LIKED_SONGS_MODE -> {
+                                trackLikeController.setLiked(track, true)
+                                likedStateChanged = true
+                                addedCount++
+                            }
+                            remoteId?.startsWith("sp:") == true -> {
+                                val spId = remoteId.removePrefix("sp:")
+                                val res = spotifyPlaylistWriter.addTrackToPlaylist(
+                                    playlistId = spId,
+                                    track = track,
+                                    playlistTitle = target.title,
+                                )
+                                if (res.success) {
+                                    spotifyChanged = true
+                                    addedCount++
+                                    spotifyLikedSongsSync.onPlaylistTrackAdded(spId)
+                                } else {
+                                    lastSpotifyError = res.errorMessage
+                                }
+                            }
+                            playlistId < 0L -> {
+                                val added = ytMusicLibraryManager.addTrack(playlistId, generatedTrack, allowDuplicate = false)
+                                ytRemoteChanged = ytRemoteChanged || added
+                                if (added) {
+                                    addedCount++
+                                    if (remoteId != null) {
+                                        playlistRecencyStore.markModified(
+                                            com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(remoteId),
+                                            target.title,
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                val res = playlistRepository.addTrack(
+                                    id = playlistId,
+                                    track = generatedTrack,
+                                    allowDuplicate = false,
+                                )
+                                if (res != null) {
+                                    addedCount++
+                                    playlistRecencyStore.markModified(
+                                        com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(playlistId),
+                                        target?.title,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.w("PlayerViewModel", "Failed adding track to playlist $playlistId", e)
+                    }
+                }
+
+                for (playlistId in toRemove) {
+                    val target = byId[playlistId]
+                    val remoteId = target?.remotePlaylistId
+                    try {
+                        when {
+                            target?.mode == LIKED_SONGS_MODE -> {
+                                trackLikeController.setLiked(track, false)
+                                likedStateChanged = false
+                                removedCount++
+                            }
+                            remoteId?.startsWith("sp:") == true -> {
+                                val spId = remoteId.removePrefix("sp:")
+                                val uri = track.spotifyId?.takeIf { it.isNotBlank() }?.let { "spotify:track:$it" }
+                                    ?: runCatching { spotifyPlaylistWriter.resolveSpotifyTrackUri(track) }.getOrNull()
+                                if (!uri.isNullOrBlank() && spotifyPlaylistWriter.removeTrackUrisFromPlaylist(spId, listOf(uri))) {
+                                    spotifyChanged = true
+                                    removedCount++
+                                }
+                            }
+                            playlistId < 0L -> {
+                                val tracks = target?.tracks.orEmpty()
+                                val idx = tracks.indexOfFirst {
+                                    it.key == generatedTrack.key ||
+                                        (it.name.equals(generatedTrack.name, ignoreCase = true) &&
+                                            it.artist.equals(generatedTrack.artist, ignoreCase = true))
+                                }
+                                if (idx >= 0 && ytMusicLibraryManager.removeTrack(playlistId, idx) != null) {
+                                    ytRemoteChanged = true
+                                    removedCount++
+                                }
+                            }
+                            else -> {
+                                val fresh = playlistRepository.getById(playlistId)
+                                val idx = fresh?.tracks?.indexOfFirst {
+                                    it.key == generatedTrack.key ||
+                                        (it.name.equals(generatedTrack.name, ignoreCase = true) &&
+                                            it.artist.equals(generatedTrack.artist, ignoreCase = true))
+                                } ?: -1
+                                if (idx >= 0 && playlistRepository.removeTrack(playlistId, idx) != null) {
+                                    removedCount++
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.w("PlayerViewModel", "Failed removing track from playlist $playlistId", e)
+                    }
+                }
+
+                if (ytRemoteChanged) ytMusicLibraryManager.refresh()
+                if (ytRemoteChanged || spotifyChanged || addedCount > 0 || removedCount > 0) {
+                    refreshCustomPlaylists()
+                }
+                val toast = when {
+                    addedCount == 1 && removedCount == 0 && likedStateChanged == true -> "Added to Liked Songs"
+                    removedCount == 1 && addedCount == 0 && likedStateChanged == false -> "Removed from Liked Songs"
+                    addedCount > 0 && removedCount > 0 -> "Updated playlists"
+                    addedCount > 0 && spotifyChanged && toAdd.size == 1 -> "Added to Spotify playlist"
+                    addedCount > 0 -> "Added to playlist"
+                    removedCount > 0 -> "Removed from playlist"
+                    !lastSpotifyError.isNullOrBlank() -> lastSpotifyError
+                    else -> "Couldn't update playlists"
+                }
+                _toastMessage.emit(toast)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("PlayerViewModel", "Error updating playlist membership", e)
+                _toastMessage.emit("Couldn't update playlists")
+            }
+        }
+    }
+
     fun addToPlaylists(
         playlistIds: Set<Long>,
         duplicatePlaylistIds: Set<Long>,
@@ -1128,6 +1284,35 @@ class PlayerViewModel @Inject constructor(
                 val playlist = playlistRepository.createCustom(title)
                 playlistRepository.addTrack(playlist.id, track.toGeneratedTrack())
                 _toastMessage.emit("Added to playlist")
+            }
+        }
+    }
+
+    fun updateOfflinePlaylistMembership(
+        toAdd: Set<String>,
+        toRemove: Set<String>,
+        track: PlayableTrack,
+    ) {
+        val url = track.playbackUrl?.takeIf { it.isNotBlank() } ?: return
+        if (toAdd.isEmpty() && toRemove.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                var added = false
+                var removed = false
+                toAdd.forEach { playlistId ->
+                    if (localOfflineRepository.addTracksToPlaylist(playlistId, listOf(url)) > 0) added = true
+                }
+                toRemove.forEach { playlistId ->
+                    localOfflineRepository.removeTrackFromPlaylist(playlistId, url)
+                    removed = true
+                }
+                val msg = when {
+                    added && removed -> "Updated offline playlists"
+                    added -> "Added to offline playlist"
+                    removed -> "Removed from offline playlist"
+                    else -> "No changes"
+                }
+                _toastMessage.emit(msg)
             }
         }
     }

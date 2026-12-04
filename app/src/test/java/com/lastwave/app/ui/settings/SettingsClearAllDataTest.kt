@@ -159,6 +159,10 @@ class SettingsClearAllDataTest {
             appUpdateManager = appUpdateManager,
             spotifyPreferences = spotifyPreferences,
             autoMixPreferences = autoMixPreferences,
+            diagnosticAndFixManager = mockk<com.lastwave.app.data.playlist.PlaylistDiagnosticAndFixManager>(relaxed = true).also {
+                every { it.hasUndoAvailable } returns MutableStateFlow(false)
+                every { it.lastUndoSummary } returns MutableStateFlow(null)
+            },
             context = RuntimeEnvironment.getApplication(),
         )
     }

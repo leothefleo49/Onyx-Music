@@ -62,9 +62,9 @@ fun Modifier.playingMarquee(isPlaying: Boolean): Modifier =
 fun Modifier.scrollMarquee(enabled: Boolean = true): Modifier {
     val active = enabled && LocalAmbientAnimationsActive.current
     return basicMarquee(
-        iterations = if (active) Int.MAX_VALUE else 0,
-        repeatDelayMillis = 2_200,
-        initialDelayMillis = 1_400,
+        iterations = if (active) 4 else 0,
+        repeatDelayMillis = 2_800,
+        initialDelayMillis = 1_500,
         spacing = MarqueeSpacing(36.dp),
         velocity = 30.dp,
     )

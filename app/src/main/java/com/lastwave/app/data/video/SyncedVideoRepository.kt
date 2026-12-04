@@ -77,6 +77,7 @@ internal fun scoreVideoCandidate(
     // A different take (live, remix, cover, sped up…) is another recording,
     // not this song's video, in either direction.
     if (!TextMatch.isSameTake(candidateTitle, wantedTitle, wantedArtist, candidateArtist)) return null
+    if (!com.lastwave.app.data.lyrics.LrclibLyricsApi.sameVersion(wantedTitle, candidateTitle)) return null
     val wantedWordsForUploads = TextMatch.normalize(wantedTitle).split(' ').toSet()
     if (UNRELATED_UPLOAD_WORDS.any { it in words && it !in wantedWordsForUploads } ||
         "free fire" in title || "e sports" in title
@@ -85,14 +86,29 @@ internal fun scoreVideoCandidate(
     fun compact(value: String) = TextMatch.normalize(value).replace(" ", "")
     val channel = compact(candidateArtist)
     if ("gaming" in channel || "gamer" in channel) return null
-    val compactTitle = title.replace(" ", "")
+    val channelWords = TextMatch.normalize(candidateArtist).split(' ').filter(String::isNotBlank).toSet()
     val fromLabel = LABEL_CHANNELS.any { it in channel }
     var artistOwnsChannel = false
     if (wantedArtist.isNotBlank()) {
-        val artists = wantedArtist.split(ARTIST_SEPARATOR).map(::compact).filter { it.length >= 2 }
-        artistOwnsChannel = artists.any { it in channel } ||
-            (channel.length >= 2 && channel in compact(wantedArtist))
-        if (!artistOwnsChannel && !fromLabel && artists.none { it in compactTitle }) return null
+        val artists = wantedArtist.split(ARTIST_SEPARATOR).map(String::trim).filter { it.length >= 2 }
+        artistOwnsChannel = artists.any { a ->
+            val ca = compact(a)
+            val aWords = TextMatch.normalize(a).split(' ').filter(String::isNotBlank)
+            ca == channel ||
+                channel == "${ca}official" ||
+                channel == "${ca}music" ||
+                channel == "${ca}vevo" ||
+                channel == "${ca}topic" ||
+                (aWords.isNotEmpty() && channelWords.containsAll(aWords))
+        }
+        val artistInTitle = artists.any { a ->
+            val aWords = TextMatch.normalize(a).split(' ').filter(String::isNotBlank)
+            aWords.isNotEmpty() && words.containsAll(aWords)
+        }
+        // Require the artist to own the channel (exact/word-bounded), appear as whole words in title,
+        // or be uploaded by a known official label channel for a non-remix track.
+        val allowLabelFallback = fromLabel && !com.lastwave.app.data.lyrics.LyricsRepository.isHighMismatchRiskTitle(wantedTitle)
+        if (!artistOwnsChannel && !artistInTitle && !allowLabelFallback) return null
     }
 
     // A copied "Official Music Video" title is not proof: gaming and lyric

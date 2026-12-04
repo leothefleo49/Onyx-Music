@@ -207,8 +207,17 @@ class LrclibLyricsApi @Inject constructor(
          * for "Love Me Like You Do" (wrong song's lyrics). Shorter side must
          * cover >=70% of the longer side, otherwise token overlap decides.
          */
-        fun titlesMatch(candidateTitle: String, requestTitle: String): Boolean {
-            val variants = listOf(candidateTitle, stripLeadingArtistPrefix(candidateTitle))
+        fun titlesMatch(
+            candidateTitle: String,
+            requestTitle: String,
+            requestArtist: String = "",
+        ): Boolean {
+            val stripped = stripLeadingArtistPrefix(candidateTitle, requestArtist)
+            val variants = if (stripped != candidateTitle.trim()) {
+                listOf(candidateTitle, stripped)
+            } else {
+                listOf(candidateTitle)
+            }
             return variants.any { cand -> strictTitleMatch(cand, requestTitle) }
         }
 
@@ -226,15 +235,26 @@ class LrclibLyricsApi @Inject constructor(
 
         /**
          * Artist agreement for search-result filtering. Bare `contains` both
-         * ways accepted "Ann" for "Annie" or "John" for "John Lennon covers".
-         * Exact wins; substring needs length cover; otherwise token overlap.
+         * ways accepted "Ann" for "Annie" or "Cuna" for "Vacuna".
+         * Exact artist-credit match wins; otherwise require whole-word/token agreement.
          */
         fun artistMatches(candidateArtist: String, requestArtist: String): Boolean {
             val ca = candidateArtist.trim()
             val ra = requestArtist.trim()
             if (ca.isBlank() || ra.isBlank()) return false
             if (ca.equals(ra, ignoreCase = true)) return true
-            if (ca.contains(ra, ignoreCase = true) || ra.contains(ca, ignoreCase = true)) {
+            val candCredits = com.lastwave.app.util.ArtistHelper.splitArtists(ca)
+                .map { it.trim().lowercase() }.filter { it.isNotBlank() }
+            val reqCredits = com.lastwave.app.util.ArtistHelper.splitArtists(ra)
+                .map { it.trim().lowercase() }.filter { it.isNotBlank() }
+            if (candCredits.isNotEmpty() && reqCredits.isNotEmpty()) {
+                if (reqCredits.any { req -> candCredits.any { cand -> cand == req } }) return true
+            }
+            val normCa = " ${ca.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()} "
+            val normRa = " ${ra.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()} "
+            if (normCa.isNotBlank() && normRa.isNotBlank() &&
+                (normCa.contains(normRa) || normRa.contains(normCa))
+            ) {
                 if (minOf(ca.length, ra.length) < 4) return isSimilar(ca, ra)
                 val ratio = minOf(ca.length, ra.length).toDouble() / maxOf(ca.length, ra.length)
                 if (ratio >= 0.6) return true
@@ -242,15 +262,30 @@ class LrclibLyricsApi @Inject constructor(
             return isSimilar(ca, ra)
         }
 
-        /** Removes a leading "Artist - " / "Artist – " / "Artist: " segment. */
-        fun stripLeadingArtistPrefix(raw: String): String {
-            val stripped = raw.replace(
-                Regex("""^\s*.+?\s*[-–—:]\s+(?=\S)"""),
-                "",
-            ).trim()
-            // Guard against legit "A - B" song titles: only accept the strip
-            // when something meaningful remains.
-            return if (stripped.length >= 2) stripped else raw.trim()
+        /**
+         * Removes a leading `"Artist - "` / `"Artist – "` segment ONLY when it actually looks
+         * like an artist prefix (space-delimited separator AND, when [requestArtist] is known,
+         * the left side agrees with the artist). Never strips real compound song titles like
+         * `"wrong things- (shut up my mom is calling)"`.
+         */
+        fun stripLeadingArtistPrefix(raw: String, requestArtist: String = ""): String {
+            val match = Regex("""^\s*(.+?)\s+[-–—]\s+(\S.*)$""").find(raw.trim())
+                ?: return raw.trim()
+            val left = match.groupValues[1].trim()
+            val right = match.groupValues[2].trim()
+            if (right.length < 2) return raw.trim()
+            // Never strip the real title before a parenthesized subtitle like "wrong things - (shut up...)"
+            if ((right.startsWith("(") && right.endsWith(")")) ||
+                (right.startsWith("[") && right.endsWith("]"))
+            ) {
+                return raw.trim()
+            }
+            if (requestArtist.isNotBlank()) {
+                val leftClean = cleanArtistName(left)
+                val reqClean = cleanArtistName(requestArtist)
+                if (!artistMatches(leftClean, reqClean)) return raw.trim()
+            }
+            return right
         }
 
         /**
@@ -265,10 +300,18 @@ class LrclibLyricsApi @Inject constructor(
             "unplugged" to "unplugged",
             "acoustic" to "acoustic",
             "remix" to "remix",
+            "hoodtrap" to "remix",
+            "bootleg" to "remix",
+            "rework" to "remix",
+            "flip" to "remix",
+            "mashup" to "mashup",
             "cover" to "cover",
             "karaoke" to "karaoke",
             "instrumental" to "instrumental",
             "slowed" to "slowed",
+            "reverb" to "slowed",
+            "chopped" to "slowed",
+            "screwed" to "slowed",
             "sped up" to "sped",
             "speed up" to "sped",
             "spedup" to "sped",

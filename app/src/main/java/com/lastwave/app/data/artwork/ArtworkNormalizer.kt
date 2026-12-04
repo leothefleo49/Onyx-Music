@@ -38,13 +38,13 @@ object ArtworkNormalizer {
     private val FEAT_REGEX = Regex("(?i)\\s*[(|\\[](feat|ft|with|featuring)\\.?\\s+.*?[)|\\]]")
     private val REMASTER_REGEX = Regex("(?i)\\s*[(|\\[].*?(remaster|live|version|edit|mono|stereo|deluxe|bonus).*?[)|\\]]")
 
-    const val ITUNES_ARTIST_MATCH_CACHE_PROVIDER = "itunes_artist_credits_v2"
+    const val ITUNES_ARTIST_MATCH_CACHE_PROVIDER = "itunes_artist_credits_v3"
 
-    // Older iTunes covers may have been selected with loose artist matching.
-    // Exclude their marker so they resolve again with the stricter matcher.
+    // Versioned strict provider markers so covers cached under older looser matchers
+    // (e.g. remixes/edits matched to another song's art) automatically re-verify cleanly.
     val HIGH_RES_PROVIDERS: Set<String> = setOf(
-        "spotify", "apple", ITUNES_ARTIST_MATCH_CACHE_PROVIDER,
-        "tidal", "deezer", "lastfm", "youtube_music", "ytmusic",
+        "spotify_v3", "apple_v3", ITUNES_ARTIST_MATCH_CACHE_PROVIDER,
+        "tidal_v3", "deezer_v3", "lastfm_v3", "youtube_music_v3",
     )
 
     fun isYtMusicThumbnail(url: String?): Boolean =

@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.4.9] - 2026-12-04
+
+### 💥 Crash, ANR, Lag & Log-Driven Sync Fixes
+* **Fixed 512 MB OutOfMemoryError crash during large playlist diagnostics & backups** (`PlaylistDiagnosticAndFixManager`, `FileExportHelper`, `SettingsViewModel`): switched diagnostic JSON, full services backup export/import, and Undo checkpoint persistence to streaming `OutputStream`/`InputStream` I/O (16 KB chunks instead of allocating 100+ MB UTF-16 `String`s and `ByteArray`s in RAM), and automatically release diagnostic track trees from memory when the sheet closes.
+* **Fixed 5-second ANRs & background network/sync storms** (`PlaylistViewModel`, `YtLikedSongsSync`, `SpotifyLikedSongsSync`, `PlayerHost`, `AmbientAnimations`): memoized unified Liked Songs enrichment (4,262+ tracks) and forced off-Main execution whenever total tracks > 100, coalesced rapid Library recomputations, capped YouTube Music pending `/like/like` writes to 20 per pass without re-serializing DataStore on every track, eased idle Spotify foreground polling to 45s (keeping 3s instant resume sync), relaxed background YT push cooldown to 90s, coalesced rapid `Toast.show` calls to prevent Binder stalls, and bounded `scrollMarquee` list cycles so idle screens stop burning continuous vsync frames.
+* **Fixed Spotify >100-track playlist truncation & mega-playlist duplicate chaining** (`SpotifyPlaylistImporter`, `PlaylistDiagnosticAndFixManager`, `PlaylistSyncLinkStore`): paced bulk Spotify scans & multi-page fetches to prevent mid-scan HTTP 429 fallback to Spotify's 100-track embed limit, preserved emoji-only playlist names (`"🦋"`) instead of flagging them as generic placeholders, and required symmetric Jaccard similarity (≥ 0.65) for differently-named playlists with two-phase stub attachment so a 1,300-track mega-playlist can never transitively chain unrelated playlists together.
+
+### 🎨 Artist Profile & Search Polish
+* **Artist Profile contrast + clickable `"Liked Songs (N)"`** (`ArtistDetailScreen`, `ArtistViewModel`): wrapped `ArtistDetailScreen` in a Material `Surface` and applied explicit `onBackground`/`onSurface` colors to `"Songs (N)"`, `"Albums"`, `"Singles & EPs"`, `"Fans also like"`, and release/similar-artist cards; added a prominent clickable **`Liked Songs (N)`** row on every artist page that opens a bottom sheet displaying all of your liked songs by that artist (with Play, Shuffle, tap-to-play, instant unlike, and 3-dot/long-press actions).
+* **Song-title-first Search ranking & high-contrast suggestions** (`SearchRepository`, `InnerTubeMusicApi`, `SearchScreen`): added a title-first relevance ranker across YouTube Music, Spotify, Deezer, and Local results so exact song titles like `"sad!"` always place `SAD!` by XXXTENTACION right at #1 ahead of partial matches, moods/vibes, or lyrics hits; wrapped `SearchScreen` and its suggestions list in high-contrast `Surface` containers with explicit `onSurface` text colors and song artist subtitles.
+
+### 🎵 Accurate Remix & Indie Matching (Lyrics, Cover Art & Video/Canvas)
+* **Stopped wrong lyrics, wrong cover art & wrong Canvas/video on remixes and compound titles** (`SpotifyCanvas`, `CanvasArtwork`, `LrclibLyricsApi`, `LyricsRepository`, `GeniusLyricsApi`, `MegalobizLyricsApi`, `LyricsPlusLyricsApi`, `LastFmTrackInfoProvider`, `ArtworkRepository`, `ArtworkNormalizer`, `SyncedVideoRepository`):
+  * Strictly verified returned track title, artist credits, and version/take markers (`remix`, `hoodtrap`, `mashup`, `bootleg`, `flip`, `slowed`, `sped up`, etc.) across Spotify Canvas, Spotify Lyrics, Genius, Megalobiz, LyricsPlus, Last.fm (`autocorrect=0`), Tidal, Deezer, YouTube Music, and Synced Video — stopping `"wrong things- (shut up my mom is calling)"` by Cuna from pulling another song's lyrics, art, or looping video while preserving all liked tracks intact.
+  * Fixed `stripLeadingArtistPrefix` so compound titles aren't truncated to their parenthesized subtitle, guarded metadata-less fuzzy lyrics backends on high-mismatch-risk remix titles, and bumped the artwork cache provider marker (`v3`) so stale mismatched covers refresh cleanly.
+
+### 🎛️ Queue Swipe-Down, Add-to-Playlist Checklist & Settings-Only Diagnostics
+* **Swipe down to close Queue** (`QueuePanel`, `FullPlayer`): added `NestedScrollConnection` + header drag handling so swiping down when scrolled to the top of Queue smoothly dismisses Queue back to Now Playing (matching swipe-up to open) without interfering with scrolling or drag-to-reorder.
+* **Add-to-Playlist pre-checked boxes & visual unlike sync** (`AddToPlaylistDialog`, `PlayerViewModel`, `PlaylistViewModel`): playlists that already contain the song — including **Liked Songs** whenever liked across any connected service — now appear with **checked checkboxes** (removing the confusing `"Already added"` subtitle); unchecking Liked Songs (or removing a track inside Liked Songs) immediately unlikes the song visually everywhere.
+* **Sync Diagnostics & Quick Fix moved to Settings only** (`PlaylistScreen`, `SettingsScreen`, `SettingsViewModel`, `SettingsSearchIndex`): removed the `CloudSync` icon from the Library header and moved Playlist Sync Diagnostics, Full Snapshot Backup/Restore & Quick Fix exclusively to **Settings → Data & Backup** (and indexed in Settings Search).
+
+### ✅ Verification
+* Added `V149BugfixesRegressionTest` covering `"sad!"` → `SAD!` title-first ranking, remix/compound-title lyrics/artwork/canvas/video rejection (`"wrong things- (shut up my mom is calling)"` by Cuna), mega-playlist anti-chaining & `"🦋"` emoji title preservation, and Add-to-Playlist membership diffs; full unit suite green (**1,399 tests, 0 failures**).
+
 ## [1.4.8] - 2026-12-03
 
 ### ⚡ Instant Likes & Reliable Cross-Service Liked Sync

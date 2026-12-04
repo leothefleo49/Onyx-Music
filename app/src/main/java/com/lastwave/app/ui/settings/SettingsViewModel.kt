@@ -119,8 +119,17 @@ class SettingsViewModel @Inject constructor(
     val appUpdateManager: com.lastwave.app.data.update.AppUpdateManager,
     private val spotifyPreferences: com.lastwave.app.data.spotify.SpotifyPreferences,
     private val autoMixPreferences: com.lastwave.app.playback.automix.api.AutoMixPreferences,
+    private val diagnosticAndFixManager: com.lastwave.app.data.playlist.PlaylistDiagnosticAndFixManager,
     @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
 ) : ViewModel() {
+
+    private val _diagnosticState = MutableStateFlow(
+        com.lastwave.app.ui.playlist.PlaylistDiagnosticUiState(
+            hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
+            lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
+        ),
+    )
+    val diagnosticState: StateFlow<com.lastwave.app.ui.playlist.PlaylistDiagnosticUiState> = _diagnosticState.asStateFlow()
 
     private val appContext: android.content.Context get() = context
 
@@ -1597,6 +1606,253 @@ class SettingsViewModel @Inject constructor(
     fun setAdvancedModeEnabled(enabled: Boolean) {
         launchSettingsAction("update settings view mode") {
             settingsPreferences.setAdvancedModeEnabled(enabled)
+        }
+    }
+
+    // ── Playlist Sync Diagnostics, Exact Backup/Restore & Reversible Quick Fix (Settings-only) ──
+
+    fun openDiagnosticSheet() {
+        _diagnosticState.update {
+            it.copy(
+                isVisible = true,
+                statusMessage = null,
+                errorMessage = null,
+                hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
+                lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
+            )
+        }
+    }
+
+    fun dismissDiagnosticSheet() {
+        // Release large diagnostic/backup track trees from heap as soon as the sheet closes.
+        _diagnosticState.update {
+            it.copy(
+                isVisible = false,
+                report = null,
+                quickFixPlan = null,
+                pendingBackup = null,
+                pendingImportBackup = null,
+            )
+        }
+    }
+
+    fun runDiagnosticScan() {
+        viewModelScope.launch {
+            _diagnosticState.update {
+                it.copy(isBusy = true, progressMessage = "Starting multi-service scan…", statusMessage = null, errorMessage = null)
+            }
+            try {
+                val report = diagnosticAndFixManager.runFullDiagnosticScan { msg ->
+                    _diagnosticState.update { it.copy(progressMessage = msg) }
+                }
+                val plan = diagnosticAndFixManager.buildQuickFixPlan(report)
+                _diagnosticState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressMessage = "",
+                        report = report,
+                        quickFixPlan = plan,
+                        hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
+                        lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
+                        statusMessage = "Scan complete: ${report.duplicateGroups.size} duplicate group(s), ${report.anomalies.size} anomaly flag(s).",
+                    )
+                }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Scan failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun shareDiagnosticReport() {
+        val report = _diagnosticState.value.report ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val filename = diagnosticAndFixManager.shareDiagnosticReport(report)
+                _diagnosticState.update { it.copy(statusMessage = "Shared $filename") }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update { it.copy(errorMessage = "Export failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun saveDiagnosticToUri(uri: android.net.Uri) {
+        val report = _diagnosticState.value.report ?: return
+        viewModelScope.launch {
+            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Saving diagnostic JSON…", errorMessage = null) }
+            runCatching {
+                val bytes = diagnosticAndFixManager.exportDiagnosticToUri(uri, report)
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", statusMessage = "Saved diagnostic report (${bytes / 1024} KB).")
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Could not save file: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun createAndSaveBackupToUri(uri: android.net.Uri) {
+        viewModelScope.launch {
+            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Capturing full services snapshot…", errorMessage = null) }
+            runCatching {
+                val backup = diagnosticAndFixManager.createFullSnapshotBackup(
+                    existingReport = _diagnosticState.value.report,
+                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
+                val bytes = diagnosticAndFixManager.exportBackupToUri(uri, backup)
+                val summaryMsg = "Saved full exact backup (${bytes / 1024} KB — ${backup.onyxPlaylists.size} Onyx, ${backup.spotifyPlaylists.size} Spotify, ${backup.ytMusicPlaylists.size} YT Music)."
+                // Do not pin the 16MB+ snapshot object in memory after streaming it to disk.
+                _diagnosticState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressMessage = "",
+                        pendingBackup = null,
+                        statusMessage = summaryMsg,
+                    )
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Backup failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun createAndShareBackup() {
+        viewModelScope.launch {
+            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Capturing full services snapshot…", errorMessage = null) }
+            runCatching {
+                val backup = diagnosticAndFixManager.createFullSnapshotBackup(
+                    existingReport = _diagnosticState.value.report,
+                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
+                val filename = diagnosticAndFixManager.shareBackupSnapshot(backup)
+                _diagnosticState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressMessage = "",
+                        pendingBackup = null,
+                        statusMessage = "Shared full exact backup ($filename).",
+                    )
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Backup share failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun loadImportBackupFromUri(uri: android.net.Uri) {
+        viewModelScope.launch {
+            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Reading backup file…", errorMessage = null) }
+            runCatching {
+                val backup = diagnosticAndFixManager.decodeBackupFromUri(uri)
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", pendingImportBackup = backup)
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Invalid backup file: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun dismissImportBackupConfirm() {
+        _diagnosticState.update { it.copy(pendingImportBackup = null) }
+    }
+
+    fun confirmRestoreBackup(restoreRemoteServices: Boolean) {
+        val snapshot = _diagnosticState.value.pendingImportBackup ?: return
+        viewModelScope.launch {
+            _diagnosticState.update {
+                it.copy(isBusy = true, pendingImportBackup = null, progressMessage = "Restoring exact backup state…", errorMessage = null)
+            }
+            runCatching {
+                val res = diagnosticAndFixManager.restoreFromSnapshot(
+                    snapshot = snapshot,
+                    restoreRemoteServices = restoreRemoteServices,
+                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
+                val warnNote = if (res.warnings.isNotEmpty()) " (${res.warnings.size} warning(s))" else ""
+                _diagnosticState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressMessage = "",
+                        statusMessage = "Restored exact snapshot: ${res.onyxPlaylistsRestored} Onyx, ${res.spotifyPlaylistsRestored} Spotify, ${res.ytPlaylistsRestored} YT Music$warnNote.",
+                        errorMessage = res.warnings.takeIf { w -> w.isNotEmpty() }?.joinToString("\n"),
+                    )
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Restore failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun applyQuickFix(includeRemoteTrackSync: Boolean) {
+        val plan = _diagnosticState.value.quickFixPlan ?: return
+        viewModelScope.launch {
+            _diagnosticState.update {
+                it.copy(isBusy = true, progressMessage = "Preparing safe Quick Fix…", statusMessage = null, errorMessage = null)
+            }
+            runCatching {
+                val result = diagnosticAndFixManager.applyQuickFix(
+                    plan = plan,
+                    includeRemoteTrackSync = includeRemoteTrackSync,
+                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
+                _diagnosticState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressMessage = "",
+                        quickFixPlan = null,
+                        hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
+                        lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
+                        statusMessage = "Quick Fix complete: ${result.summary}. Tap 'Undo Quick Fix Changes' above anytime to revert.",
+                    )
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Quick Fix failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun undoLastQuickFix() {
+        viewModelScope.launch {
+            _diagnosticState.update {
+                it.copy(isBusy = true, progressMessage = "Undoing Quick Fix changes…", statusMessage = null, errorMessage = null)
+            }
+            val result = diagnosticAndFixManager.undoLastQuickFix { msg ->
+                _diagnosticState.update { it.copy(progressMessage = msg) }
+            }
+            result.onSuccess { msg ->
+                _diagnosticState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressMessage = "",
+                        hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
+                        lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
+                        statusMessage = msg,
+                    )
+                }
+            }.onFailure { e ->
+                _diagnosticState.update {
+                    it.copy(isBusy = false, progressMessage = "", errorMessage = e.message ?: "Undo failed")
+                }
+            }
         }
     }
 }

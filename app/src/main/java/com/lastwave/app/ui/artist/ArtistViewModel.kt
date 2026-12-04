@@ -23,10 +23,19 @@ import com.lastwave.app.data.canvas.CanvasRepository
 import javax.inject.Inject
 
 import com.lastwave.app.data.local.db.DownloadedTrackDao
+import com.lastwave.app.data.music.TextMatch
+import com.lastwave.app.data.playlist.PlaylistRepository
 import com.lastwave.app.data.playlist.TrackLikeController
+import com.lastwave.app.data.spotify.SpotifyLikedSongsSync
+import com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
+import com.lastwave.app.playback.toPlayableTrack
+import com.lastwave.app.util.ArtistHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import com.lastwave.app.data.local.db.SongPlayStatsDao
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import com.lastwave.app.data.local.MiscSettings
 import com.lastwave.app.data.local.SettingsPreferences
 import kotlinx.coroutines.flow.SharingStarted
@@ -54,6 +63,8 @@ class ArtistViewModel @Inject constructor(
     private val canvasRepository: CanvasRepository,
     private val songPlayStatsDao: SongPlayStatsDao,
     private val downloadedTrackDao: DownloadedTrackDao,
+    private val playlistRepository: PlaylistRepository,
+    private val spotifyLikedSongsSync: SpotifyLikedSongsSync,
     val trackLikeController: TrackLikeController,
 ) : ViewModel() {
 
@@ -91,12 +102,75 @@ class ArtistViewModel @Inject constructor(
     private val _artistCanvas = MutableStateFlow<CanvasArtwork?>(null)
     val artistCanvas: StateFlow<CanvasArtwork?> = _artistCanvas.asStateFlow()
 
+    private val _requestedArtistName = MutableStateFlow("")
+
+    /** All liked songs by the currently viewed artist across Onyx, YouTube Music, and Spotify. */
+    val likedSongsByArtist: StateFlow<List<PlayableTrack>> = combine(
+        _requestedArtistName,
+        _uiState,
+        trackLikeController.likedTrackKeys,
+        spotifyLikedSongsSync.likedTracks,
+        playlistRepository.changes.onStart { emit(Unit) },
+    ) { reqName, ui, likedKeys, spotifyLiked, _ ->
+        val data = (ui as? ArtistUiState.Success)?.data
+        val targetNames = buildSet {
+            val n1 = TextMatch.normalize(reqName)
+            if (n1.isNotBlank()) add(n1)
+            data?.name?.let { TextMatch.normalize(it) }?.takeIf { it.isNotBlank() }?.let { add(it) }
+            ArtistHelper.splitArtists(data?.name ?: reqName)
+                .map { TextMatch.normalize(it) }
+                .filter { it.isNotBlank() }
+                .forEach { add(it) }
+        }
+        if (targetNames.isEmpty() || likedKeys.isEmpty()) return@combine emptyList()
+
+        fun matchesArtist(artistField: String): Boolean {
+            val normWhole = TextMatch.normalize(artistField)
+            if (normWhole in targetNames) return true
+            return ArtistHelper.splitArtists(artistField).any { part ->
+                TextMatch.normalize(part) in targetNames
+            }
+        }
+
+        val byKey = LinkedHashMap<String, PlayableTrack>()
+        fun offer(track: PlayableTrack) {
+            if (!matchesArtist(track.artist)) return
+            if (!trackLikeController.isLiked(track, likedKeys)) return
+            val key = SpotifyTrackNormalizer.canonicalTrackKey(track.title, track.artist)
+                .ifBlank { "${TextMatch.normalize(track.title)}|${TextMatch.normalize(track.artist)}" }
+            if (key.isBlank() || key == "|") return
+            val existing = byKey[key]
+            if (existing == null) {
+                byKey[key] = track
+            } else if (existing.videoId.isNullOrBlank() && !track.videoId.isNullOrBlank()) {
+                byKey[key] = existing.copy(
+                    videoId = track.videoId,
+                    artworkUrl = existing.artworkUrl ?: track.artworkUrl,
+                    durationMs = existing.durationMs ?: track.durationMs,
+                )
+            }
+        }
+
+        // 1. Onyx Room / YouTube Music Liked Songs (usually carries videoId)
+        val localLiked = runCatching { playlistRepository.getLikedSongs()?.tracks.orEmpty() }
+            .getOrDefault(emptyList())
+        localLiked.forEach { offer(it.toPlayableTrack()) }
+        // 2. Artist's top songs that are liked
+        data?.topSongs.orEmpty().forEach(::offer)
+        // 3. Spotify Liked Songs
+        spotifyLiked.forEach { offer(it.toPlayableTrack()) }
+
+        byKey.values.toList()
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     private var currentArtistName: String = ""
     private var currentBrowseId: String? = null
     private var loadJob: Job? = null
     private var canvasJob: Job? = null
 
     fun loadArtist(artistName: String, browseId: String? = null) {
+        _requestedArtistName.value = artistName
         val cached = (_uiState.value as? ArtistUiState.Success)?.data
         if (artistName == currentArtistName && browseId == currentBrowseId &&
             (loadJob?.isActive == true || ArtworkNormalizer.isRealImage(cached?.artworkUrl))) {
@@ -157,6 +231,25 @@ class ArtistViewModel @Inject constructor(
                 sourceLabel = state.data.name,
                 startShuffled = true,
             )
+        }
+    }
+
+    fun playLikedSongs(startIndex: Int = 0, shuffled: Boolean = false) {
+        val songs = likedSongsByArtist.value
+        if (songs.isEmpty()) return
+        val name = (_uiState.value as? ArtistUiState.Success)?.data?.name ?: currentArtistName
+        val idx = if (shuffled) songs.indices.random() else startIndex.coerceIn(0, songs.lastIndex)
+        musicPlayer.playQueue(
+            songs,
+            idx,
+            sourceLabel = "$name • Liked Songs",
+            startShuffled = shuffled,
+        )
+    }
+
+    fun toggleLikedTrack(track: PlayableTrack) {
+        viewModelScope.launch {
+            runCatching { trackLikeController.toggle(track) }
         }
     }
 

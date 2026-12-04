@@ -450,6 +450,7 @@ fun SettingsScreen(
     val lastFmAuthUrl by viewModel.lastFmAuthUrl.collectAsStateWithLifecycle()
     val lastFmConnecting by viewModel.lastFmConnecting.collectAsStateWithLifecycle()
     val lastFmImportStatus by viewModel.lastFmImportStatus.collectAsStateWithLifecycle()
+    val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     // Last.fm web auth (Settings → Integrations): open the auth URL in Custom
@@ -2604,7 +2605,7 @@ fun SettingsScreen(
                         item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionLabel(stringResource(R.string.settings_section_backup))
-                    SettingsGroup(rowCount = 2) { index, position ->
+                    SettingsGroup(rowCount = 3) { index, position ->
                         when (index) {
                             0 -> SettingsActionCard(
                                 icon = Icons.Filled.Backup,
@@ -2631,6 +2632,16 @@ fun SettingsScreen(
                                 },
                                 position = position,
                                 isHighlighted = (highlightedSettingId == "backup.restore"),
+                            )
+                            2 -> SettingsActionCard(
+                                icon = Icons.Filled.CloudSync,
+                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                title = "Playlist Sync Diagnostics & Quick Fix",
+                                subtitle = "Scan Onyx, Spotify & YouTube Music playlists, export full backups, fix duplicates, and undo changes",
+                                onClick = viewModel::openDiagnosticSheet,
+                                position = position,
+                                isHighlighted = (highlightedSettingId == "backup.playlist_diagnostics"),
                             )
                         }
                     }
@@ -3738,6 +3749,22 @@ fun SettingsScreen(
             onDismiss = { showSyncPlaylistsSheet = false },
         )
     }
+
+    // -- Playlist Sync Diagnostics, Exact Backup & Quick Fix sheet (Settings-only) --
+    com.lastwave.app.ui.playlist.PlaylistDiagnosticSheet(
+        state = diagnosticState,
+        onDismiss = viewModel::dismissDiagnosticSheet,
+        onScanAll = viewModel::runDiagnosticScan,
+        onShareDiagnostic = viewModel::shareDiagnosticReport,
+        onSaveDiagnosticToUri = viewModel::saveDiagnosticToUri,
+        onCreateAndSaveBackupToUri = viewModel::createAndSaveBackupToUri,
+        onCreateAndShareBackup = viewModel::createAndShareBackup,
+        onPickImportBackupUri = viewModel::loadImportBackupFromUri,
+        onConfirmImportBackup = viewModel::confirmRestoreBackup,
+        onDismissImportConfirm = viewModel::dismissImportBackupConfirm,
+        onApplyQuickFix = viewModel::applyQuickFix,
+        onUndoQuickFix = viewModel::undoLastQuickFix,
+    )
 
     if (showYtLibraryVisibilitySheet) {
         YouTubeLibraryVisibilitySheet(

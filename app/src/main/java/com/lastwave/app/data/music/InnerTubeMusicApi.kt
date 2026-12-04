@@ -1540,17 +1540,26 @@ class InnerTubeMusicApi @Inject constructor(
             }.getOrDefault(emptyList())
         }
 
+        val trimmedQuery = query.trim().lowercase()
+        val normQuery = TextMatch.normalize(query)
         val finalResults = candidates
             .distinctBy { it.videoId }
             .filter { it.videoId.isNotBlank() }
+            .withIndex()
             .sortedWith(
-                compareByDescending<YouTubeMusicTrack> {
-                    val isYtMusicThumb = it.artworkUrl?.let { url ->
-                        (url.contains("googleusercontent.com") || url.contains("ggpht.com")) && !url.contains("ytimg.com")
-                    } ?: false
-                    (if (isYtMusicThumb) 2 else 0) + (if (!it.album.isNullOrBlank()) 1 else 0)
-                }
+                compareByDescending<IndexedValue<YouTubeMusicTrack>> { (_, track) ->
+                    val rawTitle = track.title.trim().lowercase()
+                    val normTitle = TextMatch.normalize(track.title)
+                    val normBase = TextMatch.normalize(TextMatch.baseTitle(track.title))
+                    when {
+                        trimmedQuery.isNotBlank() && rawTitle == trimmedQuery -> 3
+                        normQuery.isNotBlank() && (normTitle == normQuery || normBase == normQuery) -> 2
+                        normQuery.isNotBlank() && normTitle.startsWith("$normQuery ") -> 1
+                        else -> 0
+                    }
+                }.thenBy { it.index },
             )
+            .map { it.value }
             .take(limit)
         if (prefetchStreams) finalResults.take(2).forEach { prefetchStream(it.videoId) }
         finalResults

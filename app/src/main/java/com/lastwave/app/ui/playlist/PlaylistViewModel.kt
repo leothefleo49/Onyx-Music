@@ -7,6 +7,7 @@ import com.lastwave.app.data.artwork.ArtworkRepository
 import com.lastwave.app.data.generate.GenerateRepository
 import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.generate.RECOMMENDATION_TRACK_COUNT
+import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.naming.PlaylistNamer
 import com.lastwave.app.data.playlist.PlaylistRepository
 import com.lastwave.app.data.playlist.PlaylistExportEvents
@@ -107,19 +108,11 @@ class PlaylistViewModel @Inject constructor(
     private val playlistRecencyStore: com.lastwave.app.data.playlist.PlaylistRecencyStore,
     private val localOfflineRepository: com.lastwave.app.data.localmusic.LocalOfflineRepository,
     private val playlistSyncLinkStore: com.lastwave.app.data.playlist.PlaylistSyncLinkStore,
-    private val diagnosticAndFixManager: com.lastwave.app.data.playlist.PlaylistDiagnosticAndFixManager,
+    private val trackLikeController: com.lastwave.app.data.playlist.TrackLikeController,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlaylistUiState())
     val uiState: StateFlow<PlaylistUiState> = _uiState.asStateFlow()
-
-    private val _diagnosticState = MutableStateFlow(
-        PlaylistDiagnosticUiState(
-            hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
-            lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
-        ),
-    )
-    val diagnosticState: StateFlow<PlaylistDiagnosticUiState> = _diagnosticState.asStateFlow()
 
     // Authoritative unfiltered local Room list so YT/Spotify updates never lose local dedupe context.
     @Volatile private var rawLocalPlaylists: List<SavedPlaylist> = emptyList()
@@ -131,6 +124,18 @@ class PlaylistViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     @Volatile private var lastRemoteSyncElapsedMs = 0L
+    @Volatile private var lastYtPushSyncElapsedMs = 0L
+    private var recomputeJob: kotlinx.coroutines.Job? = null
+    private data class UnifiedLikedCacheKey(
+        val playlistId: Long,
+        val localCount: Int,
+        val localFirst: String?,
+        val localLast: String?,
+        val spotifyCount: Int,
+        val spotifyFirst: String?,
+        val localLikedUrlsCount: Int,
+    )
+    @Volatile private var unifiedLikedCache: Pair<UnifiedLikedCacheKey, SavedPlaylist>? = null
 
     fun openDownloads() {
         routeNavigator.navigateTo(com.lastwave.app.ui.navigation.Screen.Downloads.route)
@@ -188,14 +193,6 @@ class PlaylistViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            combine(
-                diagnosticAndFixManager.hasUndoAvailable,
-                diagnosticAndFixManager.lastUndoSummary,
-            ) { hasUndo, summary -> hasUndo to summary }.collect { (hasUndo, summary) ->
-                _diagnosticState.update { it.copy(hasUndoAvailable = hasUndo, lastUndoSummary = summary) }
-            }
-        }
-        viewModelScope.launch {
             playlistSyncLinkStore.links.collect {
                 recomputeLibraryOffMain()
             }
@@ -222,7 +219,10 @@ class PlaylistViewModel @Inject constructor(
                     val readVersions = trackMoveVersions.toMap()
                     val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
                     val remote = ytMusicLibraryManager.playlists.value
-                    val (deduped, badges, enrichedSp) = runOffMainIfHeavy(localSource.size + remote.size + nextSp.size) {
+                    val (deduped, badges, enrichedSp) = runOffMainIfHeavy(
+                        itemCount = localSource.size + remote.size + nextSp.size,
+                        totalTracks = localSource.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
+                    ) {
                         reconcileAllLibrarySources(
                             local = localSource,
                             remote = remote,
@@ -312,7 +312,10 @@ class PlaylistViewModel @Inject constructor(
                 val current = _uiState.value
                 val readVersions = trackMoveVersions.toMap()
                 val localSource = rawLocalPlaylists.ifEmpty { current.playlists.filterNot { it.isYouTubeOnly } }
-                val (merged, badges, enrichedSp) = runOffMainIfHeavy(localSource.size + remote.size + current.spotifyPlaylists.size) {
+                val (merged, badges, enrichedSp) = runOffMainIfHeavy(
+                    itemCount = localSource.size + remote.size + current.spotifyPlaylists.size,
+                    totalTracks = localSource.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
+                ) {
                     reconcileAllLibrarySources(
                         local = localSource,
                         remote = remote,
@@ -487,7 +490,10 @@ class PlaylistViewModel @Inject constructor(
             rawLocalPlaylists = local
             val remote = runCatching { ytMusicLibraryManager.playlists.value }.getOrDefault(emptyList())
             val curState = _uiState.value
-            val (all, badges, enrichedSp) = runOffMainIfHeavy(local.size + remote.size + curState.spotifyPlaylists.size) {
+            val (all, badges, enrichedSp) = runOffMainIfHeavy(
+                itemCount = local.size + remote.size + curState.spotifyPlaylists.size,
+                totalTracks = local.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
+            ) {
                 reconcileAllLibrarySources(
                     local = local,
                     remote = remote,
@@ -533,7 +539,7 @@ class PlaylistViewModel @Inject constructor(
                 }
             }
             val nowElapsed = android.os.SystemClock.elapsedRealtime()
-            if (justGeneratedId != null || nowElapsed - lastRemoteSyncElapsedMs >= 15_000L) {
+            if (justGeneratedId != null || nowElapsed - lastRemoteSyncElapsedMs >= 30_000L) {
                 lastRemoteSyncElapsedMs = nowElapsed
                 try {
                     ytMusicLibraryManager.refresh()
@@ -542,6 +548,9 @@ class PlaylistViewModel @Inject constructor(
                 } catch (e: Exception) {
                     android.util.Log.e("PlaylistViewModel", "Error refreshing YT library", e)
                 }
+            }
+            if (justGeneratedId != null || nowElapsed - lastYtPushSyncElapsedMs >= 90_000L) {
+                lastYtPushSyncElapsedMs = nowElapsed
                 runCatching { ytMusicSyncManager.syncNow("playlist_open") }
             }
         }
@@ -669,6 +678,19 @@ class PlaylistViewModel @Inject constructor(
         }
         if (spotifyLiked.isEmpty() && localLikedTracks.isEmpty()) return playlist
 
+        val cacheKey = UnifiedLikedCacheKey(
+            playlistId = playlist.id,
+            localCount = playlist.tracks.size,
+            localFirst = playlist.tracks.firstOrNull()?.key,
+            localLast = playlist.tracks.lastOrNull()?.key,
+            spotifyCount = spotifyLiked.size,
+            spotifyFirst = spotifyLiked.firstOrNull()?.key,
+            localLikedUrlsCount = localLikedUrls.size,
+        )
+        unifiedLikedCache?.let { (cachedKey, cachedPlaylist) ->
+            if (cachedKey == cacheKey) return cachedPlaylist
+        }
+
         val seenKeys = HashSet<String>((playlist.tracks.size + spotifyLiked.size + localLikedTracks.size) * 2)
         val merged = ArrayList<GeneratedTrack>(playlist.tracks.size + spotifyLiked.size + localLikedTracks.size)
         fun appendUnique(track: GeneratedTrack) {
@@ -682,25 +704,33 @@ class PlaylistViewModel @Inject constructor(
         playlist.tracks.forEach(::appendUnique)
         spotifyLiked.forEach(::appendUnique)
         localLikedTracks.forEach(::appendUnique)
-        return playlist.copy(tracks = merged, remoteTrackCount = null)
+        return playlist.copy(tracks = merged, remoteTrackCount = null).also {
+            unifiedLikedCache = cacheKey to it
+        }
     }
 
     private suspend inline fun <T> runOffMainIfHeavy(
         itemCount: Int,
+        totalTracks: Int = 0,
         crossinline block: () -> T,
-    ): T = if (itemCount > 10) {
+    ): T = if (itemCount > 10 || totalTracks > 100) {
         withContext(kotlinx.coroutines.Dispatchers.Default) { block() }
     } else {
         block()
     }
 
     private fun recomputeLibraryOffMain() {
-        viewModelScope.launch {
+        recomputeJob?.cancel()
+        recomputeJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(50L)
             val cur = _uiState.value
             val readVersions = trackMoveVersions.toMap()
             val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
             val remote = ytMusicLibraryManager.playlists.value
-            val (deduped, badges, enrichedSp) = runOffMainIfHeavy(localSource.size + remote.size + cur.spotifyPlaylists.size) {
+            val (deduped, badges, enrichedSp) = runOffMainIfHeavy(
+                itemCount = localSource.size + remote.size + cur.spotifyPlaylists.size,
+                totalTracks = localSource.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
+            ) {
                 reconcileAllLibrarySources(
                     local = localSource,
                     remote = remote,
@@ -964,6 +994,36 @@ class PlaylistViewModel @Inject constructor(
 
     fun removeTrack(playlistId: Long, index: Int) {
         val before = _uiState.value.detailPlaylist?.takeIf { it.id == playlistId }
+        val removedTrack = before?.tracks?.getOrNull(index)
+        if (before != null && before.mode == LIKED_SONGS_MODE && removedTrack != null) {
+            // Removing from the unified Liked Songs playlist must unlike visually everywhere
+            // (Onyx, YouTube Music, Spotify, Last.fm, and player heart icons) right away!
+            val nextTracks = before.tracks.filterIndexed { trackIndex, _ -> trackIndex != index }
+            _uiState.update { current ->
+                current.copy(
+                    detailPlaylist = before.copy(tracks = nextTracks),
+                    toastMessage = "Removed from Liked Songs",
+                )
+            }
+            viewModelScope.launch {
+                runCatching {
+                    val playable = com.lastwave.app.playback.PlayableTrack(
+                        title = removedTrack.name,
+                        artist = removedTrack.artist,
+                        album = removedTrack.album,
+                        artworkUrl = removedTrack.artworkUrl,
+                        playbackUrl = removedTrack.url.takeIf { it.isNotBlank() },
+                        videoId = removedTrack.youtubeVideoIdOrNull(),
+                        durationMs = removedTrack.durationMs,
+                        spotifyId = removedTrack.spotifyId,
+                        isrc = removedTrack.isrc,
+                    )
+                    trackLikeController.setLiked(playable, false)
+                }
+                load()
+            }
+            return
+        }
         if (playlistId < 0L && before != null && index in before.tracks.indices) {
             _uiState.update { current ->
                 current.copy(
@@ -1351,234 +1411,6 @@ class PlaylistViewModel @Inject constructor(
         viewModelScope.launch {
             artworkRepository.forceRefresh(name, artist)
             load()
-        }
-    }
-
-    // ── Playlist Diagnostic Export, Full Snapshot Backup/Restore & Reversible Quick Fix ──
-
-    fun openDiagnosticSheet() {
-        _diagnosticState.update {
-            it.copy(
-                isVisible = true,
-                statusMessage = null,
-                errorMessage = null,
-                hasUndoAvailable = diagnosticAndFixManager.hasUndoAvailable.value,
-                lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
-            )
-        }
-    }
-
-    fun dismissDiagnosticSheet() {
-        _diagnosticState.update { it.copy(isVisible = false, pendingImportBackup = null) }
-    }
-
-    fun runDiagnosticScan() {
-        viewModelScope.launch {
-            _diagnosticState.update {
-                it.copy(isBusy = true, progressMessage = "Starting multi-service scan…", statusMessage = null, errorMessage = null)
-            }
-            try {
-                val report = diagnosticAndFixManager.runFullDiagnosticScan { msg ->
-                    _diagnosticState.update { it.copy(progressMessage = msg) }
-                }
-                val plan = diagnosticAndFixManager.buildQuickFixPlan(report)
-                _diagnosticState.update {
-                    it.copy(
-                        isBusy = false,
-                        progressMessage = "",
-                        report = report,
-                        quickFixPlan = plan,
-                        statusMessage = "Scan complete: ${report.duplicateGroups.size} duplicate group(s), ${report.anomalies.size} anomaly flag(s).",
-                    )
-                }
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Exception) {
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Scan failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun shareDiagnosticReport() {
-        val report = _diagnosticState.value.report ?: return
-        runCatching {
-            val filename = diagnosticAndFixManager.shareDiagnosticReport(report)
-            _diagnosticState.update { it.copy(statusMessage = "Shared $filename") }
-        }.onFailure { e ->
-            _diagnosticState.update { it.copy(errorMessage = "Export failed: ${e.message}") }
-        }
-    }
-
-    fun saveDiagnosticToUri(uri: android.net.Uri) {
-        val report = _diagnosticState.value.report ?: return
-        viewModelScope.launch {
-            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Saving diagnostic JSON…", errorMessage = null) }
-            runCatching {
-                val bytes = diagnosticAndFixManager.exportDiagnosticToUri(uri, report)
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", statusMessage = "Saved diagnostic report (${bytes / 1024} KB).")
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Could not save file: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun createAndSaveBackupToUri(uri: android.net.Uri) {
-        viewModelScope.launch {
-            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Capturing full services snapshot…", errorMessage = null) }
-            runCatching {
-                val backup = diagnosticAndFixManager.createFullSnapshotBackup(
-                    existingReport = _diagnosticState.value.report,
-                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
-                val bytes = diagnosticAndFixManager.exportBackupToUri(uri, backup)
-                _diagnosticState.update {
-                    it.copy(
-                        isBusy = false,
-                        progressMessage = "",
-                        pendingBackup = backup,
-                        statusMessage = "Saved full exact backup (${bytes / 1024} KB — ${backup.onyxPlaylists.size} Onyx, ${backup.spotifyPlaylists.size} Spotify, ${backup.ytMusicPlaylists.size} YT Music).",
-                    )
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Backup failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun createAndShareBackup() {
-        viewModelScope.launch {
-            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Capturing full services snapshot…", errorMessage = null) }
-            runCatching {
-                val backup = diagnosticAndFixManager.createFullSnapshotBackup(
-                    existingReport = _diagnosticState.value.report,
-                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
-                val filename = diagnosticAndFixManager.shareBackupSnapshot(backup)
-                _diagnosticState.update {
-                    it.copy(
-                        isBusy = false,
-                        progressMessage = "",
-                        pendingBackup = backup,
-                        statusMessage = "Shared full exact backup ($filename).",
-                    )
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Backup share failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun loadImportBackupFromUri(uri: android.net.Uri) {
-        viewModelScope.launch {
-            _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Reading backup file…", errorMessage = null) }
-            runCatching {
-                val raw = fileExportHelper.readTextFromUri(uri)
-                    ?: throw IllegalStateException("Could not read selected file.")
-                val backup = diagnosticAndFixManager.decodeBackupJson(raw)
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", pendingImportBackup = backup)
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Invalid backup file: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun dismissImportBackupConfirm() {
-        _diagnosticState.update { it.copy(pendingImportBackup = null) }
-    }
-
-    fun confirmRestoreBackup(restoreRemoteServices: Boolean) {
-        val snapshot = _diagnosticState.value.pendingImportBackup ?: return
-        viewModelScope.launch {
-            _diagnosticState.update {
-                it.copy(isBusy = true, pendingImportBackup = null, progressMessage = "Restoring exact backup state…", errorMessage = null)
-            }
-            runCatching {
-                val res = diagnosticAndFixManager.restoreFromSnapshot(
-                    snapshot = snapshot,
-                    restoreRemoteServices = restoreRemoteServices,
-                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
-                load()
-                val warnNote = if (res.warnings.isNotEmpty()) " (${res.warnings.size} warning(s))" else ""
-                _diagnosticState.update {
-                    it.copy(
-                        isBusy = false,
-                        progressMessage = "",
-                        statusMessage = "Restored exact snapshot: ${res.onyxPlaylistsRestored} Onyx, ${res.spotifyPlaylistsRestored} Spotify, ${res.ytPlaylistsRestored} YT Music$warnNote.",
-                        errorMessage = res.warnings.takeIf { w -> w.isNotEmpty() }?.joinToString("\n"),
-                    )
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Restore failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun applyQuickFix(includeRemoteTrackSync: Boolean) {
-        val plan = _diagnosticState.value.quickFixPlan ?: return
-        viewModelScope.launch {
-            _diagnosticState.update {
-                it.copy(isBusy = true, progressMessage = "Preparing safe Quick Fix…", statusMessage = null, errorMessage = null)
-            }
-            runCatching {
-                val result = diagnosticAndFixManager.applyQuickFix(
-                    plan = plan,
-                    includeRemoteTrackSync = includeRemoteTrackSync,
-                ) { msg -> _diagnosticState.update { it.copy(progressMessage = msg) } }
-                load()
-                _diagnosticState.update {
-                    it.copy(
-                        isBusy = false,
-                        progressMessage = "",
-                        quickFixPlan = null,
-                        statusMessage = "Quick Fix complete: ${result.summary}. Tap 'Undo Quick Fix Changes' above anytime to revert.",
-                    )
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = "Quick Fix failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    fun undoLastQuickFix() {
-        viewModelScope.launch {
-            _diagnosticState.update {
-                it.copy(isBusy = true, progressMessage = "Undoing Quick Fix changes…", statusMessage = null, errorMessage = null)
-            }
-            val result = diagnosticAndFixManager.undoLastQuickFix { msg ->
-                _diagnosticState.update { it.copy(progressMessage = msg) }
-            }
-            result.onSuccess { msg ->
-                load()
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", statusMessage = msg)
-                }
-            }.onFailure { e ->
-                _diagnosticState.update {
-                    it.copy(isBusy = false, progressMessage = "", errorMessage = e.message ?: "Undo failed")
-                }
-            }
         }
     }
 }

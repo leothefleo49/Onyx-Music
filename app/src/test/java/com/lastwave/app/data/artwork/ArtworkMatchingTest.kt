@@ -9,7 +9,7 @@ class ArtworkMatchingTest {
     @Test
     fun testHighResProvidersSet() {
         assertThat(ArtworkNormalizer.HIGH_RES_PROVIDERS).containsExactly(
-            "spotify", "apple", "itunes_artist_credits_v2", "tidal", "deezer", "lastfm", "youtube_music", "ytmusic"
+            "spotify_v3", "apple_v3", "itunes_artist_credits_v3", "tidal_v3", "deezer_v3", "lastfm_v3", "youtube_music_v3"
         )
         assertThat(ArtworkNormalizer.HIGH_RES_PROVIDERS).doesNotContain("youtube")
         assertThat(ArtworkNormalizer.HIGH_RES_PROVIDERS).doesNotContain("none")

@@ -50,7 +50,6 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -205,7 +204,6 @@ fun PlaylistScreen(
     viewModel: PlaylistViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     val playbackState by musicPlayer.listPlaybackState.collectAsStateWithLifecycle()
@@ -278,11 +276,6 @@ fun PlaylistScreen(
                         ) { selectedPlaylists = setOf() }
                     } else {
                         com.lastwave.app.ui.recognition.MusicRecognitionButton(key = "recognition_library")
-                        HeaderActionIcon(
-                            Icons.Filled.CloudSync,
-                            "Playlist Diagnostics, Backup & Quick Fix",
-                            viewModel::openDiagnosticSheet,
-                        )
                         HeaderActionIcon(
                             Icons.Filled.Add,
                             stringResource(R.string.pl_create_cd),
@@ -917,21 +910,6 @@ fun PlaylistScreen(
             onRefreshArtwork = { viewModel.refreshArtwork(track.name, track.artist) },
         )
     }
-
-    PlaylistDiagnosticSheet(
-        state = diagnosticState,
-        onDismiss = viewModel::dismissDiagnosticSheet,
-        onScanAll = viewModel::runDiagnosticScan,
-        onShareDiagnostic = viewModel::shareDiagnosticReport,
-        onSaveDiagnosticToUri = viewModel::saveDiagnosticToUri,
-        onCreateAndSaveBackupToUri = viewModel::createAndSaveBackupToUri,
-        onCreateAndShareBackup = viewModel::createAndShareBackup,
-        onPickImportBackupUri = viewModel::loadImportBackupFromUri,
-        onConfirmImportBackup = viewModel::confirmRestoreBackup,
-        onDismissImportConfirm = viewModel::dismissImportBackupConfirm,
-        onApplyQuickFix = viewModel::applyQuickFix,
-        onUndoQuickFix = viewModel::undoLastQuickFix,
-    )
 }
 
 private fun SavedPlaylist.matchesPlaylistSearch(query: String): Boolean =

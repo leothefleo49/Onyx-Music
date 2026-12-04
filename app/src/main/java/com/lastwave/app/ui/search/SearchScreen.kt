@@ -179,6 +179,11 @@ fun SearchScreen(
         keyboardController?.show()
     }
 
+    Surface(
+        color = MaterialTheme.colorScheme.background,
+        contentColor = MaterialTheme.colorScheme.onBackground,
+        modifier = Modifier.fillMaxSize(),
+    ) {
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
@@ -364,6 +369,11 @@ fun SearchScreen(
                         state.suggestions.filter { !matchingRecent.contains(it) }.distinct()
                     }
 
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
                     LazyColumn(
                         contentPadding = PaddingValues(
                             top = 8.dp,
@@ -441,6 +451,7 @@ fun SearchScreen(
                                 onInsert = { viewModel.setQuery(suggestion) },
                             )
                         }
+                    }
                     }
                 }
 
@@ -614,6 +625,7 @@ fun SearchScreen(
         }
     }
     }
+    }
 
     menuTarget?.let { target ->
         TrackContextMenuSheet(
@@ -693,19 +705,32 @@ private fun SuggestionRow(
             Icon(
                 if (isHistory) Icons.Filled.History else Icons.Filled.Search,
                 contentDescription = null,
-                tint = if (isHistory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (isHistory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.size(22.dp),
             )
         }
-        Text(
-            text = annotated,
-            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Column(
             modifier = Modifier
                 .weight(1f)
                 .padding(horizontal = 14.dp),
-        )
+        ) {
+            Text(
+                text = annotated,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (song != null && !song.artist.isNullOrBlank()) {
+                Text(
+                    text = song.artist,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         IconButton(
             onClick = onInsert,
             modifier = Modifier.size(32.dp),
@@ -713,7 +738,7 @@ private fun SuggestionRow(
             Icon(
                 Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = stringResource(R.string.search_insert_cd),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier
                     .size(18.dp)
                     .graphicsLayer { rotationZ = 135f },
@@ -740,11 +765,23 @@ private fun buildHighlightedSuggestion(
     highlightColor: Color,
 ): AnnotatedString {
     val q = query.trim()
-    if (q.isEmpty()) return AnnotatedString(suggestion)
+    if (q.isEmpty()) {
+        return buildAnnotatedString {
+            withStyle(SpanStyle(color = baseColor, fontWeight = FontWeight.Medium)) {
+                append(suggestion)
+            }
+        }
+    }
     val lowerSug = suggestion.lowercase()
     val lowerQ = q.lowercase()
     val idx = lowerSug.indexOf(lowerQ)
-    if (idx < 0) return AnnotatedString(suggestion)
+    if (idx < 0) {
+        return buildAnnotatedString {
+            withStyle(SpanStyle(color = baseColor, fontWeight = FontWeight.Medium)) {
+                append(suggestion)
+            }
+        }
+    }
 
     return buildAnnotatedString {
         if (idx > 0) {

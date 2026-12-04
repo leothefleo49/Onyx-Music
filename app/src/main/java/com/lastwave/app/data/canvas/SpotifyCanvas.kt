@@ -74,22 +74,25 @@ class SpotifyCanvas @Inject constructor(
         }
 
         try {
-            // 1. Search for matching track on Spotify Pathfinder, falling back to Web API search
+            // 1. Search for matching track on Spotify Pathfinder, falling back to Web API search.
+            // Both paths strictly verify title + artist + version so a remix/obscure track
+            // NEVER pulls a different song's Canvas video or lyrics.
             val trackMatch = searchTrack(personalToken, clientToken, title, artist, durationMs)
-            val trackId = trackMatch?.resolvedId ?: searchTrackFallback(personalToken, title, artist, durationMs)
+            val fallbackMatch = if (trackMatch?.resolvedId == null) {
+                searchTrackFallbackDetailed(personalToken, title, artist, durationMs)
+            } else null
+            val trackId = trackMatch?.resolvedId ?: fallbackMatch?.id
                 ?: run {
-                    Log.d(TAG, "No Spotify track matched '$title' - '$artist'")
+                    Log.d(TAG, "No verified Spotify track matched '$title' - '$artist'")
                     return@withContext null
                 }
-            val trackTitle = trackMatch?.name ?: title
-            // Every credited artist, not only the first: the answer is checked against the
-            // track that is playing, and a collaboration is only credited when all of its
-            // artists are accounted for.
+            val trackTitle = trackMatch?.name ?: fallbackMatch?.title ?: return@withContext null
             val trackArtist = trackMatch?.artists?.items
                 ?.mapNotNull { it.profile?.name }
                 ?.takeIf { it.isNotEmpty() }
                 ?.joinToString(", ")
-                ?: artist
+                ?: fallbackMatch?.artist
+                ?: return@withContext null
 
             // 2. Fetch the canvas: the protobuf route first, the web player query second
             val canvasUrl = fetchCanvasUrl(personalToken, clientToken, trackId)
@@ -98,12 +101,12 @@ class SpotifyCanvas @Inject constructor(
                     return@withContext null
                 }
 
-            Log.d(TAG, "Spotify canvas found for '$title' - '$artist' (track $trackId)")
+            Log.d(TAG, "Spotify canvas found for '$title' - '$artist' (track $trackId: '$trackTitle' by '$trackArtist')")
             CanvasArtwork(
                 url = canvasUrl,
                 tallUrl = canvasUrl,
-                title = title,
-                artist = artist,
+                title = trackTitle,
+                artist = trackArtist,
                 album = album,
                 source = CanvasSource.SPOTIFY,
             )
@@ -113,12 +116,25 @@ class SpotifyCanvas @Inject constructor(
         }
     }
 
+    internal data class FallbackTrackMatch(
+        val id: String,
+        val title: String,
+        val artist: String,
+    )
+
     internal fun searchTrackFallback(
         personalToken: String,
         title: String,
         artist: String,
         durationMs: Long? = null,
-    ): String? {
+    ): String? = searchTrackFallbackDetailed(personalToken, title, artist, durationMs)?.id
+
+    internal fun searchTrackFallbackDetailed(
+        personalToken: String,
+        title: String,
+        artist: String,
+        durationMs: Long? = null,
+    ): FallbackTrackMatch? {
         val query = "$title $artist"
         val url = "https://api.spotify.com/v1/search?type=track&q=${Uri.encode(query)}&limit=5"
         val request = Request.Builder()
@@ -140,19 +156,29 @@ class SpotifyCanvas @Inject constructor(
             val items = parsed?.tracks?.items.orEmpty()
             if (items.isEmpty()) return@use null
 
+            val verified = items.filter { item ->
+                val itemName = item.name.orEmpty()
+                val itemArtist = item.artists.mapNotNull { it.name }.joinToString(", ")
+                isVerifiedSpotifyCandidate(itemName, itemArtist, title, artist)
+            }
+            if (verified.isEmpty()) return@use null
+
             val bestMatch = if (durationMs != null && durationMs > 0) {
-                items.minByOrNull { item ->
+                verified.minByOrNull { item ->
                     val itemDuration = item.duration_ms ?: 0L
                     if (itemDuration > 0) abs(itemDuration - durationMs) else Long.MAX_VALUE
-                } ?: items.firstOrNull()
+                } ?: verified.firstOrNull()
             } else {
-                items.firstOrNull { item ->
+                verified.firstOrNull { item ->
                     val itemName = item.name.orEmpty()
                     itemName.equals(title, ignoreCase = true) ||
                         itemName.normalizeForMatch() == title.normalizeForMatch()
-                } ?: items.firstOrNull()
+                } ?: verified.firstOrNull()
             }
-            bestMatch?.id
+            val id = bestMatch?.id ?: return@use null
+            val name = bestMatch.name ?: return@use null
+            val artistStr = bestMatch.artists.mapNotNull { it.name }.joinToString(", ")
+            FallbackTrackMatch(id = id, title = name, artist = artistStr)
         }
     }
 
@@ -207,7 +233,7 @@ class SpotifyCanvas @Inject constructor(
             }
 
             if (items.isNotEmpty()) {
-                val match = pickBestTrack(items, title, durationMs)
+                val match = pickBestTrack(items, title, artist, durationMs)
                 if (match != null) return match
             }
         }
@@ -245,7 +271,7 @@ class SpotifyCanvas @Inject constructor(
                 }
 
                 if (items.isNotEmpty()) {
-                    val match = pickBestTrack(items, title, durationMs)
+                    val match = pickBestTrack(items, title, artist, durationMs)
                     if (match != null) return match
                 }
             }
@@ -255,27 +281,52 @@ class SpotifyCanvas @Inject constructor(
     }
 
     /**
-     * The track that the search returned which is most likely the one being played.
-     *
-     * A running time settles it when both sides know one: the same recording is the same
-     * length, and a studio take and a live one of the same song are not.
+     * Picks the Spotify search result that strictly matches BOTH title (including version/take)
+     * AND artist. Never blindly falls back to an unrelated search hit.
      */
     private fun pickBestTrack(
         items: List<SpotifySearchResponse.Data.Search.TracksV2.Items.Item.TrackData>,
         title: String,
+        artist: String,
         durationMs: Long?,
     ): SpotifySearchResponse.Data.Search.TracksV2.Items.Item.TrackData? {
+        val verified = items.filter { item ->
+            val itemName = item.name.orEmpty()
+            val itemArtist = item.artists?.items.orEmpty()
+                .mapNotNull { it.profile?.name }
+                .joinToString(", ")
+            isVerifiedSpotifyCandidate(itemName, itemArtist, title, artist)
+        }
+        if (verified.isEmpty()) return null
+
         if (durationMs != null && durationMs > 0) {
-            return items.minByOrNull { item ->
+            return verified.minByOrNull { item ->
                 val itemDuration = item.duration?.totalMilliseconds?.toLong() ?: 0L
                 if (itemDuration > 0) abs(itemDuration - durationMs) else Long.MAX_VALUE
-            } ?: items.firstOrNull()
+            } ?: verified.firstOrNull()
         }
-        return items.firstOrNull { item ->
+        return verified.firstOrNull { item ->
             val itemName = item.name.orEmpty()
             itemName.equals(title, ignoreCase = true) ||
                 itemName.normalizeForMatch() == title.normalizeForMatch()
-        } ?: items.firstOrNull()
+        } ?: verified.firstOrNull()
+    }
+
+    private fun isVerifiedSpotifyCandidate(
+        candTitle: String,
+        candArtist: String,
+        wantTitle: String,
+        wantArtist: String,
+    ): Boolean {
+        if (candTitle.isBlank()) return false
+        if (wantArtist.isNotBlank() && candArtist.isBlank()) return false
+        val probe = CanvasArtwork(
+            url = "",
+            title = candTitle,
+            artist = candArtist,
+            source = CanvasSource.SPOTIFY,
+        )
+        return probe.matches(wantTitle, wantArtist, wantAlbum = null)
     }
 
     /**

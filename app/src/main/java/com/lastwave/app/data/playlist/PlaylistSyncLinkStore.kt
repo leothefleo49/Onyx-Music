@@ -181,16 +181,22 @@ class PlaylistSyncLinkStore @Inject constructor(
                 NON_ALNUM_SPACE.replace(stripped.lowercase(Locale.ROOT), " "),
                 " ",
             ).trim()
+            // Preserve emoji-only / symbol-only titles (e.g. "🦋") instead of treating them as blank/generic.
+            if (norm.isBlank()) return stripped.lowercase(Locale.ROOT)
             if (norm in GENERIC_PLAYLIST_TITLES) return ""
             return norm
         }
 
         fun isGenericPlaceholderTitle(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) return true
             val norm = MULTI_SPACE.replace(
-                NON_ALNUM_SPACE.replace(raw.trim().lowercase(Locale.ROOT), " "),
+                NON_ALNUM_SPACE.replace(trimmed.lowercase(Locale.ROOT), " "),
                 " ",
             ).trim()
-            return norm.isBlank() || norm in GENERIC_PLAYLIST_TITLES
+            // Emoji-only titles (e.g. "🦋") strip to blank under NON_ALNUM_SPACE but are intentional user titles.
+            if (norm.isBlank()) return false
+            return norm in GENERIC_PLAYLIST_TITLES
         }
 
         fun trackIdentityKeys(title: String, artist: String, isrc: String? = null, spotifyId: String? = null, videoId: String? = null): Set<String> {
@@ -257,6 +263,8 @@ class PlaylistSyncLinkStore @Inject constructor(
         ): Boolean {
             val normA = normalizePlaylistTitle(titleA)
             val normB = normalizePlaylistTitle(titleB)
+            val genericA = isGenericPlaceholderTitle(titleA)
+            val genericB = isGenericPlaceholderTitle(titleB)
             val sameNormTitle = normA.isNotBlank() && normA == normB
 
             // 1. Same normalized title + meaningful track overlap (or either side has no cached tracks yet)
@@ -264,11 +272,13 @@ class PlaylistSyncLinkStore @Inject constructor(
                 if (overlap.minSize == 0) return true
                 if (overlap.containment >= 0.50 || overlap.jaccard >= 0.40) return true
             }
-            // 2. Different titles / artwork / slight count mismatch (111 vs 110): strong track overlap proves identity!
-            if (overlap.minSize >= 3 && overlap.jaccard >= 0.65) return true
-            if (overlap.minSize >= 5 && overlap.containment >= 0.80 && overlap.sharedCount >= 5) return true
-            // 3. Truncated generic "Playlist" stub (e.g., 10 tracks all inside a larger Spotify/YT playlist)
-            if ((isGenericPlaceholderTitle(titleA) || isGenericPlaceholderTitle(titleB)) &&
+            // 2. Different real titles / artwork / slight count drift (e.g. 111 vs 110):
+            //    require strong symmetric Jaccard similarity (>= 0.65) so a 1,300-track mega-playlist
+            //    NEVER swallows smaller themed playlists that share tracks with it!
+            if (!genericA && !genericB && overlap.minSize >= 3 && overlap.jaccard >= 0.65) return true
+            // 3. Truncated generic "Playlist" stub (e.g. 10 tracks all inside a larger named playlist).
+            //    Only match one generic stub against a real named playlist, never two generic stubs blindly.
+            if ((genericA != genericB) &&
                 overlap.minSize >= 4 && overlap.containment >= 0.80
             ) {
                 return true

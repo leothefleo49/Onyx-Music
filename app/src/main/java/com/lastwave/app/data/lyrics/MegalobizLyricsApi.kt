@@ -26,7 +26,7 @@ class MegalobizLyricsApi @Inject constructor(
             ?.build()
             ?: return@withContext null
         val results = get(searchUrl.toString()) ?: return@withContext null
-        val path = lrcPathFromSearch(results) ?: return@withContext null
+        val path = verifiedLrcPathFromSearch(results, title, artist) ?: return@withContext null
         val page = get(BASE + path.replace("&amp;", "&")) ?: return@withContext null
         lrcLinesFromPage(page)
     }
@@ -49,6 +49,34 @@ class MegalobizLyricsApi @Inject constructor(
 
     internal fun lrcPathFromSearch(results: String): String? =
         LRC_LINK.find(results)?.groupValues?.get(1)
+
+    internal fun verifiedLrcPathFromSearch(results: String, title: String, artist: String): String? {
+        val cleanTitle = LrclibLyricsApi.cleanTrackTitle(title)
+        val cleanArtist = LrclibLyricsApi.cleanArtistName(artist)
+        for (match in LRC_LINK.findAll(results)) {
+            val href = match.groupValues[1]
+            val slug = href.substringAfterLast('/')
+                .substringBefore('?')
+                .replace(Regex("""\.\d+$"""), "")
+                .replace('+', ' ')
+                .replace('-', ' ')
+                .replace('_', ' ')
+                .trim()
+            if (slug.isBlank()) continue
+            val normSlug = com.lastwave.app.data.music.TextMatch.normalize(slug)
+            val slugWords = normSlug.split(' ').filter(String::isNotBlank).toSet()
+            val titleTokens = com.lastwave.app.data.music.TextMatch.tokens(cleanTitle)
+            if (titleTokens.isEmpty() || !slugWords.containsAll(titleTokens)) continue
+            if (!LrclibLyricsApi.sameVersion(title, slug)) continue
+            if (cleanArtist.isNotBlank()) {
+                val artistTokens = com.lastwave.app.data.music.TextMatch.tokens(cleanArtist)
+                    .ifEmpty { com.lastwave.app.data.music.TextMatch.normalize(cleanArtist).split(' ').filter(String::isNotBlank).toSet() }
+                if (artistTokens.isNotEmpty() && !slugWords.containsAll(artistTokens)) continue
+            }
+            return href
+        }
+        return null
+    }
 
     internal fun lrcLinesFromPage(page: String): List<LyricLine>? {
         val raw = LRC_BODY.find(page)?.groupValues?.get(1) ?: return null

@@ -34,9 +34,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 
 private const val TAG = "PlaylistDiagFix"
 private const val UNDO_FILE_NAME = "playlist_quickfix_undo_v1.json"
@@ -359,11 +362,17 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
             }.getOrDefault(emptyList())
             spUserPlaylists.forEachIndexed { idx, sp ->
                 onProgress?.invoke("Scanning Spotify (${idx + 1}/${spUserPlaylists.size}): ${sp.name}")
+                if (idx > 0 && spUserPlaylists.size > 15) {
+                    // Pace large-library scans gently to avoid tripping Spotify HTTP 429 halfway through
+                    // (which would force fallback to the 100-track public embed scraper).
+                    kotlinx.coroutines.delay(90L)
+                }
                 val full = runCatching { spotifyPlaylistImporter.fetchPlaylist(sp.id, forceRefresh = true) }.getOrNull()
                 val link = existingLinks.firstOrNull { it.spotifyPlaylistId == sp.id }
                 val rows = full?.rows.orEmpty()
                 val earliestMs = full?.createdAtMillis ?: sp.createdAtMillis
                 val latestMs = rows.mapNotNull { spotifyPlaylistImporter.parseIsoTimestampMillis(it.addedAt) }.maxOrNull()
+                val reportedCount = listOfNotNull(sp.trackCount, rows.size.takeIf { it > 0 }).maxOrNull() ?: rows.size
                 spotifyEntries += DiagnosticPlaylistEntry(
                     service = "spotify",
                     id = sp.id,
@@ -372,7 +381,7 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                     subtitleOrDescription = sp.description,
                     owner = full?.author ?: sp.ownerName,
                     artworkUrl = full?.artworkUrl ?: sp.artworkUrl,
-                    reportedTrackCount = sp.trackCount ?: rows.size,
+                    reportedTrackCount = reportedCount,
                     fetchedTrackCount = rows.size,
                     createdAtMillis = earliestMs,
                     createdAtIso = earliestMs?.let(::formatIsoUtc),
@@ -508,6 +517,11 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         }
 
         val pairReasons = HashMap<Pair<Int, Int>, Pair<TrackOverlapMetrics, String>>()
+        val genericFlags = BooleanArray(allEntries.size) {
+            PlaylistSyncLinkStore.isGenericPlaceholderTitle(allEntries[it].title)
+        }
+        // Phase 1: Union ONLY pairs of non-generic playlists (plus explicit links) so a generic
+        // "Playlist" stub can never transitively bridge two unrelated named playlists together.
         for (i in allEntries.indices) {
             for (j in i + 1 until allEntries.size) {
                 val a = allEntries[i]
@@ -516,6 +530,7 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                     (a.linkedSpotifyId != null && a.linkedSpotifyId == b.linkedSpotifyId) ||
                         (a.linkedYtId != null && a.linkedYtId == b.linkedYtId) ||
                         (a.linkedLocalId != null && a.linkedLocalId == b.linkedLocalId)
+                if (!explicitLink && (genericFlags[i] || genericFlags[j])) continue
                 val overlap = PlaylistSyncLinkStore.computeTrackOverlap(keySetsByEntry[i], keySetsByEntry[j])
                 val sameLogical = explicitLink || PlaylistSyncLinkStore.areSameLogicalPlaylist(a.title, b.title, overlap)
                 if (sameLogical) {
@@ -525,10 +540,38 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                         PlaylistSyncLinkStore.normalizePlaylistTitle(a.title) == PlaylistSyncLinkStore.normalizePlaylistTitle(b.title) &&
                             PlaylistSyncLinkStore.normalizePlaylistTitle(a.title).isNotBlank() ->
                             "Same title (${(overlap.containment * 100).toInt()}% track overlap)"
-                        else -> "High track overlap (${overlap.sharedCount}/${overlap.maxSize} tracks, ${(overlap.containment * 100).toInt()}% match)"
+                        else -> "High track overlap (${overlap.sharedCount}/${overlap.maxSize} tracks, ${(overlap.jaccard * 100).toInt()}% Jaccard)"
                     }
                     pairReasons[i to j] = overlap to reason
                 }
+            }
+        }
+        // Phase 2: Attach each generic placeholder stub ONLY to its single best matching named playlist
+        // (highest Jaccard, breaking ties by shared count), preventing transitive chaining!
+        for (i in allEntries.indices) {
+            if (!genericFlags[i]) continue
+            val stub = allEntries[i]
+            var bestTarget = -1
+            var bestOverlap: TrackOverlapMetrics? = null
+            for (j in allEntries.indices) {
+                if (i == j || genericFlags[j]) continue
+                val candidate = allEntries[j]
+                val overlap = PlaylistSyncLinkStore.computeTrackOverlap(keySetsByEntry[i], keySetsByEntry[j])
+                if (PlaylistSyncLinkStore.areSameLogicalPlaylist(stub.title, candidate.title, overlap)) {
+                    val prev = bestOverlap
+                    if (prev == null || overlap.jaccard > prev.jaccard ||
+                        (overlap.jaccard == prev.jaccard && overlap.sharedCount > prev.sharedCount)
+                    ) {
+                        bestTarget = j
+                        bestOverlap = overlap
+                    }
+                }
+            }
+            if (bestTarget >= 0 && bestOverlap != null) {
+                union(i, bestTarget)
+                val key = minOf(i, bestTarget) to maxOf(i, bestTarget)
+                pairReasons[key] = bestOverlap to
+                    "Truncated stub match (${bestOverlap.sharedCount}/${bestOverlap.minSize} tracks inside named playlist)"
             }
         }
 
@@ -634,20 +677,37 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         return dupGroups to anomalies
     }
 
-    /** Formats a [PlaylistDiagnosticReport] as readable JSON. */
+    /** Formats a [PlaylistDiagnosticReport] as readable JSON (for small unit tests/callers). */
     fun encodeDiagnosticJson(report: PlaylistDiagnosticReport): String =
         prettyJson.encodeToString(report)
 
-    /** Shares the diagnostic report JSON via Android Share Sheet & saves a local copy. */
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun writeDiagnosticToTempFile(report: PlaylistDiagnosticReport): File {
+        val outFile = File(context.cacheDir, "playlist_diag_stream.json")
+        java.io.BufferedOutputStream(outFile.outputStream(), 32 * 1024).use { bos ->
+            prettyJson.encodeToStream(report, bos)
+            bos.flush()
+        }
+        return outFile
+    }
+
+    /** Shares the diagnostic report JSON via streaming FileProvider (OOM-safe for 16 MB+ reports). */
     fun shareDiagnosticReport(report: PlaylistDiagnosticReport): String {
-        val content = encodeDiagnosticJson(report)
+        val tmp = writeDiagnosticToTempFile(report)
         val filename = "onyx-playlist-diagnostic-${fileTimestamp()}.json"
-        fileExportHelper.shareFile(filename, content, "application/json")
+        fileExportHelper.shareExistingFile(tmp, filename, "application/json", "Share playlist diagnostic")
+        runCatching { tmp.delete() }
         return filename
     }
 
-    suspend fun exportDiagnosticToUri(uri: Uri, report: PlaylistDiagnosticReport): Long =
-        fileExportHelper.writeTextToUri(uri, encodeDiagnosticJson(report))
+    suspend fun exportDiagnosticToUri(uri: Uri, report: PlaylistDiagnosticReport): Long = withContext(Dispatchers.IO) {
+        val tmp = writeDiagnosticToTempFile(report)
+        try {
+            fileExportHelper.copyFileToUri(tmp, uri)
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
 
     /**
      * Captures a 100% exact pre-change snapshot of Onyx local playlists, link/mapping registries,
@@ -699,8 +759,17 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
                 )
             },
         )
+        @OptIn(ExperimentalSerializationApi::class)
         runCatching {
-            lastBackupFile.writeText(compactJson.encodeToString(snapshot), Charsets.UTF_8)
+            val tmp = File(context.filesDir, "$LAST_BACKUP_FILE_NAME.tmp")
+            java.io.BufferedOutputStream(tmp.outputStream(), 32 * 1024).use { bos ->
+                compactJson.encodeToStream(snapshot, bos)
+                bos.flush()
+            }
+            if (!tmp.renameTo(lastBackupFile)) {
+                tmp.copyTo(lastBackupFile, overwrite = true)
+                tmp.delete()
+            }
         }
         snapshot
     }
@@ -711,14 +780,41 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
     fun decodeBackupJson(raw: String): FullServicesSnapshotBackup =
         compactJson.decodeFromString(raw)
 
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun decodeBackupFromUri(uri: Uri): FullServicesSnapshotBackup = withContext(Dispatchers.IO) {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            java.io.BufferedInputStream(input, 32 * 1024).use { bis ->
+                compactJson.decodeFromStream<FullServicesSnapshotBackup>(bis)
+            }
+        } ?: throw IllegalStateException("Couldn't open selected backup file.")
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun writeBackupToTempFile(snapshot: FullServicesSnapshotBackup): File {
+        val outFile = File(context.cacheDir, "playlist_backup_stream.json")
+        java.io.BufferedOutputStream(outFile.outputStream(), 32 * 1024).use { bos ->
+            prettyJson.encodeToStream(snapshot, bos)
+            bos.flush()
+        }
+        return outFile
+    }
+
     fun shareBackupSnapshot(snapshot: FullServicesSnapshotBackup): String {
+        val tmp = writeBackupToTempFile(snapshot)
         val filename = "onyx-playlist-backup-${fileTimestamp()}.json"
-        fileExportHelper.shareFile(filename, encodeBackupJson(snapshot), "application/json")
+        fileExportHelper.shareExistingFile(tmp, filename, "application/json", "Share full playlist backup")
+        runCatching { tmp.delete() }
         return filename
     }
 
-    suspend fun exportBackupToUri(uri: Uri, snapshot: FullServicesSnapshotBackup): Long =
-        fileExportHelper.writeTextToUri(uri, encodeBackupJson(snapshot))
+    suspend fun exportBackupToUri(uri: Uri, snapshot: FullServicesSnapshotBackup): Long = withContext(Dispatchers.IO) {
+        val tmp = writeBackupToTempFile(snapshot)
+        try {
+            fileExportHelper.copyFileToUri(tmp, uri)
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
 
     /**
      * Deterministically restores Onyx + connected Spotify + connected YouTube Music playlists
@@ -1176,10 +1272,14 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun persistUndoCheckpoint(checkpoint: QuickFixUndoCheckpoint) {
         runCatching {
             val tmp = File(context.filesDir, "$UNDO_FILE_NAME.tmp")
-            tmp.writeText(compactJson.encodeToString(checkpoint), Charsets.UTF_8)
+            java.io.BufferedOutputStream(tmp.outputStream(), 32 * 1024).use { bos ->
+                compactJson.encodeToStream(checkpoint, bos)
+                bos.flush()
+            }
             if (!tmp.renameTo(undoFile)) {
                 tmp.copyTo(undoFile, overwrite = true)
                 tmp.delete()
@@ -1189,9 +1289,12 @@ class PlaylistDiagnosticAndFixManager @Inject constructor(
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private fun loadUndoCheckpoint(): QuickFixUndoCheckpoint? = runCatching {
         if (!undoFile.isFile) return null
-        compactJson.decodeFromString<QuickFixUndoCheckpoint>(undoFile.readText(Charsets.UTF_8))
+        java.io.BufferedInputStream(undoFile.inputStream(), 32 * 1024).use { bis ->
+            compactJson.decodeFromStream<QuickFixUndoCheckpoint>(bis)
+        }
     }.getOrNull()
 
     private fun loadUndoSummary(): String? = loadUndoCheckpoint()?.summary

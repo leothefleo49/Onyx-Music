@@ -578,8 +578,18 @@ fun PlayerHost(
     val chromeDocking by remember { derivedStateOf { chromeCollapse.progress() > 0f } }
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(viewModel) {
+        var activeToast: android.widget.Toast? = null
+        var lastMsg: String? = null
+        var lastAtMs = 0L
         viewModel.toastMessage.collect { msg ->
-            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (msg == lastMsg && now - lastAtMs < 1_200L) return@collect
+            lastMsg = msg
+            lastAtMs = now
+            activeToast?.cancel()
+            activeToast = android.widget.Toast.makeText(context.applicationContext, msg, android.widget.Toast.LENGTH_SHORT).also {
+                it.show()
+            }
         }
     }
     LaunchedEffect(viewModel) {

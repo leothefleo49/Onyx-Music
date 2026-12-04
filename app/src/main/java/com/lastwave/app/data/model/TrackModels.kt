@@ -144,7 +144,12 @@ data class TopTracksFullEnvelope(
 data class TrackInfoAlbum(val image: List<ImageDto> = emptyList())
 
 @Serializable
+data class TrackInfoArtist(val name: String? = null)
+
+@Serializable
 data class TrackInfoDetail(
+    val name: String? = null,
+    val artist: TrackInfoArtist? = null,
     val image: List<ImageDto> = emptyList(),
     val album: TrackInfoAlbum? = null,
 )

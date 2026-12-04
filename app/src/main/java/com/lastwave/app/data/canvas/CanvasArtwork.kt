@@ -51,13 +51,27 @@ data class CanvasArtwork(
      * for the wrong song is worse than no canvas at all.
      */
     fun matches(wantTitle: String, wantArtist: String, wantAlbum: String?): Boolean {
-        val titleOk = title == null || wantTitle.isBlank() || title.titleMatches(wantTitle)
+        if (wantTitle.isNotBlank() && title.isNullOrBlank()) return false
+        if (wantArtist.isNotBlank() && artist.isNullOrBlank()) return false
+
+        val titleOk = wantTitle.isBlank() ||
+            (title != null &&
+                com.lastwave.app.data.lyrics.LrclibLyricsApi.sameVersion(wantTitle, title) &&
+                title.titleMatches(wantTitle))
 
         val titleArtists = splitArtists(wantArtist)
         val ourArtists = splitArtists(artist.orEmpty())
-        val artistOk = artist == null || wantArtist.isBlank() ||
+        val artistOk = wantArtist.isBlank() ||
             (titleArtists.isNotEmpty() && ourArtists.isNotEmpty() &&
-                titleArtists.all { want -> ourArtists.any { it == want || it.contains(want) || want.contains(it) } })
+                titleArtists.all { want ->
+                    ourArtists.any { cand ->
+                        cand == want || (
+                            minOf(cand.length, want.length) >= 4 &&
+                                (" $cand ".contains(" $want ") || " $want ".contains(" $cand ")) &&
+                                (minOf(cand.length, want.length).toDouble() / maxOf(cand.length, want.length)) >= 0.65
+                            )
+                    }
+                })
 
         val albumOk = album.isNullOrBlank() || wantAlbum.isNullOrBlank() ||
             album.normalizeForMatch() == wantAlbum.normalizeForMatch()
@@ -67,12 +81,14 @@ data class CanvasArtwork(
 }
 
 /**
- * Words a title picks up from packaging rather than from the song itself.
+ * Words a title picks up from packaging rather than from a distinct recording take.
+ * Recording takes (remix, mix, edit, live, acoustic, instrumental, dub, demo, version)
+ * are deliberately excluded so a remix never grabs the original track's official Canvas.
  */
 private val PACKAGING_WORDS = setOf(
-    "remaster", "remastered", "live", "mix", "edit", "version", "mono", "stereo",
-    "deluxe", "bonus", "anniversary", "acoustic", "instrumental", "radio", "single",
-    "album", "remix", "dub", "demo", "explicit", "clean", "reissue", "expanded",
+    "remaster", "remastered", "mono", "stereo",
+    "deluxe", "bonus", "anniversary", "radio", "single",
+    "album", "explicit", "clean", "reissue", "expanded",
     "original",
 )
 

@@ -1436,6 +1436,23 @@ object SettingsSearchIndex {
             )
             add(
                 SettingsEntry(
+                    id = "backup.playlist_diagnostics",
+                    title = "Playlist Sync Diagnostics & Quick Fix",
+                    subtitle = "Scan Onyx, Spotify & YouTube Music playlists, export full backups, fix duplicates, and undo changes",
+                    keywords = listOf(
+                        "playlist diagnostics", "quick fix", "duplicate playlists", "sync fix", "undo quick fix",
+                        "spotify sync", "youtube music sync", "playlist backup", "export diagnostic"
+                    ),
+                    icon = Icons.Filled.CloudSync,
+                    iconContainer = { MaterialTheme.colorScheme.secondaryContainer },
+                    iconTint = { MaterialTheme.colorScheme.onSecondaryContainer },
+                    parentTab = SettingsTab.DATA_BACKUP,
+                    section = "Backup & Restore",
+                    type = EntryType.ACTION,
+                )
+            )
+            add(
+                SettingsEntry(
                     id = "backup.clear_all",
                     title = "Reset App & Clear All Data",
                     subtitle = "Remove credentials, playlists, cached audio, and reset all preferences",

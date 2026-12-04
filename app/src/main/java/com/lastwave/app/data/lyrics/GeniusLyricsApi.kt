@@ -166,16 +166,14 @@ class GeniusLyricsApi @Inject constructor(
         } else null
 
         val extractedTitle = when {
-            titleParts != null && titleParts[0].trim().equals(cleanArtist, ignoreCase = true) -> titleParts[1].trim()
-            titleParts != null && titleParts[1].trim().equals(cleanArtist, ignoreCase = true) -> titleParts[0].trim()
-            titleParts != null && titleParts[0].isNotBlank() && titleParts[1].isNotBlank() -> titleParts[1].trim()
+            titleParts != null && cleanArtist.isNotBlank() && titleParts[0].trim().equals(cleanArtist, ignoreCase = true) -> titleParts[1].trim()
+            titleParts != null && cleanArtist.isNotBlank() && titleParts[1].trim().equals(cleanArtist, ignoreCase = true) -> titleParts[0].trim()
             else -> cleanTitle
         }
 
         val extractedArtist = when {
-            titleParts != null && titleParts[0].trim().equals(cleanArtist, ignoreCase = true) -> cleanArtist
-            titleParts != null && titleParts[1].trim().equals(cleanArtist, ignoreCase = true) -> cleanArtist
-            titleParts != null && cleanArtist.isBlank() -> titleParts[0].trim()
+            titleParts != null && cleanArtist.isNotBlank() && titleParts[0].trim().equals(cleanArtist, ignoreCase = true) -> cleanArtist
+            titleParts != null && cleanArtist.isNotBlank() && titleParts[1].trim().equals(cleanArtist, ignoreCase = true) -> cleanArtist
             else -> cleanArtist
         }
 
@@ -190,16 +188,17 @@ class GeniusLyricsApi @Inject constructor(
                 add(SearchAttempt("$extractedArtist $extractedTitle".trim(), extractedTitle, extractedArtist))
             }
             if (extractedArtist.isNotBlank() && titleWithoutBrackets.isNotBlank() && titleWithoutBrackets != extractedTitle) {
-                add(SearchAttempt("$extractedArtist $titleWithoutBrackets".trim(), titleWithoutBrackets, extractedArtist))
+                add(SearchAttempt("$extractedArtist $titleWithoutBrackets".trim(), extractedTitle, extractedArtist))
             }
-            if (cleanTitle != extractedTitle) {
-                add(SearchAttempt("$cleanArtist $cleanTitle".trim(), cleanTitle, cleanArtist))
-                add(SearchAttempt(cleanTitle, extractedTitle, extractedArtist))
+            if (cleanTitle != extractedTitle && extractedArtist.isNotBlank()) {
+                add(SearchAttempt("$extractedArtist $cleanTitle".trim(), cleanTitle, extractedArtist))
             }
-            if (titleWithoutBrackets.isNotBlank()) {
-                add(SearchAttempt(titleWithoutBrackets, titleWithoutBrackets, extractedArtist))
-            } else if (extractedTitle.isNotBlank()) {
-                add(SearchAttempt(extractedTitle, extractedTitle, extractedArtist))
+            if (extractedArtist.isBlank()) {
+                if (titleWithoutBrackets.isNotBlank()) {
+                    add(SearchAttempt(titleWithoutBrackets, extractedTitle, ""))
+                } else if (extractedTitle.isNotBlank()) {
+                    add(SearchAttempt(extractedTitle, extractedTitle, ""))
+                }
             }
         }.distinctBy { it.query }
 
@@ -236,18 +235,29 @@ class GeniusLyricsApi @Inject constructor(
         val normTitle = targetTitle.lowercase()
         val normArtist = targetArtist.lowercase()
         return candidates.mapNotNull { item ->
-            val title = item["title"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: ""
-            val artist = item["artist_names"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: ""
+            val rawTitle = item["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val rawArtist = item["artist_names"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val title = rawTitle.lowercase()
+            val artist = rawArtist.lowercase()
             var score = 0
 
-            val titleMatches = normTitle.isNotBlank() &&
-                (title == normTitle || title.contains(normTitle) || normTitle.contains(title))
-            val artistMatches = normArtist.isNotBlank() &&
-                (artist == normArtist || artist.contains(normArtist) || normArtist.contains(artist))
-            if (!titleMatches && !artistMatches) return@mapNotNull null
+            val titleMatches = targetTitle.isNotBlank() &&
+                LrclibLyricsApi.sameVersion(targetTitle, rawTitle) &&
+                LrclibLyricsApi.titlesMatch(
+                    LrclibLyricsApi.cleanTrackTitle(rawTitle),
+                    LrclibLyricsApi.cleanTrackTitle(targetTitle),
+                    targetArtist,
+                )
+            val artistMatches = targetArtist.isBlank() ||
+                LrclibLyricsApi.artistMatches(
+                    LrclibLyricsApi.cleanArtistName(rawArtist),
+                    LrclibLyricsApi.cleanArtistName(targetArtist),
+                )
+            // Require BOTH title AND artist (when known) so a remix/indie track never pulls another artist's lyrics.
+            if (!titleMatches || !artistMatches) return@mapNotNull null
 
-            if (title == normTitle) score += 50 else if (titleMatches) score += 25
-            if (artistMatches) score += if (artist == normArtist) 40 else 20
+            if (title == normTitle) score += 50 else score += 25
+            if (normArtist.isNotBlank()) score += if (artist == normArtist) 40 else 20
 
             // Threads and translations of the song, not the song itself.
             val path = item["path"]?.jsonPrimitive?.contentOrNull ?: ""

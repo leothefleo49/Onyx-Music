@@ -31,7 +31,7 @@ class LastFmTrackInfoProvider @Inject constructor(
             "method" to "track.getInfo",
             "track" to name,
             "artist" to artist,
-            "autocorrect" to "1",
+            "autocorrect" to "0",
             "api_key" to apiKey,
             "format" to "json",
         )
@@ -49,8 +49,33 @@ class LastFmTrackInfoProvider @Inject constructor(
                 return null
             }
             val parsed = json.decodeFromString<TrackInfoEnvelope>(body)
-            val albumArt = parsed.track?.album?.image?.let { ArtworkNormalizer.bestImageUrl(it) }
-            val trackArt = parsed.track?.image?.let { ArtworkNormalizer.bestImageUrl(it) }
+            val detail = parsed.track ?: return null
+            // Strictly verify returned title & artist so Last.fm never serves a different song's cover art.
+            val gotName = detail.name?.trim().orEmpty()
+            val gotArtist = detail.artist?.name?.trim().orEmpty()
+            if (gotName.isNotBlank() && name.isNotBlank()) {
+                if (!com.lastwave.app.data.lyrics.LrclibLyricsApi.sameVersion(name, gotName) ||
+                    !com.lastwave.app.data.lyrics.LrclibLyricsApi.titlesMatch(
+                        com.lastwave.app.data.lyrics.LrclibLyricsApi.cleanTrackTitle(gotName),
+                        com.lastwave.app.data.lyrics.LrclibLyricsApi.cleanTrackTitle(name),
+                        artist,
+                    )
+                ) {
+                    Log.d(TAG, "Provider: lastfm | Rejected title mismatch: got='$gotName' want='$name'")
+                    return null
+                }
+            }
+            if (artist.isNotBlank() && gotArtist.isNotBlank() &&
+                !com.lastwave.app.data.lyrics.LrclibLyricsApi.artistMatches(
+                    com.lastwave.app.data.lyrics.LrclibLyricsApi.cleanArtistName(gotArtist),
+                    com.lastwave.app.data.lyrics.LrclibLyricsApi.cleanArtistName(artist),
+                )
+            ) {
+                Log.d(TAG, "Provider: lastfm | Rejected artist mismatch: got='$gotArtist' want='$artist'")
+                return null
+            }
+            val albumArt = detail.album?.image?.let { ArtworkNormalizer.bestImageUrl(it) }
+            val trackArt = detail.image.let { ArtworkNormalizer.bestImageUrl(it) }
             val result = albumArt ?: trackArt
             Log.d(TAG, "Provider: lastfm | Track: $name | Artist: $artist | Result: ${if (result != null) "hit" else "miss"}")
             result

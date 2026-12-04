@@ -31,8 +31,9 @@ internal fun isSameSongVideo(
     if (" $wantedTitle " !in " $title ") return false
 
     val candidateWords = (title.split(' ') + TextMatch.normalize(candidateChannel).split(' ')).toSet()
-    val namesArtist = TextMatch.normalize(songArtist).split(' ')
-        .any { it.length >= MIN_ARTIST_WORD_LENGTH && it in candidateWords }
+    val wantedArtistTokens = TextMatch.normalize(songArtist).split(' ').filter { it.isNotBlank() }
+    val namesArtist = wantedArtistTokens.any { it.length >= MIN_ARTIST_WORD_LENGTH && it in candidateWords } ||
+        (wantedArtistTokens.size == 1 && wantedArtistTokens.first().length >= 3 && wantedArtistTokens.first() in candidateWords)
     val claimsOfficialVideo = OFFICIAL_VIDEO_MARKERS.any { it in title }
     if (namesArtist || claimsOfficialVideo) return true
 

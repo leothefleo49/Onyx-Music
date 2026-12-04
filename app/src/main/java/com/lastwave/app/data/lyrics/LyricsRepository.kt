@@ -520,6 +520,10 @@ class LyricsRepository @Inject constructor(
                     onPartialResult(single)
                 }
             }
+            // Remixes, bootlegs, mashups, and compound parenthetical titles (e.g. "wrong things- (shut up my mom is calling)")
+            // are high mismatch risks for metadata-less fuzzy lyrics backends that don't return candidate artist/title
+            // for client-side verification. Skip those blind fuzzy backends unless an exact recording ISRC was verified.
+            val skipBlindFuzzyProviders = isHighMismatchRiskTitle(title) && recordingIsrc.isNullOrBlank()
             // Bounded end-to-end: one slow-drip provider must never hold the
             // panel hostage. Whatever validated fallback exists at the
             // deadline still flows through the normal fallback chain below.
@@ -539,7 +543,7 @@ class LyricsRepository @Inject constructor(
                     if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.BINI_LYRICS)) {
                         requests.add(async<LyricsResult.Success?> { fetchWordFromBini(title, artist, album, durationSeconds, recordingIsrc, biniHit, effectiveVideoId) })
                     }
-                    if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.BETTER_LYRICS)) {
+                    if (!skipBlindFuzzyProviders && !excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.BETTER_LYRICS)) {
                         requests.add(async<LyricsResult.Success?> { fetchWordFromBetterLyrics(title, artist, album, durationSeconds) })
                     }
                     if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.KUGOU)) {
@@ -548,13 +552,13 @@ class LyricsRepository @Inject constructor(
                     if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.SIMP_MUSIC)) {
                         requests.add(async<LyricsResult.Success?> { fetchWordFromSimpMusic(effectiveVideoId, durationSeconds) })
                     }
-                    if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.BETTER_LYRICS_PORTATO)) {
+                    if (!skipBlindFuzzyProviders && !excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.BETTER_LYRICS_PORTATO)) {
                         requests.add(async<LyricsResult.Success?> { fetchWordFromPortato(title, artist, album, durationSeconds) })
                     }
                     if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.LYRICS_PLUS)) {
                         requests.add(async<LyricsResult.Success?> { fetchWordFromLyricsPlus(title, artist, album, durationSeconds, recordingIsrc) })
                     }
-                    if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.UNISON)) {
+                    if (!skipBlindFuzzyProviders && !excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.UNISON)) {
                         requests.add(async<LyricsResult.Success?> { fetchWordFromUnison(title, artist, album, durationSeconds) })
                     }
                     if (!excludedProviders.contains(com.lastwave.app.data.local.LyricsProvider.YOUTUBE_CAPTIONS)) {
@@ -1446,6 +1450,28 @@ class LyricsRepository @Inject constructor(
             SEARCH_CREDITS.forEach { pattern -> name = pattern.replace(name, " ") }
             return name.replace(SEARCH_WHITESPACE, " ").trim().trimEnd(',', '-', '–', '—').trim()
                 .ifBlank { raw.trim() }
+        }
+
+        /**
+         * Detects remixes, mashups, hoodtrap/flip edits, and compound parenthetical titles
+         * (e.g. `"wrong things- (shut up my mom is calling)"`) where blind server-side fuzzy
+         * lyrics endpoints (which don't return candidate track/artist metadata to verify)
+         * frequently return another song's lyrics.
+         */
+        internal fun isHighMismatchRiskTitle(title: String): Boolean {
+            val lower = title.lowercase()
+            if (LrclibLyricsApi.versionTags(title).isNotEmpty()) return true
+            val remixTokens = listOf("remix", "hoodtrap", "mashup", "bootleg", "flip", "slowed", "sped up", "reverb", "chopped")
+            if (remixTokens.any { lower.contains(it) }) return true
+            // Compound title with a long parenthesized non-feat subtitle (e.g. "wrong things- (shut up my mom is calling)")
+            val parenMatches = Regex("""[\(\[]([^\)\]]+)[\)\]]""").findAll(title)
+            for (m in parenMatches) {
+                val inside = m.groupValues[1].trim().lowercase()
+                if (inside.startsWith("feat") || inside.startsWith("ft.") || inside.startsWith("with ") || inside.startsWith("from ")) continue
+                val words = inside.split(Regex("\\s+")).filter { it.length >= 2 }
+                if (words.size >= 3) return true
+            }
+            return false
         }
 
         fun forSearchArtist(raw: String): String =

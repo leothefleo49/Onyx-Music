@@ -195,20 +195,20 @@ class ArtworkRepository @Inject constructor(
                     if (!tidalUrl.isNullOrBlank()) {
                         deezerJob.cancel()
                         spotifyJob.cancel()
-                        return@withContext "tidal" to tidalUrl
+                        return@withContext "tidal_v3" to tidalUrl
                     }
 
                     // Priority 3: Deezer (Pristine 1000x1000 cover_xl art)
                     val deezerUrl = deezerJob.await()
                     if (!deezerUrl.isNullOrBlank()) {
                         spotifyJob.cancel()
-                        return@withContext "deezer" to deezerUrl
+                        return@withContext "deezer_v3" to deezerUrl
                     }
 
                     // Priority 4: Spotify (640x640 art)
                     val spotifyUrl = spotifyJob.await()
                     if (!spotifyUrl.isNullOrBlank()) {
-                        return@withContext "spotify" to spotifyUrl
+                        return@withContext "spotify_v3" to spotifyUrl
                     }
 
                     // Priority 5: YouTube Music's own square album art (1200px).
@@ -216,13 +216,13 @@ class ArtworkRepository @Inject constructor(
                     // YouTube *video* thumbnail is only the last resort.
                     val ytUrl = safeFetch("YouTube Music", qName, qArtist) { fetchYouTubeMusic(qName, qArtist) }
                     if (!ytUrl.isNullOrBlank() && ArtworkNormalizer.isYtMusicThumbnail(ytUrl)) {
-                        return@withContext "youtube_music" to ytUrl
+                        return@withContext "youtube_music_v3" to ytUrl
                     }
 
                     // Priority 6: Last.fm (curated album art), at 770px instead of 300px.
                     val lastFmUrl = safeFetch("Last.fm", qName, qArtist) { lastFm.fetchArtworkUrl(qName, qArtist) }
                     if (!lastFmUrl.isNullOrBlank()) {
-                        return@withContext "lastfm" to ArtworkNormalizer.upgradeLastFm(lastFmUrl)
+                        return@withContext "lastfm_v3" to ArtworkNormalizer.upgradeLastFm(lastFmUrl)
                     }
 
                     // Priority 7: YouTube video thumbnail.
@@ -335,7 +335,7 @@ class ArtworkRepository @Inject constructor(
                     val candVersion = (item["version"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
                     val effectiveCandTitle = if (!candVersion.isNullOrBlank()) "$candTitle ($candVersion)" else candTitle
 
-                    if (!lyricsTitleOk(effectiveCandTitle, name)) continue
+                    if (!lyricsTitleOk(effectiveCandTitle, name, artist)) continue
 
                     if (artist.isNotBlank()) {
                         val artistsArray = (item["artists"] as? kotlinx.serialization.json.JsonArray)
@@ -415,25 +415,26 @@ class ArtworkRepository @Inject constructor(
     }
 
     private fun deezerVerified(item: kotlinx.serialization.json.JsonObject, name: String, artist: String): Boolean {
-        if (!lyricsTitleOk(deezerText(item, "title"), name)) return false
+        if (!lyricsTitleOk(deezerText(item, "title"), name, artist)) return false
         if (artist.isNotBlank() && !lyricsArtistOk(deezerText(item, "artist", "name"), artist)) return false
         return true
     }
 
     private fun deezerScore(item: kotlinx.serialization.json.JsonObject, name: String, artist: String): Int {
         var score = if (deezerText(item, "title").equals(name, ignoreCase = true)) 3
-        else if (lyricsTitleOk(deezerText(item, "title"), name)) 1 else 0
+        else if (lyricsTitleOk(deezerText(item, "title"), name, artist)) 1 else 0
         if (lyricsArtistOk(deezerText(item, "artist", "name"), artist)) score += 2
         return score
     }
 
-    private fun lyricsTitleOk(songTitle: String, title: String): Boolean {
+    private fun lyricsTitleOk(songTitle: String, title: String, artist: String = ""): Boolean {
         if (songTitle.isBlank() || title.isBlank()) return false
         if (songTitle.equals(title, ignoreCase = true)) return true
         if (!com.lastwave.app.data.lyrics.LrclibLyricsApi.sameVersion(title, songTitle)) return false
         return com.lastwave.app.data.lyrics.LrclibLyricsApi.titlesMatch(
             com.lastwave.app.data.lyrics.LrclibLyricsApi.cleanTrackTitle(songTitle),
             com.lastwave.app.data.lyrics.LrclibLyricsApi.cleanTrackTitle(title),
+            artist,
         )
     }
 
@@ -478,7 +479,7 @@ class ArtworkRepository @Inject constructor(
 
     /** Title must strictly agree in version and core title, AND artist must agree (when known). */
     private fun ytVerified(candTitle: String, candArtist: String, name: String, artist: String): Boolean {
-        if (!lyricsTitleOk(candTitle, name)) return false
+        if (!lyricsTitleOk(candTitle, name, artist)) return false
         if (artist.isNotBlank() && !lyricsArtistOk(candArtist, artist)) return false
         return true
     }

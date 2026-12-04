@@ -18,8 +18,16 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Serializable
+internal data class LyricsPlusMetadata(
+    val title: String? = null,
+    val artist: String? = null,
+    val source: String? = null,
+)
+
+@Serializable
 internal data class LyricsPlusResponse(
     val type: String? = null,
+    val metadata: LyricsPlusMetadata? = null,
     val lyrics: List<LyricsPlusLine>? = null,
 )
 
@@ -122,12 +130,44 @@ class LyricsPlusLyricsApi @Inject constructor(
             val body = okHttpClient.newCall(request).awaitSuccessfulBodyOrNull() ?: return null
             val response = runCatching { json.decodeFromString<LyricsPlusResponse>(body) }.getOrNull()
                 ?: return null
+            if (!metadataMatches(response.metadata, title, artist)) return null
             parse(response).takeIf { it.isNotEmpty() }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
             null
         }
+    }
+
+    internal fun metadataMatches(
+        metadata: LyricsPlusMetadata?,
+        wantTitle: String,
+        wantArtist: String,
+    ): Boolean {
+        if (metadata == null) return true
+        val gotTitle = metadata.title?.trim().orEmpty()
+        val gotArtist = metadata.artist?.trim().orEmpty()
+        if (gotTitle.isNotBlank() && wantTitle.isNotBlank()) {
+            if (!LrclibLyricsApi.sameVersion(wantTitle, gotTitle)) return false
+            if (!LrclibLyricsApi.titlesMatch(
+                    LrclibLyricsApi.cleanTrackTitle(gotTitle),
+                    LrclibLyricsApi.cleanTrackTitle(wantTitle),
+                    wantArtist,
+                )
+            ) {
+                return false
+            }
+        }
+        if (gotArtist.isNotBlank() && wantArtist.isNotBlank()) {
+            if (!LrclibLyricsApi.artistMatches(
+                    LrclibLyricsApi.cleanArtistName(gotArtist),
+                    LrclibLyricsApi.cleanArtistName(wantArtist),
+                )
+            ) {
+                return false
+            }
+        }
+        return true
     }
 
     internal fun parse(response: LyricsPlusResponse): List<LyricLine> {

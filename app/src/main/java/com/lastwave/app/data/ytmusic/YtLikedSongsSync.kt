@@ -279,7 +279,12 @@ class YtLikedSongsSync @Inject constructor(
             }
             if (account == null) return@sync
             val submitted = mutableSetOf<Long>()
-            for (change in initial.pending.filter { it.account == account }) {
+            val pendingForAccount = initial.pending.filter { it.account == account }
+            // Cap likes pushed per pass so a large backlog never storms /like/like
+            // or stalls the UI/network with 4,000-track DataStore rewrites on every item.
+            val batchToSubmit = pendingForAccount.take(20)
+            val resolvedTrackUpdates = HashMap<Long, com.lastwave.app.data.generate.StoredTrack>()
+            for (change in batchToSubmit) {
                 if (auth.connection.value != connection) return@sync
                 var track = change.track.toGenerated()
                 var videoId = track.youtubeVideoIdOrNull()
@@ -287,18 +292,9 @@ class YtLikedSongsSync @Inject constructor(
                     val match = innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false) ?: continue
                     videoId = match.videoId
                     track = track.copy(url = "https://music.youtube.com/watch?v=$videoId")
+                    resolvedTrackUpdates[change.revision] = track.toStored()
                 }
-                val current = mutationMutex.withLock {
-                    val journal = readJournal()
-                    val stillPending = journal.pending.any { it.account == account && it.revision == change.revision }
-                    if (stillPending && track != change.track.toGenerated()) {
-                        writeJournal(journal.copy(pending = journal.pending.map {
-                            if (it.account == account && it.revision == change.revision) it.copy(track = track.toStored()) else it
-                        }))
-                    }
-                    stillPending
-                }
-                if (!current || auth.connection.value != connection) continue
+                if (auth.connection.value != connection) continue
                 try {
                     if (innerTube.setVideoLike(videoId, change.liked, connection)) submitted += change.revision
                 } catch (error: CancellationException) {
@@ -306,7 +302,23 @@ class YtLikedSongsSync @Inject constructor(
                 } catch (error: Exception) {
                     android.util.Log.w("YtLikedSongsSync", "Pending like retained", error)
                 }
-                delay(100)
+                delay(250)
+            }
+            if (resolvedTrackUpdates.isNotEmpty() && auth.connection.value == connection) {
+                mutationMutex.withLock {
+                    val journal = readJournal()
+                    writeJournal(journal.copy(pending = journal.pending.map {
+                        val updated = if (it.account == account) resolvedTrackUpdates[it.revision] else null
+                        if (updated != null) it.copy(track = updated) else it
+                    }))
+                }
+            }
+            if (pendingForAccount.size > batchToSubmit.size && submitted.isNotEmpty()) {
+                // Politely drain remaining pending likes on a follow-up pass without flooding.
+                applicationScope.launch(Dispatchers.IO) {
+                    delay(12_000L)
+                    requestSync()
+                }
             }
             if (auth.connection.value != connection) return@sync
             val nowMs = System.currentTimeMillis()

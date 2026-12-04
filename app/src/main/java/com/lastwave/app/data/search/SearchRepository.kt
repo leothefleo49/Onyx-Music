@@ -158,17 +158,32 @@ class SearchRepository @Inject constructor(
                 val onDevice = localDeferred.await()
 
                 val regular = ArrayList<SearchResultItem>(64)
-                val regularSeen = HashSet<String>()
+                val regularByKey = LinkedHashMap<String, SearchResultItem>(64)
                 fun addRegular(list: List<SearchResultItem>) {
                     for (item in list) {
-                        val key = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
-                        if (key != "|" && regularSeen.add(key)) regular += item
+                        val normKey = "${TextMatch.normalize(item.name)}|${TextMatch.normalize(item.artist.orEmpty())}"
+                        val rawKey = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
+                        val key = normKey.takeIf { it != "|" } ?: rawKey
+                        if (key == "|") continue
+                        val existing = regularByKey[key]
+                        if (existing == null) {
+                            regularByKey[key] = item
+                        } else if (existing.videoId.isNullOrBlank() && !item.videoId.isNullOrBlank()) {
+                            // Prefer playable YouTube videoId while preserving richer artwork/subtitle if needed.
+                            regularByKey[key] = existing.copy(
+                                videoId = item.videoId,
+                                entityId = existing.entityId ?: item.entityId,
+                                artworkUrl = existing.artworkUrl ?: item.artworkUrl,
+                                durationMs = existing.durationMs ?: item.durationMs,
+                            )
+                        }
                     }
                 }
                 addRegular(ytTracks)
                 addRegular(spTracks)
                 addRegular(dzTracks)
                 addRegular(onDevice)
+                regular += rankTrackSearchResults(trimmed, regularByKey.values.toList())
 
                 val strongRegularMatch = hasStrongTitleOrArtistMatch(trimmed, regular.take(6))
                 val lyricMatches = if (eagerLyricsDeferred != null) {
@@ -203,12 +218,12 @@ class SearchRepository @Inject constructor(
                         item.copy(matchedLyricSnippet = snippet)
                     } else item
                 }
-                val regularByKey = enrichedRegular.associateBy {
+                val regularLookupByKey = enrichedRegular.associateBy {
                     "${it.name.trim().lowercase()}|${it.artist.orEmpty().trim().lowercase()}"
                 }
                 val resolvedLyricMatches = lyricMatches.map { lm ->
                     val key = "${lm.name.trim().lowercase()}|${lm.artist.orEmpty().trim().lowercase()}"
-                    val playable = regularByKey[key]
+                    val playable = regularLookupByKey[key]
                     if (playable != null) {
                         playable.copy(matchedLyricSnippet = lm.matchedLyricSnippet ?: playable.matchedLyricSnippet ?: "Matched by lyrics")
                     } else {
@@ -577,6 +592,9 @@ class SearchRepository @Inject constructor(
 
     internal fun hasStrongTitleOrArtistMatch(query: String, candidates: List<SearchResultItem>): Boolean {
         if (candidates.isEmpty()) return false
+        // Always treat exact or strong song title matches as decisive (e.g. "sad!" -> "SAD!"),
+        // so lyric/vibe matching never overshadows a real song title.
+        if (candidates.any { scoreTrackTitleRelevance(query, it) >= 60 }) return true
         val normQuery = TextMatch.normalize(query)
         if (normQuery.isBlank()) return false
         val rawTokens = normQuery.split(' ').filter { it.length >= 2 }
@@ -755,18 +773,104 @@ class SearchRepository @Inject constructor(
         .replace(TITLE_VARIANT, " ")
         .replace(NON_TITLE_CHARACTER, "")
 
-    private companion object {
-        val TITLE_VARIANT = Regex(
+    companion object {
+        private val TITLE_VARIANT = Regex(
             """\s*[\[(][^)\]]*\b(?:official|video|audio|lyrics?|cover|karaoke|remaster(?:ed)?|live|version|edit|mix|slowed|reverb)[^)\]]*[])]""",
             RegexOption.IGNORE_CASE,
         )
-        val NON_TITLE_CHARACTER = Regex("[^\\p{L}\\p{N}]+")
-        val LRC_TIMESTAMP_REGEX = Regex("""\[\d{1,2}:\d{2}(?:\.\d{1,3})?]""")
-        val LYRIC_STOP_WORDS = setOf(
+        private val NON_TITLE_CHARACTER = Regex("[^\\p{L}\\p{N}]+")
+        private val LRC_TIMESTAMP_REGEX = Regex("""\[\d{1,2}:\d{2}(?:\.\d{1,3})?]""")
+        private val LYRIC_STOP_WORDS = setOf(
             "the", "and", "that", "this", "with", "from", "your", "you", "are", "was",
             "were", "for", "but", "not", "all", "can", "had", "her", "him", "his",
             "how", "its", "let", "may", "now", "our", "out", "she", "too", "use",
             "just", "like", "know", "when", "what", "will", "dont", "cant", "wont",
         )
+
+        /**
+         * Scores how closely a track matches a search query by **song title first**
+         * (preserving exact punctuation like `"sad!"` -> `"SAD!"`), then title prefix /
+         * all-words-in-title, then title+artist, and finally artist/loose matches.
+         */
+        internal fun scoreTrackTitleRelevance(query: String, item: SearchResultItem): Int {
+            val rawQ = query.trim().lowercase()
+            val normQ = TextMatch.normalize(query)
+            if (rawQ.isBlank() && normQ.isBlank()) return 0
+
+            val rawTitle = item.name.trim().lowercase()
+            val baseRawTitle = TextMatch.baseTitle(item.name).trim().lowercase()
+            val normTitle = TextMatch.normalize(item.name)
+            val normBaseTitle = TextMatch.normalize(TextMatch.baseTitle(item.name))
+            val normArtist = TextMatch.normalize(item.artist.orEmpty())
+            val titleWords = normTitle.split(' ').filter(String::isNotBlank)
+            val baseTitleWords = normBaseTitle.split(' ').filter(String::isNotBlank)
+            val qWords = normQ.split(' ').filter(String::isNotBlank)
+            val combinedWords = (titleWords + normArtist.split(' ').filter(String::isNotBlank)).toHashSet()
+
+            // Tier 1: Exact raw title match (e.g. query "sad!" == track "SAD!")
+            if (rawQ.isNotBlank() && (rawTitle == rawQ || baseRawTitle == rawQ)) {
+                return if (rawTitle == rawQ) 110 else 100
+            }
+            // Tier 2: Exact normalized title match (e.g. "sad" == "SAD!" or "Sad")
+            if (normQ.isNotBlank() && (normTitle == normQ || normBaseTitle == normQ)) {
+                return if (normTitle == normQ) 90 else 85
+            }
+            // Tier 3: Title starts with exact query as word/phrase boundary
+            if (rawQ.isNotBlank() && (
+                    rawTitle.startsWith("$rawQ ") ||
+                        rawTitle.startsWith("$rawQ(") ||
+                        rawTitle.startsWith("$rawQ-") ||
+                        rawTitle.startsWith("$rawQ:")
+                )
+            ) {
+                return 75
+            }
+            if (normQ.isNotBlank() && (
+                    normTitle.startsWith("$normQ ") ||
+                        normBaseTitle.startsWith("$normQ ")
+                )
+            ) {
+                return 70
+            }
+            // Tier 4: All query words appear as whole words inside the track title
+            if (qWords.isNotEmpty() && (qWords.all { it in titleWords } || qWords.all { it in baseTitleWords })) {
+                return 60
+            }
+            // Tier 5: Multi-word query matches title + artist together (e.g. "sad xxxtentacion")
+            if (qWords.size >= 2 && qWords.all { w -> combinedWords.any { cw -> cw == w || cw.startsWith(w) } }) {
+                val hasTitleHit = qWords.any { w -> titleWords.any { tw -> tw == w || tw.startsWith(w) } }
+                return if (hasTitleHit) 55 else 30
+            }
+            // Tier 6: Partial title hit
+            if (normQ.length >= 2 && (normTitle.contains(normQ) || normBaseTitle.contains(normQ))) {
+                return 40
+            }
+            // Tier 7: Artist exact / prefix match
+            if (normQ.isNotBlank() && (normArtist == normQ || normArtist.startsWith("$normQ "))) {
+                return 25
+            }
+            // Tier 8: Loose / mood / vibe / lyrics match
+            return 10
+        }
+
+        /**
+         * Sorts track search results so exact & near-exact **song title matches** ALWAYS rank
+         * ahead of mood/vibe or unrelated results across YouTube Music, Spotify, Deezer & Local,
+         * while preserving provider order within the same relevance tier.
+         */
+        internal fun rankTrackSearchResults(
+            query: String,
+            items: List<SearchResultItem>,
+        ): List<SearchResultItem> {
+            if (items.size <= 1 || query.isBlank()) return items
+            return items.withIndex()
+                .sortedWith(
+                    compareByDescending<IndexedValue<SearchResultItem>> { scoreTrackTitleRelevance(query, it.value) }
+                        .thenBy { it.value.name.trim().length }
+                        .thenByDescending { if (!it.value.videoId.isNullOrBlank() || it.value.url.isNotBlank()) 1 else 0 }
+                        .thenBy { it.index },
+                )
+                .map { it.value }
+        }
     }
 }
