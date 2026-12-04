@@ -130,6 +130,7 @@ class SettingsViewModel @Inject constructor(
         ),
     )
     val diagnosticState: StateFlow<com.lastwave.app.ui.playlist.PlaylistDiagnosticUiState> = _diagnosticState.asStateFlow()
+    private var diagnosticJob: kotlinx.coroutines.Job? = null
 
     private val appContext: android.content.Context get() = context
 
@@ -1621,6 +1622,9 @@ class SettingsViewModel @Inject constructor(
                 lastUndoSummary = diagnosticAndFixManager.lastUndoSummary.value,
             )
         }
+        // Scan on open so the Auto Fix plan is ready instead of hiding behind
+        // a separate step the user had to find.
+        if (_diagnosticState.value.report == null) runDiagnosticScan()
     }
 
     fun dismissDiagnosticSheet() {
@@ -1636,8 +1640,21 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    /** Cancels a running scan/backup/auto-fix without touching stored data. */
+    fun cancelDiagnosticWork() {
+        diagnosticJob?.cancel()
+        diagnosticJob = null
+        _diagnosticState.update {
+            it.copy(
+                isBusy = false,
+                progressMessage = "",
+                statusMessage = "Cancelled. Nothing was changed.",
+            )
+        }
+    }
+
     fun runDiagnosticScan() {
-        viewModelScope.launch {
+        diagnosticJob = viewModelScope.launch {
             _diagnosticState.update {
                 it.copy(isBusy = true, progressMessage = "Starting multi-service scan…", statusMessage = null, errorMessage = null)
             }
@@ -1699,7 +1716,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun createAndSaveBackupToUri(uri: android.net.Uri) {
-        viewModelScope.launch {
+        diagnosticJob = viewModelScope.launch {
             _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Capturing full services snapshot…", errorMessage = null) }
             runCatching {
                 val backup = diagnosticAndFixManager.createFullSnapshotBackup(
@@ -1726,7 +1743,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun createAndShareBackup() {
-        viewModelScope.launch {
+        diagnosticJob = viewModelScope.launch {
             _diagnosticState.update { it.copy(isBusy = true, progressMessage = "Capturing full services snapshot…", errorMessage = null) }
             runCatching {
                 val backup = diagnosticAndFixManager.createFullSnapshotBackup(
@@ -1773,7 +1790,7 @@ class SettingsViewModel @Inject constructor(
 
     fun confirmRestoreBackup(restoreRemoteServices: Boolean) {
         val snapshot = _diagnosticState.value.pendingImportBackup ?: return
-        viewModelScope.launch {
+        diagnosticJob = viewModelScope.launch {
             _diagnosticState.update {
                 it.copy(isBusy = true, pendingImportBackup = null, progressMessage = "Restoring exact backup state…", errorMessage = null)
             }
@@ -1802,7 +1819,7 @@ class SettingsViewModel @Inject constructor(
 
     fun applyQuickFix(includeRemoteTrackSync: Boolean, selectedActionIndices: Set<Int>? = null) {
         val plan = _diagnosticState.value.quickFixPlan ?: return
-        viewModelScope.launch {
+        diagnosticJob = viewModelScope.launch {
             _diagnosticState.update {
                 it.copy(isBusy = true, progressMessage = "Preparing safe Auto Fix…", statusMessage = null, errorMessage = null)
             }

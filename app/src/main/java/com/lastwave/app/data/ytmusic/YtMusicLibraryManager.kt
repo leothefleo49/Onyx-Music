@@ -115,17 +115,25 @@ class YtMusicLibraryManager @Inject constructor(
     init {
         applicationScope.launch(Dispatchers.IO) {
             try {
-                preferences.cachedLibraryPlaylists().forEach { item ->
+                val cached = preferences.cachedLibraryPlaylists()
+                cached.forEach { item ->
                     item.artworkUrl?.takeIf(String::isNotBlank)?.let {
                         knownArtworkByRemoteId[item.id] = it
                     }
                 }
                 cacheDir.listFiles()?.forEach { file ->
                     val raw = file.readText()
-                    val cached = json.decodeFromString<YtCachedDetail>(raw)
-                    cached.remoteArtworkUrl?.takeIf(String::isNotBlank)?.let {
-                        knownArtworkByRemoteId[cached.remotePlaylistId] = it
+                    val cachedDetail = json.decodeFromString<YtCachedDetail>(raw)
+                    cachedDetail.remoteArtworkUrl?.takeIf(String::isNotBlank)?.let {
+                        knownArtworkByRemoteId[cachedDetail.remotePlaylistId] = it
                     }
+                }
+                // Publish the persisted library at startup, before the account
+                // connection flow resolves. Without this the Library tab showed
+                // local playlists immediately and the remote ones popped in a
+                // few seconds later.
+                if (cached.isNotEmpty() && _accountPlaylists.value.isEmpty()) {
+                    publish(cached.map { it.toSummary() })
                 }
             } catch (_: Exception) {}
         }

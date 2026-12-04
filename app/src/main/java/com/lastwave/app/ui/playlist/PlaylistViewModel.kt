@@ -631,7 +631,10 @@ class PlaylistViewModel @Inject constructor(
         }
         val byKey = recencyMap[key] ?: 0L
         val byTitle = recencyMap[com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(playlist.title)] ?: 0L
-        return maxOf(byKey, byTitle, playlist.createdAtMillis)
+        // Only real play history counts. Falling back to createdAt made a
+        // freshly-imported playlist outrank ones you actually listen to, which
+        // put stale lists at the top.
+        return maxOf(byKey, byTitle)
     }
 
     private fun sortPlaylists(
@@ -644,6 +647,7 @@ class PlaylistViewModel @Inject constructor(
                 PlaylistSortMode.DATE_DESC -> compareByDescending<SavedPlaylist> { it.mode == LIKED_SONGS_MODE && it.isPinned }
                     .thenByDescending { it.isPinned }
                     .thenByDescending { recencyTimestampFor(it, recencyMap) }
+                    .thenByDescending { it.createdAtMillis }
                 PlaylistSortMode.DATE_ASC -> compareByDescending<SavedPlaylist> { it.mode == LIKED_SONGS_MODE && it.isPinned }
                     .thenByDescending { it.isPinned }
                     .thenBy { it.createdAtMillis }
@@ -1186,19 +1190,37 @@ class PlaylistViewModel @Inject constructor(
 
     fun exportSave(id: Long, format: ExportFormat) {
         val playlist = _uiState.value.playlists.firstOrNull { it.id == id } ?: return
-        val filename = exportFilename(playlist, format)
-        val content = exportContent(playlist, format)
-        fileExportHelper.saveToDocuments(filename, content)
-        _uiState.update { it.copy(exportSheetForPlaylistId = null, toastMessage = "Saved $filename") }
+        // Build + write off the main thread: a large playlist used to freeze
+        // the whole UI (and made "back" unresponsive) while CSV/M3U was built.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val filename = exportFilename(playlist, format)
+            val content = exportContent(playlist, format)
+            runCatching { fileExportHelper.saveToDocuments(filename, content) }
+                .onSuccess {
+                    _uiState.update { it.copy(exportSheetForPlaylistId = null, toastMessage = "Saved $filename") }
+                }
+                .onFailure { error ->
+                    _uiState.update {
+                        it.copy(exportSheetForPlaylistId = null, toastMessage = "Export failed: ${error.message}")
+                    }
+                }
+        }
     }
 
     fun exportShare(id: Long, format: ExportFormat) {
         val playlist = _uiState.value.playlists.firstOrNull { it.id == id } ?: return
-        val filename = exportFilename(playlist, format)
-        val content = exportContent(playlist, format)
-        val mime = if (format == ExportFormat.CSV) "text/csv" else "audio/x-mpegurl"
-        fileExportHelper.shareFile(filename, content, mime)
-        _uiState.update { it.copy(exportSheetForPlaylistId = null) }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val filename = exportFilename(playlist, format)
+            val content = exportContent(playlist, format)
+            val mime = if (format == ExportFormat.CSV) "text/csv" else "audio/x-mpegurl"
+            runCatching { fileExportHelper.shareFile(filename, content, mime) }
+                .onSuccess { _uiState.update { it.copy(exportSheetForPlaylistId = null) } }
+                .onFailure { error ->
+                    _uiState.update {
+                        it.copy(exportSheetForPlaylistId = null, toastMessage = "Export failed: ${error.message}")
+                    }
+                }
+        }
     }
 
     private fun exportFilename(playlist: SavedPlaylist, format: ExportFormat): String {

@@ -86,6 +86,7 @@ internal fun PlaylistDiagnosticSheet(
     onDismissImportConfirm: () -> Unit,
     onApplyQuickFix: (includeRemoteTrackSync: Boolean, selectedActionIndices: Set<Int>) -> Unit,
     onUndoQuickFix: () -> Unit,
+    onCancelWork: () -> Unit,
 ) {
     if (!state.isVisible) return
 
@@ -118,6 +119,9 @@ internal fun PlaylistDiagnosticSheet(
     ModalBottomSheet(
         onDismissRequest = { if (!state.isBusy) onDismiss() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        // A downward scroll used to dismiss the sheet. That made it impossible
+        // to scroll a long report without accidentally closing it.
+        sheetGesturesEnabled = false,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column(
@@ -128,16 +132,31 @@ internal fun PlaylistDiagnosticSheet(
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Playlist Sync Diagnostics & Auto Fix",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onDismiss, enabled = !state.isBusy) { Text("Close") }
+            }
             Text(
-                text = "Playlist Sync Diagnostics & Quick Fix",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = "Scan Onyx, Spotify, and YouTube Music live to export full playlist details, save an exact snapshot backup, or safely merge & repair duplicates with full Undo.",
+                text = "The scan checks Onyx, Spotify and YouTube Music, then repairs duplicate/merged copies, generic names and stale ordering automatically. A full Undo checkpoint is saved first.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            state.quickFixPlan?.takeIf { it.actions.isNotEmpty() }?.let { plan ->
+                Button(
+                    onClick = { showQuickFixConfirm = true },
+                    enabled = !state.isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Apply Smart Auto Fix (${plan.actions.size} repairs)")
+                }
+            }
 
             // Persistent Undo card (survives app restarts!)
             if (state.hasUndoAvailable) {
@@ -201,11 +220,15 @@ internal fun PlaylistDiagnosticSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(
-                            text = state.progressMessage.ifBlank { "Working…" },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = state.progressMessage.ifBlank { "Working…" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onCancelWork) { Text("Cancel") }
+                        }
                     }
                 }
             }
@@ -264,7 +287,7 @@ internal fun PlaylistDiagnosticSheet(
 
             // Section 1: Live Scan & Detailed Export
             Text(
-                text = "1. Live Scan & Detailed Diagnostic Export",
+                text = "Scan & export details",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -369,7 +392,7 @@ internal fun PlaylistDiagnosticSheet(
 
             // Section 2: Exact Pre-Change Full Backup & Restore
             Text(
-                text = "2. Exact Full Services Backup & Restore",
+                text = "Full backup & restore",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -415,7 +438,7 @@ internal fun PlaylistDiagnosticSheet(
 
             // Section 3: Smart Auto Fix Mode
             Text(
-                text = "3. Smart Auto Fix (Safe & Reversible)",
+                text = "Smart Auto Fix (safe & reversible)",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )

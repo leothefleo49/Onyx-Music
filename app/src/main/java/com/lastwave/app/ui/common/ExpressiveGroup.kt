@@ -357,14 +357,17 @@ fun ExpressiveGroupTrackRow(
             .onSizeChanged { rowWidthPx = it.width },
     ) {
         if (onSwipeToQueue != null) {
-            val progress = (swipeOffset.value / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
             Row(
                 modifier = Modifier
                     .matchParentSize()
+                    // Alpha is 0 at rest, so nothing shows behind the row (the
+                    // now-playing card is semi-transparent and used to reveal
+                    // this "Add to queue" layer all the time).
+                    .graphicsLayer {
+                        alpha = (swipeOffset.value / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    }
                     .clip(shape)
-                    .background(
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.30f + 0.5f * progress),
-                    )
+                    .background(MaterialTheme.colorScheme.primaryContainer)
                     .padding(start = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

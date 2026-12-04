@@ -3802,6 +3802,7 @@ fun SettingsScreen(
             viewModel.applyQuickFix(includeRemote, selected)
         },
         onUndoQuickFix = viewModel::undoLastQuickFix,
+        onCancelWork = viewModel::cancelDiagnosticWork,
     )
 
     if (showYtLibraryVisibilitySheet) {
