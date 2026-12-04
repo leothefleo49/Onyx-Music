@@ -449,6 +449,11 @@ class ExclusiveUsbOutput @Inject constructor(
         if (!running.start()) return false
         synchronized(stateLock) {
             paused = false
+            val rate = configuredRateHz
+            if (rate > 0 && running.framesWritten > mediaTimeBaseFrames) {
+                val elapsedFrames = running.framesWritten - mediaTimeBaseFrames
+                startMediaTimeUs += elapsedFrames * 1_000_000L / rate
+            }
             mediaTimeBaseFrames = running.framesWritten
         }
         Log.i(TAG, "seek rearmed clock=${running.framesWritten} startUs=$startMediaTimeUs")

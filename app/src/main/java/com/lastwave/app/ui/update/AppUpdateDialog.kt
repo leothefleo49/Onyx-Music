@@ -136,9 +136,9 @@ private fun AppUpdateDialog(
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = when {
-                                info.hasPendingConfirmation -> "Confirm update"
-                                info.isStagedReady -> "Update downloaded"
-                                else -> "Update available"
+                                info.hasPendingConfirmation -> "Finalize Update"
+                                info.isStagedReady -> "Update Ready to Finalize"
+                                else -> "Update Available"
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
@@ -178,20 +178,20 @@ private fun AppUpdateDialog(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Tap Update now to allow 'Install unknown apps' once — install resumes automatically when you press Back.",
+                                text = "Tap Finalize Update to allow 'Install unknown apps' once — Android's install prompt opens right when you press Back.",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             )
                         }
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !info.isSelfOwnedInstaller) {
+                    } else if (info.isStagedReady || info.hasPendingConfirmation) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Installing this update from inside Onyx keeps all your data and enables silent background updates for future releases.",
+                                text = "Downloaded and verified in the background. Tap Finalize Update below to start Android authentication and install (keeps all your data).",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -238,7 +238,7 @@ private fun AppUpdateDialog(
                             onCheckedChange = onToggleAutoInstall,
                         )
                         Text(
-                            "Auto-update automatically in the background (even when not using Onyx)",
+                            "Pre-download updates in the background (only prompts inside Onyx when you tap Finalize)",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -305,9 +305,9 @@ private fun AppUpdateDialog(
                     TextButton(onClick = { onClose(skipThisVersion) }) { Text("Close") }
                     val primaryLabel = when {
                         info.isInstalling -> "Downloading…"
-                        info.hasPendingConfirmation -> "Confirm"
-                        info.isStagedReady -> "Install update"
-                        else -> "Update now"
+                        info.hasPendingConfirmation -> "Authenticate & Install"
+                        info.isStagedReady -> "Finalize Update"
+                        else -> "Download & Update"
                     }
                     Button(onClick = onPrimaryAction, enabled = !info.isInstalling) {
                         Text(primaryLabel)

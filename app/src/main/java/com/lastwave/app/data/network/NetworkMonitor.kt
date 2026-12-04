@@ -71,6 +71,21 @@ class NetworkMonitor @Inject constructor(
 
     fun isUnmetered(): Boolean = activeRoute.value.isUnmetered
 
+    /** True when Android's system Data Saver is restricting background metered traffic. */
+    fun isSystemDataSaverEnabled(): Boolean = runCatching {
+        val cm = connectivityManager ?: return@runCatching false
+        cm.isActiveNetworkMetered &&
+            cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+    }.getOrDefault(false)
+
+    /** True on system Data Saver or low-bandwidth metered cellular links. */
+    fun isLowDataNetwork(): Boolean {
+        if (isSystemDataSaverEnabled()) return true
+        val route = activeRoute.value
+        val bw = route.downstreamBandwidthKbps
+        return !route.isUnmetered && (route.isCellular && bw != null && bw < 1_500)
+    }
+
     /** True when Android routes the active network through a VPN transport. */
     fun isOnVpn(): Boolean = runCatching {
         val cm = connectivityManager ?: return@runCatching false

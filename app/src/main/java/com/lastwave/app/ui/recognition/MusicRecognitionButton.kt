@@ -37,6 +37,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Mic
@@ -45,9 +47,14 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -58,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +90,7 @@ import coil.compose.AsyncImage
 import com.lastwave.app.R
 import com.lastwave.app.data.recognition.RecognizedSong
 import com.lastwave.app.ui.common.HeaderActionIcon
+import com.lastwave.app.ui.common.scrollMarquee
 
 /**
  * Header action for Shazam-speed song identification, Sing/Lyrics search,
@@ -93,6 +102,9 @@ fun MusicRecognitionButton(key: String) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val screenState by viewModel.screenState.collectAsStateWithLifecycle()
     val isScreenRunning by viewModel.isScreenCaptureRunning.collectAsStateWithLifecycle()
+    val openSheetRequest by viewModel.openSheetRequest.collectAsStateWithLifecycle()
+    val likedTrackKeys by viewModel.likedTrackKeys.collectAsStateWithLifecycle()
+    val confirmedSongKeys by viewModel.confirmedSongKeys.collectAsStateWithLifecycle()
     val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
     val defaults by viewModel.defaults.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -102,6 +114,14 @@ fun MusicRecognitionButton(key: String) {
     var showSensitivity by remember { mutableStateOf(false) }
     var lyricInput by remember { mutableStateOf("") }
     var pendingScreenCaptureAfterMicPerm by remember { mutableStateOf(false) }
+
+    // If the user returned from a screen-share notification, let GlobalScreenRecognitionSheetHost
+    // display the single unified sheet so duplicate sheets never stack across tabs.
+    LaunchedEffect(openSheetRequest) {
+        if (openSheetRequest != 0L) {
+            sheetOpen = false
+        }
+    }
 
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -221,7 +241,7 @@ fun MusicRecognitionButton(key: String) {
         onTriggerListen()
     }
 
-    if (sheetOpen || state != RecognitionState.Idle) {
+    if ((sheetOpen || state != RecognitionState.Idle) && openSheetRequest == 0L) {
         RecognitionSheet(
             state = state,
             screenState = screenState,
@@ -232,6 +252,11 @@ fun MusicRecognitionButton(key: String) {
             showSensitivity = showSensitivity,
             lyricInput = lyricInput,
             hasGoogleHum = remember(context) { canLaunchGoogleHumSearch(context) },
+            isSongLiked = { song -> viewModel.isSongLiked(song, likedTrackKeys) },
+            isSongConfirmed = { song -> viewModel.isSongConfirmed(song, confirmedSongKeys) },
+            onToggleLike = { song -> viewModel.toggleLikeDetectedSong(song) },
+            onConfirmSong = { song -> viewModel.confirmDetectedSong(song) },
+            onSelectAlternate = { song -> viewModel.selectAlternateSong(song) },
             onSelectMode = { mode ->
                 activeMode = mode
                 when (mode) {
@@ -310,6 +335,212 @@ fun MusicRecognitionButton(key: String) {
     }
 }
 
+/**
+ * Activity-scoped recognition result sheet host. Opens automatically on ANY screen when the user
+ * taps a Screen-Share Song Detection notification so they immediately see what was found, can
+ * quick-like or confirm it into "Detected Songs", play/search it, or detect again.
+ */
+@Composable
+fun GlobalScreenRecognitionSheetHost() {
+    val viewModel: MusicRecognitionViewModel = hiltViewModel()
+    val openSheetRequest by viewModel.openSheetRequest.collectAsStateWithLifecycle()
+    if (openSheetRequest == 0L) return
+
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val screenState by viewModel.screenState.collectAsStateWithLifecycle()
+    val isScreenRunning by viewModel.isScreenCaptureRunning.collectAsStateWithLifecycle()
+    val likedTrackKeys by viewModel.likedTrackKeys.collectAsStateWithLifecycle()
+    val confirmedSongKeys by viewModel.confirmedSongKeys.collectAsStateWithLifecycle()
+    val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
+    val defaults by viewModel.defaults.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    var activeMode by remember(openSheetRequest) { mutableStateOf(RecognitionMode.SCREEN) }
+    var showSensitivity by remember { mutableStateOf(false) }
+    var lyricInput by remember { mutableStateOf("") }
+    var pendingScreenCaptureAfterMicPerm by remember { mutableStateOf(false) }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            viewModel.startScreenCapture(context, result.resultCode, data)
+        } else {
+            Toast.makeText(context, "Screen audio capture cancelled", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val launchScreenAudioCapture = {
+        if (!viewModel.isScreenCaptureSupported) {
+            Toast.makeText(context, "Screen / Bluetooth audio capture requires Android 10 or newer", Toast.LENGTH_LONG).show()
+        } else {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpm?.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mpm?.createScreenCaptureIntent()
+            }
+            if (captureIntent != null) {
+                runCatching { mediaProjectionLauncher.launch(captureIntent) }
+                    .onFailure {
+                        Toast.makeText(context, "Unable to request screen audio capture", Toast.LENGTH_SHORT).show()
+                    }
+            }
+        }
+    }
+
+    val speechLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+            if (matches.isNotEmpty()) {
+                lyricInput = matches.first()
+                viewModel.identifyFromLyrics(matches)
+            }
+        }
+    }
+
+    val startVoiceLyrics = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Sing or say a line from the song...")
+        }
+        val started = runCatching { speechLauncher.launch(intent); true }.getOrDefault(false)
+        if (!started) {
+            Toast.makeText(context, "Voice input unavailable — type a lyric line below", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val wantScreen = pendingScreenCaptureAfterMicPerm
+        pendingScreenCaptureAfterMicPerm = false
+        if (granted) {
+            if (wantScreen) {
+                activeMode = RecognitionMode.SCREEN
+                launchScreenAudioCapture()
+            } else {
+                activeMode = RecognitionMode.SONG
+                viewModel.start(humMode = false, sensitivityOverride = defaults.second)
+            }
+        } else {
+            viewModel.onPermissionDenied()
+        }
+    }
+
+    val onTriggerScreenAudio = {
+        activeMode = RecognitionMode.SCREEN
+        viewModel.dismiss()
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            if (isScreenRunning) {
+                viewModel.detectScreenAgain(context)
+            } else {
+                launchScreenAudioCapture()
+            }
+        } else {
+            pendingScreenCaptureAfterMicPerm = true
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val closeHost = {
+        viewModel.consumeOpenSheetRequest()
+        viewModel.dismiss()
+        viewModel.clearScreenResult()
+    }
+
+    RecognitionSheet(
+        state = state,
+        screenState = screenState,
+        isScreenRunning = isScreenRunning,
+        activeMode = activeMode,
+        audioLevel = audioLevel,
+        sensitivity = defaults.second,
+        showSensitivity = showSensitivity,
+        lyricInput = lyricInput,
+        hasGoogleHum = remember(context) { canLaunchGoogleHumSearch(context) },
+        isSongLiked = { song -> viewModel.isSongLiked(song, likedTrackKeys) },
+        isSongConfirmed = { song -> viewModel.isSongConfirmed(song, confirmedSongKeys) },
+        onToggleLike = { song -> viewModel.toggleLikeDetectedSong(song) },
+        onConfirmSong = { song -> viewModel.confirmDetectedSong(song) },
+        onSelectAlternate = { song -> viewModel.selectAlternateSong(song) },
+        onSelectMode = { mode ->
+            activeMode = mode
+            when (mode) {
+                RecognitionMode.SONG -> {
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        viewModel.start(humMode = false, sensitivityOverride = defaults.second)
+                    } else {
+                        pendingScreenCaptureAfterMicPerm = false
+                        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                RecognitionMode.SCREEN -> viewModel.dismiss()
+                RecognitionMode.LYRICS -> {
+                    viewModel.dismiss()
+                    startVoiceLyrics()
+                }
+                RecognitionMode.HUM -> viewModel.dismiss()
+            }
+        },
+        onStartScreenAudio = onTriggerScreenAudio,
+        onStopScreenAudio = { viewModel.stopScreenCapture(context) },
+        onToggleSensitivity = { showSensitivity = !showSensitivity },
+        onSensitivityChange = viewModel::updateSensitivity,
+        onLyricInputChange = { lyricInput = it },
+        onSubmitLyrics = {
+            if (lyricInput.isNotBlank()) viewModel.identifyFromLyrics(listOf(lyricInput))
+        },
+        onVoiceLyrics = startVoiceLyrics,
+        onLaunchGoogleHum = {
+            if (launchGoogleHumSearch(context)) {
+                closeHost()
+            } else {
+                Toast.makeText(
+                    context,
+                    "Install the Google app for wordless humming, or use Sing / Lyrics",
+                    Toast.LENGTH_LONG,
+                ).show()
+                activeMode = RecognitionMode.LYRICS
+            }
+        },
+        onRetry = {
+            when (activeMode) {
+                RecognitionMode.SONG -> viewModel.start(humMode = false, sensitivityOverride = defaults.second)
+                RecognitionMode.SCREEN -> onTriggerScreenAudio()
+                RecognitionMode.LYRICS -> startVoiceLyrics()
+                RecognitionMode.HUM -> launchGoogleHumSearch(context)
+            }
+        },
+        onDismiss = closeHost,
+        onOpenSettings = {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            closeHost()
+        },
+        onPlay = { song ->
+            closeHost()
+            viewModel.playSong(song)
+        },
+        onSearch = { song ->
+            closeHost()
+            viewModel.searchFor(song)
+        },
+    )
+}
+
 private fun canLaunchGoogleHumSearch(context: Context): Boolean {
     val intent = Intent("com.google.android.googlequicksearchbox.MUSIC_SEARCH")
     return intent.resolveActivity(context.packageManager) != null
@@ -336,6 +567,11 @@ private fun RecognitionSheet(
     showSensitivity: Boolean,
     lyricInput: String,
     hasGoogleHum: Boolean,
+    isSongLiked: (RecognizedSong) -> Boolean,
+    isSongConfirmed: (RecognizedSong) -> Boolean,
+    onToggleLike: (RecognizedSong) -> Unit,
+    onConfirmSong: (RecognizedSong) -> Unit,
+    onSelectAlternate: (RecognizedSong) -> Unit,
     onSelectMode: (RecognitionMode) -> Unit,
     onStartScreenAudio: () -> Unit,
     onStopScreenAudio: () -> Unit,
@@ -398,6 +634,10 @@ private fun RecognitionSheet(
                 ScreenAudioModeContent(
                     screenState = screenState,
                     isScreenRunning = isScreenRunning,
+                    isSongLiked = isSongLiked,
+                    isSongConfirmed = isSongConfirmed,
+                    onToggleLike = onToggleLike,
+                    onConfirmSong = onConfirmSong,
                     onStartOrDetectAgain = onStartScreenAudio,
                     onStop = onStopScreenAudio,
                     onPlay = onPlay,
@@ -455,68 +695,22 @@ private fun RecognitionSheet(
 
                 is RecognitionState.Found -> {
                     val song = state.song
-                    if (song.coverUrl != null) {
-                        AsyncImage(
-                            model = song.coverUrl,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(164.dp)
-                                .clip(RoundedCornerShape(16.dp)),
-                        )
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            song.title,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (song.artist.isNotBlank()) {
-                            Text(
-                                song.artist,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (!song.album.isNullOrBlank()) {
-                            Text(
-                                song.album,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Button(onClick = { onPlay(song) }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Play Now")
-                        }
-                        OutlinedButton(onClick = { onSearch(song) }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Search")
-                        }
-                    }
+                    DetectedSongResultCard(
+                        song = song,
+                        liked = isSongLiked(song),
+                        confirmed = isSongConfirmed(song),
+                        onToggleLike = { onToggleLike(song) },
+                        onConfirm = { onConfirmSong(song) },
+                        onPlay = { onPlay(song) },
+                        onSearch = { onSearch(song) },
+                    )
                     if (state.alternates.isNotEmpty()) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                "Other possible matches",
+                                "Other possible matches (tap to select)",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -526,10 +720,10 @@ private fun RecognitionSheet(
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { onPlay(alt) },
+                                        .clickable { onSelectAlternate(alt) },
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Icon(
@@ -540,10 +734,30 @@ private fun RecognitionSheet(
                                         )
                                         Spacer(Modifier.width(10.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(alt.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                alt.title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.scrollMarquee(),
+                                            )
                                             if (alt.artist.isNotBlank()) {
-                                                Text(alt.artist, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    alt.artist,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.scrollMarquee(),
+                                                )
                                             }
+                                        }
+                                        IconButton(onClick = { onPlay(alt) }) {
+                                            Icon(
+                                                Icons.Filled.PlayArrow,
+                                                contentDescription = "Play ${alt.title}",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
                                         }
                                     }
                                 }
@@ -664,9 +878,167 @@ private fun RecognitionSheet(
 }
 
 @Composable
+private fun DetectedSongResultCard(
+    song: RecognizedSong,
+    liked: Boolean,
+    confirmed: Boolean,
+    onToggleLike: () -> Unit,
+    onConfirm: () -> Unit,
+    onPlay: () -> Unit,
+    onSearch: () -> Unit,
+) {
+    val savedToDetected = liked || confirmed
+    if (!song.coverUrl.isNullOrBlank()) {
+        AsyncImage(
+            model = song.coverUrl,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(144.dp)
+                .clip(RoundedCornerShape(18.dp)),
+        )
+    } else {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.size(108.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Filled.MusicNote,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(44.dp),
+                )
+            }
+        }
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = song.title,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.scrollMarquee(),
+        )
+        if (song.artist.isNotBlank()) {
+            Text(
+                text = song.artist,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.scrollMarquee(),
+            )
+        }
+        if (!song.album.isNullOrBlank()) {
+            Text(
+                text = song.album,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.scrollMarquee(),
+            )
+        }
+    }
+
+    // Quick Add to Liked Songs + Confirm Match (adds to "Detected Songs" ONLY when liked or confirmed)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        FilledTonalButton(
+            onClick = onToggleLike,
+            colors = if (liked) {
+                ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            } else {
+                ButtonDefaults.filledTonalButtonColors()
+            },
+            modifier = Modifier.weight(1f),
+        ) {
+            Icon(
+                imageVector = if (liked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                contentDescription = null,
+                tint = if (liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(if (liked) "Liked" else "Add to Liked", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        FilledTonalButton(
+            onClick = onConfirm,
+            enabled = !savedToDetected,
+            colors = if (savedToDetected) {
+                ButtonDefaults.filledTonalButtonColors(
+                    disabledContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    disabledContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            } else {
+                ButtonDefaults.filledTonalButtonColors()
+            },
+            modifier = Modifier.weight(1f),
+        ) {
+            Icon(
+                imageVector = if (savedToDetected) Icons.Filled.CheckCircle else Icons.Outlined.CheckCircle,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (savedToDetected) "Confirmed" else "That's right",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    Text(
+        text = if (savedToDetected) {
+            "Saved to your Detected Songs playlist"
+        } else {
+            "Like or confirm this match to save it to Detected Songs"
+        },
+        style = MaterialTheme.typography.labelSmall,
+        color = if (savedToDetected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Button(onClick = onPlay, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Play Now")
+        }
+        OutlinedButton(onClick = onSearch, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Search")
+        }
+    }
+}
+
+@Composable
 private fun ScreenAudioModeContent(
     screenState: com.lastwave.app.data.recognition.ScreenRecognitionState,
     isScreenRunning: Boolean,
+    isSongLiked: (RecognizedSong) -> Boolean,
+    isSongConfirmed: (RecognizedSong) -> Boolean,
+    onToggleLike: (RecognizedSong) -> Unit,
+    onConfirmSong: (RecognizedSong) -> Unit,
     onStartOrDetectAgain: () -> Unit,
     onStop: () -> Unit,
     onPlay: (RecognizedSong) -> Unit,
@@ -683,7 +1055,7 @@ private fun ScreenAudioModeContent(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "Switch back to TikTok, Reels, Shorts, or any app playing audio — works even over Bluetooth headphones! Onyx will pop up a notification as soon as it finds the song.",
+                text = "Switch to TikTok, Reels, Shorts, or any app playing audio. The notification updates live and screen sharing stops when you tap it or automatically after 30 seconds.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -691,25 +1063,25 @@ private fun ScreenAudioModeContent(
             OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Stop Listening")
+                Text("Stop Screen Sharing")
             }
         }
         is com.lastwave.app.data.recognition.ScreenRecognitionState.Listening -> {
             LivePulsingMic(audioLevel = screenState.audioLevel)
             Text(
-                text = if (screenState.elapsedSec >= 1.6f) "Matching screen audio…" else "Capturing internal audio…",
+                text = if (screenState.elapsedSec >= 1.6f) "Searching for song…" else "Capturing internal audio…",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Bluetooth / screen stream (${"%.1f".format(screenState.elapsedSec)}s)",
+                text = "Bluetooth / screen stream (${"%.1f".format(screenState.elapsedSec)}s · auto-stops at 30s)",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Stop")
+                Text("Stop Screen Sharing")
             }
         }
         is com.lastwave.app.data.recognition.ScreenRecognitionState.Identifying -> {
@@ -719,46 +1091,23 @@ private fun ScreenAudioModeContent(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
+            OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Stop")
+            }
         }
         is com.lastwave.app.data.recognition.ScreenRecognitionState.Found -> {
             val song = screenState.song
-            if (song.coverUrl != null) {
-                AsyncImage(
-                    model = song.coverUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(116.dp)
-                        .clip(RoundedCornerShape(18.dp)),
-                )
-            }
-            Text(
-                text = song.title,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
+            DetectedSongResultCard(
+                song = song,
+                liked = isSongLiked(song),
+                confirmed = isSongConfirmed(song),
+                onToggleLike = { onToggleLike(song) },
+                onConfirm = { onConfirmSong(song) },
+                onPlay = { onPlay(song) },
+                onSearch = { onSearch(song) },
             )
-            Text(
-                text = song.artist,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Button(onClick = { onPlay(song) }, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Play")
-                }
-                OutlinedButton(onClick = { onSearch(song) }, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Search")
-                }
-            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -768,7 +1117,11 @@ private fun ScreenAudioModeContent(
                 }
                 if (isScreenRunning) {
                     TextButton(onClick = onStop, modifier = Modifier.weight(1f)) {
-                        Text("Stop")
+                        Text("Stop Sharing")
+                    }
+                } else {
+                    TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.recognize_close))
                     }
                 }
             }

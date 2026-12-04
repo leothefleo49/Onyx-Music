@@ -5,15 +5,20 @@ import androidx.compose.runtime.Immutable
 import com.lastwave.app.data.generate.GenerateJson
 import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.generate.LocalAudioFormats
+import com.lastwave.app.data.local.db.DownloadedTrackDao
 import com.lastwave.app.data.localmusic.LocalOfflineRepository
+import com.lastwave.app.data.lyrics.GeniusLyricsApi
+import com.lastwave.app.data.lyrics.MusixmatchLyricsApi
 import com.lastwave.app.data.playlist.PlaylistRepository
 import com.lastwave.app.data.local.SessionPreferences
 import com.lastwave.app.data.local.awaitLoadedSession
 import com.lastwave.app.data.music.InnerTubeMusicApi
+import com.lastwave.app.data.music.TextMatch
 import com.lastwave.app.data.music.YouTubeMusicTrack
 import com.lastwave.app.data.network.LastFmApiService
 import com.lastwave.app.data.repository.RelatedGraphRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -45,10 +50,12 @@ data class SearchResultItem(
     val durationMs: Long? = null,
     val showId: String? = null,
     val trackNumber: Int? = null,
+    val matchedLyricSnippet: String? = null,
 )
 
 /**
  * Account-free YouTube Music search for songs, artists, albums and playlists,
+ * Spotify-style fuzzy lyrics matching (Genius + Musixmatch + offline lyrics + YT lyrics),
  * plus instant offline search across indexed device audio and offline playlists.
  */
 @Singleton
@@ -61,6 +68,9 @@ class SearchRepository @Inject constructor(
     private val playlistRepository: PlaylistRepository,
     private val localOfflineRepository: LocalOfflineRepository,
     private val multiSourceSearch: MultiSourceCatalogSearch,
+    private val geniusLyricsApi: GeniusLyricsApi,
+    private val musixmatchLyricsApi: MusixmatchLyricsApi,
+    private val downloadedTrackDao: DownloadedTrackDao,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val searchCache = object : LinkedHashMap<String, List<SearchResultItem>>(80, 0.75f, true) {
@@ -106,6 +116,9 @@ class SearchRepository @Inject constructor(
 
         val results = when (tab) {
             SearchTab.TRACKS -> coroutineScope {
+                val queryWords = trimmed.split(Regex("\\s+")).filter { it.length >= 2 }
+                val eagerLyrics = queryWords.size >= 3 || trimmed.length >= 16
+
                 val ytDeferred = async {
                     runCatching {
                         innerTube.searchSongs(trimmed, limit = 40).map { track ->
@@ -132,26 +145,93 @@ class SearchRepository @Inject constructor(
                         .filter { it.url.isNotBlank() }
                         .take(24)
                 }
+                val eagerLyricsDeferred = if (eagerLyrics) {
+                    async {
+                        withTimeoutOrNull(2_800L) { searchByLyrics(trimmed, includeYoutubeFallback = false) }
+                            .orEmpty()
+                    }
+                } else null
 
                 val ytTracks = ytDeferred.await()
                 val spTracks = spotifyDeferred.await()
                 val dzTracks = deezerDeferred.await()
                 val onDevice = localDeferred.await()
 
-                // Prefer YT Music's direct-playable videoId entries first, then enrich with unique
-                // Spotify, Deezer, and on-device songs not already in the top list.
+                val regular = ArrayList<SearchResultItem>(64)
+                val regularSeen = HashSet<String>()
+                fun addRegular(list: List<SearchResultItem>) {
+                    for (item in list) {
+                        val key = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
+                        if (key != "|" && regularSeen.add(key)) regular += item
+                    }
+                }
+                addRegular(ytTracks)
+                addRegular(spTracks)
+                addRegular(dzTracks)
+                addRegular(onDevice)
+
+                val strongRegularMatch = hasStrongTitleOrArtistMatch(trimmed, regular.take(6))
+                val lyricMatches = if (eagerLyricsDeferred != null) {
+                    val initial = eagerLyricsDeferred.await()
+                    if (!strongRegularMatch && initial.isEmpty()) {
+                        withTimeoutOrNull(2_500L) { searchByLyrics(trimmed, includeYoutubeFallback = true) }.orEmpty()
+                    } else if (!strongRegularMatch && initial.size < 3) {
+                        val ytLyrics = withTimeoutOrNull(1_800L) { searchYoutubeByLyrics(trimmed) }.orEmpty()
+                        (initial + ytLyrics).distinctBy {
+                            "${it.name.trim().lowercase()}|${it.artist.orEmpty().trim().lowercase()}"
+                        }
+                    } else {
+                        initial
+                    }
+                } else if (!strongRegularMatch && queryWords.size >= 2) {
+                    withTimeoutOrNull(2_500L) { searchByLyrics(trimmed, includeYoutubeFallback = true) }.orEmpty()
+                } else {
+                    emptyList()
+                }
+
+                // Annotate any regular playable hit that was ALSO confirmed by lyrics search,
+                // and promote lyrics matches to the top when no song title/artist really matched!
+                val lyricSnippetByKey = HashMap<String, String>()
+                for (lm in lyricMatches) {
+                    val key = "${lm.name.trim().lowercase()}|${lm.artist.orEmpty().trim().lowercase()}"
+                    lyricSnippetByKey.putIfAbsent(key, lm.matchedLyricSnippet ?: "Matched by lyrics")
+                }
+                val enrichedRegular = regular.map { item ->
+                    val key = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
+                    val snippet = lyricSnippetByKey[key]
+                    if (snippet != null && item.matchedLyricSnippet == null) {
+                        item.copy(matchedLyricSnippet = snippet)
+                    } else item
+                }
+                val regularByKey = enrichedRegular.associateBy {
+                    "${it.name.trim().lowercase()}|${it.artist.orEmpty().trim().lowercase()}"
+                }
+                val resolvedLyricMatches = lyricMatches.map { lm ->
+                    val key = "${lm.name.trim().lowercase()}|${lm.artist.orEmpty().trim().lowercase()}"
+                    val playable = regularByKey[key]
+                    if (playable != null) {
+                        playable.copy(matchedLyricSnippet = lm.matchedLyricSnippet ?: playable.matchedLyricSnippet ?: "Matched by lyrics")
+                    } else {
+                        lm
+                    }
+                }
+
                 val seen = HashSet<String>()
-                val merged = ArrayList<SearchResultItem>(64)
+                val merged = ArrayList<SearchResultItem>(70)
                 fun addUnique(list: List<SearchResultItem>) {
                     for (item in list) {
                         val key = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
                         if (key != "|" && seen.add(key)) merged += item
                     }
                 }
-                addUnique(ytTracks)
-                addUnique(spTracks)
-                addUnique(dzTracks)
-                addUnique(onDevice)
+                if (!strongRegularMatch && resolvedLyricMatches.isNotEmpty()) {
+                    // User typed lyrics rather than a matching title/artist -> show lyric hits first!
+                    addUnique(resolvedLyricMatches)
+                    addUnique(enrichedRegular)
+                } else {
+                    addUnique(enrichedRegular)
+                    addUnique(resolvedLyricMatches)
+                }
                 merged.take(70)
             }
             SearchTab.LOCAL -> searchLocal(trimmed)
@@ -495,6 +575,181 @@ class SearchRepository @Inject constructor(
         )
     }
 
+    internal fun hasStrongTitleOrArtistMatch(query: String, candidates: List<SearchResultItem>): Boolean {
+        if (candidates.isEmpty()) return false
+        val normQuery = TextMatch.normalize(query)
+        if (normQuery.isBlank()) return false
+        val rawTokens = normQuery.split(' ').filter { it.length >= 2 }
+        if (rawTokens.isEmpty()) return true
+        val contentTokens = if (rawTokens.size >= 3) {
+            rawTokens.filterNot { it in LYRIC_STOP_WORDS }.ifEmpty { rawTokens }
+        } else rawTokens
+
+        return candidates.any { item ->
+            val haystack = TextMatch.normalize("${item.name} ${item.artist.orEmpty()}")
+            if (haystack.isBlank()) return@any false
+            if (haystack.contains(normQuery) || (normQuery.contains(haystack) && haystack.length >= 4)) {
+                return@any true
+            }
+            val haystackWords = haystack.split(' ').toHashSet()
+            val matchedCount = contentTokens.count { tok ->
+                tok in haystackWords || haystackWords.any { w -> w.startsWith(tok) || (tok.length >= 4 && w.contains(tok)) }
+            }
+            val ratio = matchedCount.toDouble() / contentTokens.size.toDouble()
+            if (contentTokens.size <= 2) ratio >= 1.0 else ratio >= 0.65
+        }
+    }
+
+    private suspend fun searchByLyrics(
+        query: String,
+        includeYoutubeFallback: Boolean,
+    ): List<SearchResultItem> = coroutineScope {
+        val geniusDef = async {
+            runCatching { geniusLyricsApi.searchByLyricSnippetDetailed(query, limit = 8) }.getOrDefault(emptyList())
+        }
+        val mxmDef = async {
+            runCatching { musixmatchLyricsApi.searchByLyrics(query, limit = 8) }.getOrDefault(emptyList())
+        }
+        val localDef = async {
+            runCatching { searchDownloadedLyrics(query) }.getOrDefault(emptyList())
+        }
+        val ytLyricsDef = if (includeYoutubeFallback) {
+            async { runCatching { searchYoutubeByLyrics(query) }.getOrDefault(emptyList()) }
+        } else null
+
+        val geniusHits = geniusDef.await()
+        val mxmHits = mxmDef.await()
+        val localHits = localDef.await()
+        val ytHits = ytLyricsDef?.await().orEmpty()
+
+        val seen = HashSet<String>()
+        val out = ArrayList<SearchResultItem>(20)
+        fun add(item: SearchResultItem) {
+            val key = "${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"
+            if (key != "|" && seen.add(key)) out += item
+        }
+
+        // Prioritize explicit lyric-section matches & local downloaded lyric matches first.
+        localHits.forEach(::add)
+        geniusHits.filter { it.fromLyricSection }.forEach { hit ->
+            add(
+                SearchResultItem(
+                    name = hit.title,
+                    artist = hit.artist,
+                    artworkUrl = hit.coverUrl,
+                    matchedLyricSnippet = hit.matchedSnippet ?: "Matched by lyrics",
+                ),
+            )
+        }
+        mxmHits.forEach { hit ->
+            add(
+                SearchResultItem(
+                    name = hit.title,
+                    artist = hit.artist,
+                    durationMs = hit.durationMs,
+                    matchedLyricSnippet = "Matched by lyrics",
+                ),
+            )
+        }
+        geniusHits.filterNot { it.fromLyricSection }.forEach { hit ->
+            add(
+                SearchResultItem(
+                    name = hit.title,
+                    artist = hit.artist,
+                    artworkUrl = hit.coverUrl,
+                    matchedLyricSnippet = hit.matchedSnippet ?: "Matched by lyrics",
+                ),
+            )
+        }
+        ytHits.forEach(::add)
+        out.take(15)
+    }
+
+    private suspend fun searchYoutubeByLyrics(query: String): List<SearchResultItem> {
+        val searchTerm = if (query.lowercase().contains("lyrics")) query else "$query lyrics"
+        return innerTube.searchSongs(searchTerm, limit = 10).map { track ->
+            SearchResultItem(
+                name = track.title,
+                artist = track.artist,
+                artworkUrl = track.artworkUrl,
+                subtitle = track.album,
+                videoId = track.videoId,
+                entityId = track.videoId,
+                durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                matchedLyricSnippet = "Matched by lyrics",
+            )
+        }
+    }
+
+    private suspend fun searchDownloadedLyrics(query: String): List<SearchResultItem> = withContext(Dispatchers.IO) {
+        val normQuery = TextMatch.normalize(query)
+        val tokens = normQuery.split(' ').filter { it.length >= 2 }.filterNot { it in LYRIC_STOP_WORDS }
+            .ifEmpty { normQuery.split(' ').filter { it.length >= 2 } }
+        if (tokens.size < 2) return@withContext emptyList()
+        val tracks = downloadedTrackDao.getTracksWithLyrics()
+        if (tracks.isEmpty()) return@withContext emptyList()
+
+        tracks.mapNotNull { entity ->
+            val rawLyrics = entity.plainLyrics?.takeIf { it.isNotBlank() }
+                ?: entity.syncedLyrics?.replace(LRC_TIMESTAMP_REGEX, " ")
+                ?: return@mapNotNull null
+            val (score, snippet) = scoreFuzzyLyricMatch(normQuery, tokens, rawLyrics)
+            if (score < 0.58) return@mapNotNull null
+            score to SearchResultItem(
+                name = entity.title,
+                artist = entity.artist,
+                url = entity.filePath,
+                artworkUrl = entity.artworkUrl,
+                subtitle = entity.album,
+                videoId = null,
+                entityId = entity.trackKey,
+                durationMs = entity.durationMs,
+                matchedLyricSnippet = snippet ?: "Matched by lyrics",
+            )
+        }.sortedByDescending { it.first }
+            .take(6)
+            .map { it.second }
+    }
+
+    internal fun scoreFuzzyLyricMatch(
+        normQuery: String,
+        queryTokens: List<String>,
+        rawLyrics: String,
+    ): Pair<Double, String?> {
+        if (queryTokens.isEmpty()) return 0.0 to null
+        val normBody = TextMatch.normalize(rawLyrics)
+        if (normBody.isBlank()) return 0.0 to null
+        if (normBody.contains(normQuery)) {
+            val matchingLine = rawLyrics.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { line -> line.isNotBlank() && TextMatch.normalize(line).contains(normQuery) }
+            return 1.0 to matchingLine?.take(96)
+        }
+        // Check sliding line windows (1 or 2 consecutive lyric lines) for imperfect / fuzzy lyric matches.
+        val lines = rawLyrics.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
+        var bestScore = 0.0
+        var bestSnippet: String? = null
+        for (i in lines.indices) {
+            val windowText = if (i + 1 < lines.size) "${lines[i]} ${lines[i + 1]}" else lines[i]
+            val windowWords = TextMatch.normalize(windowText).split(' ').toHashSet()
+            var hits = 0
+            for (tok in queryTokens) {
+                if (tok in windowWords || (tok.length >= 4 && windowWords.any { w ->
+                        w.startsWith(tok.take(4)) && kotlin.math.abs(w.length - tok.length) <= 2
+                    })
+                ) {
+                    hits++
+                }
+            }
+            val score = hits.toDouble() / queryTokens.size.toDouble()
+            if (score > bestScore) {
+                bestScore = score
+                bestSnippet = lines[i].take(96)
+            }
+        }
+        return bestScore to bestSnippet
+    }
+
     private fun queueTitleKey(title: String): String = title
         .lowercase()
         .replace(TITLE_VARIANT, " ")
@@ -506,5 +761,12 @@ class SearchRepository @Inject constructor(
             RegexOption.IGNORE_CASE,
         )
         val NON_TITLE_CHARACTER = Regex("[^\\p{L}\\p{N}]+")
+        val LRC_TIMESTAMP_REGEX = Regex("""\[\d{1,2}:\d{2}(?:\.\d{1,3})?]""")
+        val LYRIC_STOP_WORDS = setOf(
+            "the", "and", "that", "this", "with", "from", "your", "you", "are", "was",
+            "were", "for", "but", "not", "all", "can", "had", "her", "him", "his",
+            "how", "its", "let", "may", "now", "our", "out", "she", "too", "use",
+            "just", "like", "know", "when", "what", "will", "dont", "cant", "wont",
+        )
     }
 }

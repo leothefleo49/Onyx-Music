@@ -199,9 +199,19 @@ class YtLikedSongsSync @Inject constructor(
     }
 
     /** Also records explicit unlikes made before the remote library has finished loading. */
-    internal suspend fun recordIntent(track: GeneratedTrack, liked: Boolean, account: String) {
-        captureLocalChanges(account)
-        writeJournal(readJournal().withIntent(track, liked, account))
+    internal suspend fun recordIntent(
+        track: GeneratedTrack,
+        liked: Boolean,
+        account: String,
+        skipCapture: Boolean = false,
+    ) {
+        if (!skipCapture) captureLocalChanges(account)
+        val currentTracks = playlists.getLikedSongs()?.tracks.orEmpty()
+        writeJournal(
+            readJournal()
+                .withIntent(track, liked, account)
+                .copy(localTracks = currentTracks.map { it.toStored() }),
+        )
         requestSync()
     }
 
@@ -236,10 +246,27 @@ class YtLikedSongsSync @Inject constructor(
             if (connection.isConnected && account == null) {
                 // Login first publishes a placeholder name. Keep guest actions unassigned
                 // until identity is known, and retry when account_menu was initially offline.
-                val identity = innerTube.fetchAccountInfo()
+                val identity = runCatching { innerTube.fetchAccountInfo() }.getOrNull()
                 if (identity != null && auth.connection.value == connection) {
                     auth.updateAccountIdentity(identity.accountName, identity.channelHandle, identity.photoUrl)
                     requestSync()
+                } else if (auth.connection.value == connection) {
+                    // Even if account_menu failed/returned no handle, still pull remote YTM
+                    // Liked Music read-only (additively, never touching pending guest writes)
+                    // so songs liked on YouTube Music show up as liked inside Onyx.
+                    val result = runCatching { innerTube.fetchPlaylist("LM") }.getOrNull()
+                    if (result != null && result.tracks.isNotEmpty() && auth.connection.value == connection) {
+                        val remote = result.tracks.map { song ->
+                            GeneratedTrack(
+                                song.title,
+                                song.artist,
+                                song.artworkUrl,
+                                "https://music.youtube.com/watch?v=${song.videoId}",
+                                album = song.album,
+                            )
+                        }
+                        mergeYouTubeLikes(remote)
+                    }
                 }
                 return@sync
             }
@@ -350,8 +377,8 @@ class YtLikedSongsSync @Inject constructor(
 
     private companion object {
         val JOURNAL_KEY = stringPreferencesKey("yt_liked_songs_journal_v1")
-        const val RESUME_PULL_COOLDOWN_MS = 20_000L
-        const val REMOTE_PULL_COOLDOWN_MS = 90_000L
-        const val FOREGROUND_PULL_MS = 180_000L
+        const val RESUME_PULL_COOLDOWN_MS = 5_000L
+        const val REMOTE_PULL_COOLDOWN_MS = 15_000L
+        const val FOREGROUND_PULL_MS = 30_000L
     }
 }

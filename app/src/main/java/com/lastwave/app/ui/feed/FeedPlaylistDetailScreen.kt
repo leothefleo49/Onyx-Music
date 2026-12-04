@@ -107,7 +107,7 @@ fun FeedPlaylistDetailScreen(
                 playlistId == "yt_liked" ||
                 playlistId == "yt_recent" ||
                 playlistId == "LM"
-            if (isLiveUserPlaylist && awayMs >= 25_000L) {
+            if (isLiveUserPlaylist && awayMs >= 4_000L) {
                 viewModel.load(playlistId, force = true)
             }
         }
@@ -565,7 +565,7 @@ private fun PlaylistContent(
                 subtitle = track.artistAndAlbum(),
                 position = groupPositionFor(index, displayedTracks.size),
                 onClick = { onPlay(displayedTracks, index) },
-                onLongClick = { miniTrayIndex = index },
+                onLongClick = { menuTrack = track },
                 modifier = Modifier.padding(horizontal = 16.dp),
                 leading = {
                     ArtworkImage(

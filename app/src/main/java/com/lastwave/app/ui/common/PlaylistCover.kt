@@ -68,7 +68,7 @@ fun PlaylistCover(
             val imageRequest = remember(effectiveCover, context) {
                 ImageRequest.Builder(context)
                     .data(effectiveCover)
-                    .size(512)
+                    .size(240)
                     .crossfade(false)
                     .build()
             }

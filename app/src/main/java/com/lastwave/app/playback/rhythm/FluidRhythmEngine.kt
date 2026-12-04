@@ -89,6 +89,10 @@ object FluidRhythmEngine : HapticPulseListener {
     private val pendingBands = ArrayDeque<Pair<Long, FloatArray>>()
     private var target = 0f
     private val targetBands = FloatArray(SPECTRUM_BAND_COUNT)
+    @Volatile private var lastDueAudioUptimeMs = 0L
+
+    fun hasRecentLiveAudio(nowMs: Long = SystemClock.uptimeMillis()): Boolean =
+        lastDueAudioUptimeMs > 0L && (nowMs - lastDueAudioUptimeMs) <= 1_500L
 
     override fun onHapticPulse(
         bassEnergy: Float,
@@ -99,17 +103,32 @@ object FluidRhythmEngine : HapticPulseListener {
     ) = Unit
 
     override fun onBassLevel(level: Float, leadTimeMs: Long) {
+        val clean = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+        val dueAt = SystemClock.uptimeMillis() + leadTimeMs.coerceIn(0L, 12_000L)
         synchronized(pendingLevels) {
-            if (pendingLevels.size > 600) pendingLevels.removeFirst()
-            pendingLevels.addLast(SystemClock.uptimeMillis() + leadTimeMs to level)
+            // Prevent FIFO head-of-line blocking when switching to a shorter-latency deck
+            // or increasing playback speed: drop stale entries scheduled far ahead of dueAt.
+            while (pendingLevels.isNotEmpty() && pendingLevels.last().first > dueAt + 150L) {
+                pendingLevels.removeLast()
+            }
+            if (pendingLevels.size > 1_200) pendingLevels.removeFirst()
+            pendingLevels.addLast(dueAt to clean)
         }
     }
 
     override fun onSpectrumBands(bands: FloatArray, leadTimeMs: Long) {
         if (bands.size < SPECTRUM_BAND_COUNT) return
+        val clean = FloatArray(SPECTRUM_BAND_COUNT) { i ->
+            val v = bands[i]
+            if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+        val dueAt = SystemClock.uptimeMillis() + leadTimeMs.coerceIn(0L, 12_000L)
         synchronized(pendingBands) {
-            if (pendingBands.size > 600) pendingBands.removeFirst()
-            pendingBands.addLast(SystemClock.uptimeMillis() + leadTimeMs to bands)
+            while (pendingBands.isNotEmpty() && pendingBands.last().first > dueAt + 150L) {
+                pendingBands.removeLast()
+            }
+            if (pendingBands.size > 1_200) pendingBands.removeFirst()
+            pendingBands.addLast(dueAt to clean)
         }
     }
 
@@ -134,21 +153,20 @@ object FluidRhythmEngine : HapticPulseListener {
             targetBands.fill(0f)
         } else {
             val now = SystemClock.uptimeMillis()
+            var receivedAudio = false
             synchronized(pendingLevels) {
                 // Several 10 ms windows come due per frame: keep the loudest so no hit is skipped.
                 var due = -1f
                 while (pendingLevels.isNotEmpty() && pendingLevels.first().first <= now) {
                     due = max(due, pendingLevels.removeFirst().second)
                 }
-                if (due >= 0f) target = due
+                if (due >= 0f && due.isFinite()) {
+                    target = due
+                    receivedAudio = true
+                }
             }
             synchronized(pendingBands) {
                 var hadDue = false
-                for (i in 0 until SPECTRUM_BAND_COUNT) {
-                    if (pendingBands.isNotEmpty() && pendingBands.first().first <= now) {
-                        break
-                    }
-                }
                 while (pendingBands.isNotEmpty() && pendingBands.first().first <= now) {
                     val b = pendingBands.removeFirst().second
                     if (!hadDue) {
@@ -158,16 +176,27 @@ object FluidRhythmEngine : HapticPulseListener {
                         for (i in 0 until SPECTRUM_BAND_COUNT) targetBands[i] = max(targetBands[i], b[i])
                     }
                 }
+                if (hadDue) receivedAudio = true
+            }
+            if (receivedAudio) {
+                lastDueAudioUptimeMs = now
+            } else if (lastDueAudioUptimeMs > 0L && now - lastDueAudioUptimeMs > 250L) {
+                // Smoothly release if PCM momentarily pauses instead of freezing stuck.
+                target *= 0.90f
+                for (i in 0 until SPECTRUM_BAND_COUNT) targetBands[i] *= 0.90f
             }
         }
-        val tau = if (target > currentRhythmValue) ATTACK_MS else RELEASE_MS
-        currentRhythmValue = (currentRhythmValue + (target - currentRhythmValue) * (1f - exp(-dtMs / tau)))
-            .coerceIn(0f, 1f)
+        val safeCur = if (currentRhythmValue.isFinite()) currentRhythmValue else 0f
+        val safeTarget = if (target.isFinite()) target.coerceIn(0f, 1f) else 0f
+        val tau = if (safeTarget > safeCur) ATTACK_MS else RELEASE_MS
+        val nextRhythm = safeCur + (safeTarget - safeCur) * (1f - exp(-dtMs / tau))
+        currentRhythmValue = if (nextRhythm.isFinite()) nextRhythm.coerceIn(0f, 1f) else 0f
         for (i in 0 until SPECTRUM_BAND_COUNT) {
-            val cur = currentSpectrum[i]
-            val tgt = targetBands[i]
+            val cur = if (currentSpectrum[i].isFinite()) currentSpectrum[i] else 0f
+            val tgt = if (targetBands[i].isFinite()) targetBands[i].coerceIn(0f, 1f) else 0f
             val bTau = if (tgt > cur) BAND_ATTACK_MS else BAND_RELEASE_MS
-            currentSpectrum[i] = (cur + (tgt - cur) * (1f - exp(-dtMs / bTau))).coerceIn(0f, 1f)
+            val nextBand = cur + (tgt - cur) * (1f - exp(-dtMs / bTau))
+            currentSpectrum[i] = if (nextBand.isFinite()) nextBand.coerceIn(0f, 1f) else 0f
         }
         return currentRhythmValue
     }

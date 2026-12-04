@@ -240,17 +240,17 @@ class V145WrongSongAndUpdateTest {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Auto-update prompts only on app open
+    // 4. Non-intrusive updates: download in background, finalize only inside Onyx
     // -------------------------------------------------------------------------
 
     @Test
-    fun `background commit requires update ownership`() {
-        assertTrue(AppUpdateManager.canCommitUpdateInBackground(isSelfOwned = true))
+    fun `background pass never commits PackageInstaller sessions`() {
+        assertFalse(AppUpdateManager.canCommitUpdateInBackground(isSelfOwned = true))
         assertFalse(AppUpdateManager.canCommitUpdateInBackground(isSelfOwned = false))
     }
 
     @Test
-    fun `staged update prompts once per version when the app is opened`() {
+    fun `staged update shows in-app dialog once per version when Onyx is opened`() {
         fun prompt(already: String? = null, selfOwned: Boolean = false, installing: Boolean = false, newer: Boolean = true) =
             AppUpdateManager.shouldPromptStagedUpdateOnOpen(
                 isAutoInstallEnabled = true,
@@ -258,13 +258,13 @@ class V145WrongSongAndUpdateTest {
                 hasInstallPermission = true,
                 isNewer = newer,
                 alreadyPromptedVersion = already,
-                targetVersion = "1.4.5",
+                targetVersion = "1.4.8",
                 isInstalling = installing,
             )
         assertTrue(prompt())
-        assertFalse("already prompted for this version", prompt(already = "1.4.5"))
-        assertTrue("a newer version prompts again", prompt(already = "1.4.4"))
-        assertFalse("owner updates install silently, nothing to prompt", prompt(selfOwned = true))
+        assertFalse("already shown for this version", prompt(already = "1.4.8"))
+        assertTrue("a newer version shows again", prompt(already = "1.4.7"))
+        assertTrue("even self-owned builds wait for explicit in-app tap so biometric popups never interrupt", prompt(selfOwned = true))
         assertFalse(prompt(installing = true))
         assertFalse(prompt(newer = false))
     }

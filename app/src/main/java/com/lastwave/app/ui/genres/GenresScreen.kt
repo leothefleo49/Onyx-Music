@@ -4,6 +4,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import com.lastwave.app.ui.common.scrollMarquee
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -562,6 +564,7 @@ private fun GenreDetailSheet(
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun GenreTrackRow(
     track: GeneratedTrack,
@@ -571,16 +574,23 @@ private fun GenreTrackRow(
     modifier: Modifier = Modifier,
 ) {
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable {
-                val queue = allTracks.map {
-                    com.lastwave.app.playback.PlayableTrack(it.name, it.artist, album = it.album, artworkUrl = it.artworkUrl)
-                }
-                val index = allTracks.indexOf(track).coerceAtLeast(0)
-                musicPlayer.playQueue(queue, startIndex = index, sourceLabel = genreTitle)
-            }
+            .combinedClickable(
+                onClick = {
+                    val queue = allTracks.map {
+                        com.lastwave.app.playback.PlayableTrack(it.name, it.artist, album = it.album, artworkUrl = it.artworkUrl)
+                    }
+                    val index = allTracks.indexOf(track).coerceAtLeast(0)
+                    musicPlayer.playQueue(queue, startIndex = index, sourceLabel = genreTitle)
+                },
+                onLongClick = {
+                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    onMenu()
+                },
+            )
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -599,6 +609,7 @@ private fun GenreTrackRow(
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.scrollMarquee(),
             )
             val pc = track.playcount ?: 0L
             val subtitle = if (pc > 0L) "${track.artist} · $pc plays" else track.artist
@@ -608,6 +619,7 @@ private fun GenreTrackRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.scrollMarquee(),
             )
         }
         com.lastwave.app.ui.common.OverflowMenuButton(onClick = onMenu)

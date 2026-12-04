@@ -361,6 +361,7 @@ fun ExpressiveGroupTrackRow(
                     else MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
                 )
                 Text(
                     subtitle,
@@ -369,6 +370,7 @@ fun ExpressiveGroupTrackRow(
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
                 )
             }
             trailing?.invoke()

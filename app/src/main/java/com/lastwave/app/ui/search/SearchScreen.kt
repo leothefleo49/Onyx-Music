@@ -103,6 +103,7 @@ import com.lastwave.app.data.search.SearchResultItem
 import com.lastwave.app.data.search.SearchTab
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ArtworkViewModel
+import com.lastwave.app.ui.common.scrollMarquee
 import com.lastwave.app.ui.common.ExpressiveMotion
 import com.lastwave.app.ui.common.HeaderActionIcon
 import com.lastwave.app.ui.common.TrackContextMenuSheet
@@ -561,54 +562,32 @@ fun SearchScreen(
                                 }
                             }
                             SearchStatus.RESULTS -> {
-                                val topResult = state.results.firstOrNull()
-                                val otherResults = if (state.results.size > 1) state.results.drop(1) else emptyList()
-
                                 LazyColumn(
                                     contentPadding = PaddingValues(
                                         top = 8.dp,
                                         bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
                                     ),
                                 ) {
-                                    if (topResult != null && state.tab != SearchTab.USERS) {
-                                        val isTopPlaying = (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) && playbackState.isPlaying &&
-                                            playbackState.current?.title.equals(topResult.name, ignoreCase = true) &&
-                                            (topResult.artist.isNullOrBlank() || playbackState.current?.artist.equals(topResult.artist, ignoreCase = true))
-
-                                        item(key = "top_result_card", contentType = "top_card") {
-                                            TopResultCard(
-                                                item = topResult,
-                                                tab = state.tab,
-                                                isPlaying = isTopPlaying,
-                                                onPlay = {
-                                                    when (state.tab) {
-                                                        SearchTab.ARTISTS -> onOpenArtist(topResult.name, topResult.entityId)
-                                                        SearchTab.ALBUMS -> onOpenAlbum(topResult.name, topResult.artist.orEmpty(), topResult.entityId)
-                                                        SearchTab.PLAYLISTS -> topResult.entityId?.let(onOpenPlaylist)
-                                                        else -> viewModel.playResult(topResult)
-                                                    }
-                                                },
-                                                onLongClick = {
-                                                    if (state.tab == SearchTab.TRACKS ||
-                                                        (state.tab == SearchTab.LOCAL && topResult.entityId?.startsWith("offline_playlist:") != true)
-                                                    ) {
-                                                        miniTrayItem = topResult
-                                                    }
-                                                },
-                                            )
-                                            Spacer(Modifier.height(8.dp))
-                                        }
-                                    }
-
-                                    val displayResults = if (state.tab == SearchTab.USERS) state.results else otherResults
                                     itemsIndexed(
-                                        displayResults,
+                                        state.results,
                                         key = { index, item -> "${item.entityId ?: item.url.ifBlank { "${item.name}_${item.artist.orEmpty()}" }}_$index" },
                                         contentType = { _, _ -> "search_result" },
                                     ) { _, item ->
                                         val isItemPlaying = (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) && playbackState.isPlaying &&
                                             playbackState.current?.title.equals(item.name, ignoreCase = true) &&
                                             (item.artist.isNullOrBlank() || playbackState.current?.artist.equals(item.artist, ignoreCase = true))
+
+                                        val openItemMenu = {
+                                            menuPlayableTrack = if (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) {
+                                                item.toPlayableTrack(podcast = state.tab == SearchTab.PODCASTS)
+                                            } else null
+                                            menuTarget = when (state.tab) {
+                                                SearchTab.TRACKS, SearchTab.LOCAL, SearchTab.PODCASTS -> TrackMenuTarget.Track(item.name, item.artist.orEmpty(), item.url)
+                                                SearchTab.ARTISTS -> TrackMenuTarget.Artist(item.name, item.url)
+                                                SearchTab.ALBUMS -> TrackMenuTarget.Album(item.name, item.artist.orEmpty(), item.url)
+                                                SearchTab.PLAYLISTS, SearchTab.USERS -> null
+                                            }
+                                        }
 
                                         SearchResultRow(
                                             item = item,
@@ -622,24 +601,8 @@ fun SearchScreen(
                                                     else -> viewModel.playResult(item)
                                                 }
                                             },
-                                            onLongClick = {
-                                                if (state.tab == SearchTab.TRACKS ||
-                                                    (state.tab == SearchTab.LOCAL && item.entityId?.startsWith("offline_playlist:") != true)
-                                                ) {
-                                                    miniTrayItem = item
-                                                }
-                                            },
-                                            onMenu = {
-                                                menuPlayableTrack = if (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) {
-                                                    item.toPlayableTrack(podcast = state.tab == SearchTab.PODCASTS)
-                                                } else null
-                                                menuTarget = when (state.tab) {
-                                                    SearchTab.TRACKS, SearchTab.LOCAL, SearchTab.PODCASTS -> TrackMenuTarget.Track(item.name, item.artist.orEmpty(), item.url)
-                                                    SearchTab.ARTISTS -> TrackMenuTarget.Artist(item.name, item.url)
-                                                    SearchTab.ALBUMS -> TrackMenuTarget.Album(item.name, item.artist.orEmpty(), item.url)
-                                                    SearchTab.PLAYLISTS, SearchTab.USERS -> null
-                                                }
-                                            },
+                                            onLongClick = openItemMenu,
+                                            onMenu = openItemMenu,
                                         )
                                     }
                                 }
@@ -679,152 +642,6 @@ fun SearchScreen(
             ),
             onDismiss = { miniTrayItem = null },
         )
-    }
-}
-
-/** Featured Top Result Card styled after YouTube Music hero cards. */
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable
-private fun TopResultCard(
-    item: SearchResultItem,
-    tab: SearchTab,
-    isPlaying: Boolean = false,
-    onPlay: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
-) {
-    val shape = RoundedCornerShape(20.dp)
-    val containerColor = if (isPlaying) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
-    }
-    val cardContentColor = MaterialTheme.colorScheme.onSurface
-    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
-    Card(
-        shape = shape,
-        colors = CardDefaults.cardColors(
-            containerColor = containerColor,
-            contentColor = cardContentColor,
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-            .combinedClickable(
-                onClick = onPlay,
-                onLongClick = onLongClick?.let { action ->
-                    {
-                        haptics.performHapticFeedback(
-                            androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress,
-                        )
-                        action()
-                    }
-                },
-            ),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val fallback = when (tab) {
-                SearchTab.TRACKS -> if (isPlaying) Icons.Filled.GraphicEq else Icons.Filled.MusicNote
-                SearchTab.LOCAL -> when {
-                    isPlaying -> Icons.Filled.GraphicEq
-                    item.entityId?.startsWith("offline_playlist:") == true -> Icons.AutoMirrored.Filled.QueueMusic
-                    else -> Icons.Filled.MusicNote
-                }
-                SearchTab.PODCASTS -> if (isPlaying) Icons.Filled.GraphicEq else Icons.Filled.Mic
-                SearchTab.ARTISTS -> Icons.Filled.Person
-                SearchTab.ALBUMS -> Icons.Filled.Album
-                SearchTab.PLAYLISTS -> Icons.AutoMirrored.Filled.QueueMusic
-                SearchTab.USERS -> Icons.Filled.Person
-            }
-            Box(
-                modifier = Modifier
-                    .size(68.dp)
-                    .clip(if (tab == SearchTab.ARTISTS) CircleShape else RoundedCornerShape(6.dp)),
-            ) {
-                ArtworkImage(
-                    name = item.name,
-                    artist = item.artist.orEmpty(),
-                    embeddedUrl = item.artworkUrl,
-                    fallbackIcon = fallback,
-                    modifier = Modifier.fillMaxSize(),
-                )
-                if (isPlaying) {
-                    com.lastwave.app.ui.player.PlayingWaveBars(
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(3.dp).size(24.dp, 18.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
-                    modifier = Modifier.padding(bottom = 4.dp),
-                ) {
-                    Text(
-                        when (tab) {
-                            SearchTab.TRACKS -> "TOP SONG"
-                            SearchTab.LOCAL -> "LOCAL MATCH"
-                            SearchTab.PODCASTS -> "TOP PODCAST"
-                            SearchTab.ARTISTS -> "TOP ARTIST"
-                            SearchTab.ALBUMS -> "TOP ALBUM"
-                            SearchTab.PLAYLISTS -> "TOP PLAYLIST"
-                            SearchTab.USERS -> "USER"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-                Text(
-                    item.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val subtitle = when (tab) {
-                    SearchTab.TRACKS -> item.artist.orEmpty()
-                    SearchTab.LOCAL -> listOfNotNull(item.artist, item.subtitle).distinct().joinToString(" • ")
-                    SearchTab.PODCASTS -> listOfNotNull(item.artist, item.subtitle).distinct().joinToString(" • ")
-                    SearchTab.ALBUMS -> item.artist.orEmpty()
-                    SearchTab.PLAYLISTS -> item.subtitle.orEmpty()
-                    SearchTab.ARTISTS -> item.subtitle.orEmpty().ifBlank { "Artist" }
-                    SearchTab.USERS -> item.artist.orEmpty()
-                }
-                if (subtitle.isNotBlank()) {
-                        Text(
-                        subtitle,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Spacer(Modifier.width(8.dp))
-            FilledIconButton(
-                onClick = onPlay,
-                shape = CircleShape,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                ),
-                modifier = Modifier.size(46.dp),
-            ) {
-                Icon(
-                    if (tab == SearchTab.PLAYLISTS) Icons.AutoMirrored.Filled.ArrowForward else Icons.Filled.PlayArrow,
-                    contentDescription = if (tab == SearchTab.PLAYLISTS) "Open playlist" else "Play top result",
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(26.dp),
-                )
-            }
-        }
     }
 }
 
@@ -1001,6 +818,7 @@ private fun SearchResultRow(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     fun openLastFm(path: String) {
         val base = item.url.ifBlank { "https://www.last.fm/user/${item.name}" }.trimEnd('/')
         try {
@@ -1017,7 +835,10 @@ private fun SearchResultRow(
             .combinedClickable(
                 enabled = tab != SearchTab.USERS,
                 onClick = onClick,
-                onLongClick = if (tab == SearchTab.TRACKS || tab == SearchTab.LOCAL) onLongClick else onMenu,
+                onLongClick = {
+                    haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    onMenu()
+                },
             )
             .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1057,6 +878,7 @@ private fun SearchResultRow(
                 color = if (isPlaying) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.scrollMarquee(),
             )
             val subtitle = when (tab) {
                 SearchTab.TRACKS -> listOfNotNull(item.artist, item.subtitle).joinToString(" \u2022 ")
@@ -1068,7 +890,29 @@ private fun SearchResultRow(
                 SearchTab.USERS -> listOfNotNull(item.artist, item.listeners?.let { "$it scrobbles" }).joinToString(" \u2022 ")
             }
             if (subtitle.isNotBlank()) {
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
+                )
+            }
+            val lyricSnippet = item.matchedLyricSnippet?.takeIf { it.isNotBlank() }
+            if (lyricSnippet != null && tab == SearchTab.TRACKS) {
+                Text(
+                    text = if (lyricSnippet.equals("Matched by lyrics", ignoreCase = true)) {
+                        "Lyrics match"
+                    } else {
+                        "Lyrics: \u201c$lyricSnippet\u201d"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
+                )
             }
         }
         if (tab == SearchTab.USERS) {

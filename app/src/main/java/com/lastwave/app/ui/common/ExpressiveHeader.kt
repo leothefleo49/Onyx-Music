@@ -182,6 +182,7 @@ fun ExpressiveHeader(
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.scrollMarquee(),
                         )
                         subtitle?.let {
                             Text(

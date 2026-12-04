@@ -6,12 +6,14 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.foundation.MarqueeSpacing
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 
 /** False while this content cannot be seen (off-screen tab, or under the fully open player). */
 val LocalAmbientAnimationsActive = compositionLocalOf { true }
@@ -43,4 +45,27 @@ fun rememberAmbientFloat(
 // An endless marquee on a long title redrew the paused player every frame (~50 fps, measured).
 // 0 iterations stops it and returns the text to its start.
 fun Modifier.playingMarquee(isPlaying: Boolean): Modifier =
-    basicMarquee(iterations = if (isPlaying) Int.MAX_VALUE else 0)
+    basicMarquee(
+        iterations = if (isPlaying) Int.MAX_VALUE else 0,
+        repeatDelayMillis = 2_000,
+        initialDelayMillis = 1_200,
+        spacing = MarqueeSpacing(36.dp),
+        velocity = 32.dp,
+    )
+
+/**
+ * Smooth, subtle marquee for truncated titles/artists/albums/playlists across the app.
+ * Automatically pauses when the containing tab/screen is hidden via [LocalAmbientAnimationsActive],
+ * and Compose's [basicMarquee] stays completely still whenever the text fits on screen.
+ */
+@Composable
+fun Modifier.scrollMarquee(enabled: Boolean = true): Modifier {
+    val active = enabled && LocalAmbientAnimationsActive.current
+    return basicMarquee(
+        iterations = if (active) Int.MAX_VALUE else 0,
+        repeatDelayMillis = 2_200,
+        initialDelayMillis = 1_400,
+        spacing = MarqueeSpacing(36.dp),
+        velocity = 30.dp,
+    )
+}

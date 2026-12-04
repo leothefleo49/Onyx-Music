@@ -71,6 +71,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import com.lastwave.app.ui.common.playingMarquee
+import com.lastwave.app.ui.common.scrollMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -516,7 +517,7 @@ internal fun MiniPlayer(
                                 color = miniTitleColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth().playingMarquee(state.isPlaying && windowActive),
+                                modifier = Modifier.fillMaxWidth().scrollMarquee(enabled = windowActive),
                             )
                             Text(
                                 track.artist,
@@ -524,7 +525,7 @@ internal fun MiniPlayer(
                                 color = miniArtistColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth().playingMarquee(state.isPlaying && windowActive),
+                                modifier = Modifier.fillMaxWidth().scrollMarquee(enabled = windowActive),
                             )
                         }
                         // Inner controls sit plain on the glass card (no nested glass).
@@ -628,7 +629,7 @@ internal fun MiniPlayer(
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth().playingMarquee(state.isPlaying && windowActive),
+                            modifier = Modifier.fillMaxWidth().scrollMarquee(enabled = windowActive),
                         )
                         Spacer(Modifier.height(1.dp))
                         Text(
@@ -638,7 +639,7 @@ internal fun MiniPlayer(
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth().playingMarquee(state.isPlaying && windowActive),
+                            modifier = Modifier.fillMaxWidth().scrollMarquee(enabled = windowActive),
                         )
                     }
 

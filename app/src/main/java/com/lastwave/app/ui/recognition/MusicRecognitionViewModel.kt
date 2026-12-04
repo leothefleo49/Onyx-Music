@@ -2,9 +2,12 @@ package com.lastwave.app.ui.recognition
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.data.lyrics.GeniusLyricsApi
 import com.lastwave.app.data.music.InnerTubeMusicApi
+import com.lastwave.app.data.playlist.PlaylistRepository
+import com.lastwave.app.data.playlist.TrackLikeController
 import com.lastwave.app.data.recognition.AudioSignature
 import com.lastwave.app.data.recognition.MicCapture
 import com.lastwave.app.data.recognition.RecognitionClient
@@ -54,11 +57,22 @@ class MusicRecognitionViewModel @Inject constructor(
     private val routeNavigator: AppRouteNavigator,
     private val settingsPreferences: SettingsPreferences,
     private val screenAudioManager: com.lastwave.app.data.recognition.ScreenAudioRecognitionManager,
+    private val trackLikeController: TrackLikeController,
+    private val playlistRepository: PlaylistRepository,
 ) : ViewModel() {
 
     val screenState = screenAudioManager.state
     val isScreenCaptureRunning = screenAudioManager.isServiceRunning
+    val openSheetRequest = screenAudioManager.openSheetRequest
     val isScreenCaptureSupported: Boolean get() = screenAudioManager.isSupported()
+    val likedTrackKeys: StateFlow<Set<String>> = trackLikeController.likedTrackKeys
+
+    private val _confirmedSongKeys = MutableStateFlow<Set<String>>(emptySet())
+    val confirmedSongKeys: StateFlow<Set<String>> = _confirmedSongKeys.asStateFlow()
+
+    fun consumeOpenSheetRequest() {
+        screenAudioManager.consumeOpenSheetRequest()
+    }
 
     fun startScreenCapture(context: android.content.Context, resultCode: Int, data: android.content.Intent) {
         activeJob?.cancel()
@@ -76,6 +90,69 @@ class MusicRecognitionViewModel @Inject constructor(
     fun clearScreenResult() {
         screenAudioManager.clearResult()
     }
+
+    fun isSongLiked(song: RecognizedSong, likedKeys: Set<String>): Boolean =
+        trackLikeController.isLiked(song.toPlayableTrack(), likedKeys)
+
+    fun isSongConfirmed(song: RecognizedSong, confirmedKeys: Set<String>): Boolean =
+        confirmedKey(song) in confirmedKeys
+
+    /**
+     * Quick Like toggle inside any detection popup (Mic, Screen/BT, or Lyrics).
+     * Liking a detected song instantly toggles the heart AND saves it to the
+     * dedicated "Detected Songs" playlist.
+     */
+    fun toggleLikeDetectedSong(song: RecognizedSong) {
+        viewModelScope.launch {
+            val nowLiked = trackLikeController.toggle(song.toPlayableTrack())
+            if (nowLiked) {
+                recordConfirmedDetectedSong(song)
+            }
+        }
+    }
+
+    /**
+     * Explicitly confirms that the detected song was right and records it in the
+     * dedicated "Detected Songs" playlist (applies to all detection modes).
+     */
+    fun confirmDetectedSong(song: RecognizedSong) {
+        recordConfirmedDetectedSong(song)
+    }
+
+    private fun recordConfirmedDetectedSong(song: RecognizedSong) {
+        val key = confirmedKey(song)
+        if (key.isNotBlank()) {
+            _confirmedSongKeys.value = _confirmedSongKeys.value + key
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { playlistRepository.addDetectedSong(song.toGeneratedTrack()) }
+        }
+    }
+
+    fun selectAlternateSong(song: RecognizedSong) {
+        val current = _state.value as? RecognitionState.Found ?: return
+        val remaining = (listOf(current.song) + current.alternates)
+            .filterNot { confirmedKey(it) == confirmedKey(song) }
+        _state.value = RecognitionState.Found(song = song, alternates = remaining)
+    }
+
+    private fun confirmedKey(song: RecognizedSong): String =
+        "${song.title.trim().lowercase()}|${song.artist.trim().lowercase()}"
+
+    private fun RecognizedSong.toPlayableTrack(): PlayableTrack = PlayableTrack(
+        title = title,
+        artist = artist,
+        album = album,
+        artworkUrl = coverUrl,
+    )
+
+    private fun RecognizedSong.toGeneratedTrack(): GeneratedTrack = GeneratedTrack(
+        name = title,
+        artist = artist,
+        url = "",
+        album = album,
+        artworkUrl = coverUrl,
+    )
 
     private val _state = MutableStateFlow<RecognitionState>(RecognitionState.Idle)
     val state: StateFlow<RecognitionState> = _state.asStateFlow()

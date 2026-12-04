@@ -347,6 +347,8 @@ fun PlaylistDetailScreen(
     // opening rows while the user looks. Local files are skipped downstream.
     val openingKeys = displayKeys.take(6)
     LaunchedEffect(openingKeys) {
+        // Defer warm-up briefly until the playlist open transition completes for smooth 120fps entry.
+        kotlinx.coroutines.delay(350L)
         musicPlayer.warmLikelyPlays(displayTracks.take(6).map(GeneratedTrack::toPlayableTrack))
     }
     LaunchedEffect(playlist.tracks.size, displayTracks.size, reorderEnabled) {
@@ -1412,6 +1414,7 @@ private fun NativeTrackRow(
         position = position,
         isPlaying = isPlaying,
         onClick = onClick,
+        onLongClick = onMenu,
         modifier = modifier,
         leading = {
             Box(modifier = Modifier.size(52.dp)) {

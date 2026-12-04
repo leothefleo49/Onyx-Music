@@ -73,12 +73,19 @@ class PlaylistReorderRequestsTest {
         every { recencyStore.activePlaylistKey } returns MutableStateFlow(null)
         val offlineRepo = mockk<com.lastwave.app.data.localmusic.LocalOfflineRepository>(relaxed = true)
         every { offlineRepo.likedUrls } returns MutableStateFlow(emptySet())
+        val linkStore = mockk<com.lastwave.app.data.playlist.PlaylistSyncLinkStore>(relaxed = true)
+        every { linkStore.links } returns MutableStateFlow(emptyList())
+        every { linkStore.currentLinks() } returns emptyList()
+        val diagManager = mockk<com.lastwave.app.data.playlist.PlaylistDiagnosticAndFixManager>(relaxed = true)
+        every { diagManager.hasUndoAvailable } returns MutableStateFlow(false)
+        every { diagManager.lastUndoSummary } returns MutableStateFlow(null)
         viewModel = PlaylistViewModel(
             repository, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), GenerationStatus(), exportEvents, ytPreferences,
             mockk(relaxed = true), library, mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), spotify, spotifyLikedSync,
             mockk(relaxed = true), settings, recencyStore, offlineRepo,
+            linkStore, diagManager,
         )
     }
 

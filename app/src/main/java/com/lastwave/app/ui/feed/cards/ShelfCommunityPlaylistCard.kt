@@ -1,6 +1,7 @@
 package com.lastwave.app.ui.feed.cards
 
 import com.lastwave.app.ui.common.rememberAmbientFloat
+import com.lastwave.app.ui.common.scrollMarquee
 import android.graphics.drawable.BitmapDrawable
 import android.util.LruCache
 import androidx.compose.animation.animateColorAsState
@@ -221,7 +222,7 @@ internal fun PreviewArtwork(url: String?, fallbackIcon: ImageVector, modifier: M
 private fun CommunitySongRow(song: YouTubeMusicTrack, plays: String?, height: Dp, onClick: () -> Unit, onMenuClick: (() -> Unit)?) {
     Row(
         Modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(CardTokens.coverCornerRadius))
-            .cardPressable(onClick = onClick).semantics { contentDescription = "Play ${song.title}, ${song.artist}" },
+            .cardPressable(onClick = onClick, onLongClick = onMenuClick).semantics { contentDescription = "Play ${song.title}, ${song.artist}" },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         PreviewArtwork(song.artworkUrl, Icons.Filled.MusicNote,
@@ -229,10 +230,10 @@ private fun CommunitySongRow(song: YouTubeMusicTrack, plays: String?, height: Dp
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(song.title, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.scrollMarquee())
             Text(listOfNotNull(song.artist.takeIf(String::isNotBlank), plays).joinToString(" • "),
                 fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.scrollMarquee())
         }
         if (onMenuClick != null) IconButton(onClick = onMenuClick, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Filled.MoreVert, "More options for ${song.title}", Modifier.size(21.dp),

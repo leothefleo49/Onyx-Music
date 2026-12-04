@@ -141,6 +141,51 @@ class MusixmatchLyricsApi @Inject constructor(
         return score
     }
 
+    data class MxmLyricHit(
+        val title: String,
+        val artist: String,
+        val durationMs: Long? = null,
+    )
+
+    /**
+     * Fuzzy lyrics-line search via Musixmatch's `track.search?q_lyrics=...` endpoint.
+     * Supports partial and slightly imprecise lyric queries without requiring exact song titles.
+     */
+    suspend fun searchByLyrics(query: String, limit: Int = 8): List<MxmLyricHit> = withContext(Dispatchers.IO) {
+        val cleaned = query.trim()
+        if (cleaned.length < 4) return@withContext emptyList()
+        val response = runCatching {
+            signedGet { token ->
+                "$BASE/track.search".toHttpUrlOrNull()!!.newBuilder()
+                    .addQueryParameter("app_id", "web-desktop-app-v1.0")
+                    .addQueryParameter("q_lyrics", cleaned)
+                    .addQueryParameter("f_has_lyrics", "1")
+                    .addQueryParameter("s_track_rating", "desc")
+                    .addQueryParameter("quorum_factor", "0.75")
+                    .addQueryParameter("page_size", limit.coerceIn(1, 15).toString())
+                    .addQueryParameter("page", "1")
+                    .addQueryParameter("usertoken", token)
+                    .build()
+            }
+        }.getOrNull() ?: return@withContext emptyList()
+        val tracks = runCatching {
+            json.decodeFromString<MxmEnvelope<MxmTrackSearchBody>>(response)
+        }.getOrNull()?.message?.body?.trackList?.map { it.track }.orEmpty()
+        val seen = HashSet<String>()
+        tracks.mapNotNull { t ->
+            val title = t.trackName.trim()
+            val artist = t.artistName.trim()
+            if (title.isBlank()) return@mapNotNull null
+            val key = "${title.lowercase()}|${artist.lowercase()}"
+            if (!seen.add(key)) return@mapNotNull null
+            MxmLyricHit(
+                title = title,
+                artist = artist,
+                durationMs = t.trackLength?.takeIf { it > 0 }?.toLong()?.times(1_000L),
+            )
+        }
+    }
+
     private suspend fun searchTrack(title: String, artist: String): List<MxmTrack>? {
         val response = signedGet { token ->
             "$BASE/track.search".toHttpUrlOrNull()!!.newBuilder()

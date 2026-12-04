@@ -13,6 +13,7 @@ import com.lastwave.app.data.local.awaitLoadedSession
 import com.lastwave.app.data.network.LastFmApiService
 import com.lastwave.app.data.network.LastFmRateGuard
 import com.lastwave.app.data.network.LastFmSigner
+import com.lastwave.app.data.playlist.likedMarkers
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -93,6 +94,65 @@ class ScrobbleSyncEngine @Inject constructor(
 
     private val _nowPlaying = MutableStateFlow<ActiveNowPlaying?>(null)
     val nowPlaying: StateFlow<ActiveNowPlaying?> = _nowPlaying.asStateFlow()
+
+    /** Cross-service heart markers for tracks loved on Last.fm (persisted in SharedPreferences). */
+    private val _lovedTrackMarkers = MutableStateFlow<Set<String>>(emptySet())
+    val lovedTrackMarkers: StateFlow<Set<String>> = _lovedTrackMarkers.asStateFlow()
+    private val lovedLock = Any()
+    private val lovedTracksCache = LinkedHashSet<Pair<String, String>>()
+    private val lovedPrefs by lazy {
+        context.getSharedPreferences("onyx_lastfm_loved_markers_v1", Context.MODE_PRIVATE)
+    }
+
+    init {
+        externalScope.launch(Dispatchers.IO) {
+            loadPersistedLovedMarkers()
+            // Silently pull Last.fm loved tracks on startup when Last.fm is connected
+            // so tracks loved on Last.fm also light up hearted in Onyx.
+            runCatching {
+                val session = sessionPreferences.awaitLoadedSession()
+                if (session.username.isNotBlank() && session.apiKey.isNotBlank()) {
+                    pullLovedTracksFromLastFm(limit = 500)
+                }
+            }
+        }
+    }
+
+    private fun loadPersistedLovedMarkers() {
+        runCatching {
+            val saved = lovedPrefs.getStringSet("loved_pairs", emptySet()).orEmpty()
+            if (saved.isNotEmpty()) {
+                synchronized(lovedLock) {
+                    for (entry in saved) {
+                        val idx = entry.indexOf('\u001F')
+                        if (idx > 0 && idx < entry.lastIndex) {
+                            lovedTracksCache.add(entry.substring(0, idx) to entry.substring(idx + 1))
+                        }
+                    }
+                }
+                rebuildLovedMarkers()
+            }
+        }
+    }
+
+    private fun rebuildLovedMarkers() {
+        val snapshot = synchronized(lovedLock) { lovedTracksCache.toList() }
+        val markers = HashSet<String>(snapshot.size * 3)
+        for ((artist, title) in snapshot) {
+            val gen = com.lastwave.app.data.generate.GeneratedTrack(name = title, artist = artist, url = "")
+            markers.addAll(gen.likedMarkers())
+        }
+        _lovedTrackMarkers.value = markers
+    }
+
+    private fun persistLovedCache() {
+        runCatching {
+            val encoded = synchronized(lovedLock) {
+                lovedTracksCache.mapTo(HashSet(lovedTracksCache.size)) { "${it.first}\u001F${it.second}" }
+            }
+            lovedPrefs.edit().putStringSet("loved_pairs", encoded).apply()
+        }
+    }
 
     val pendingSyncCount: Flow<Int> = eventDao.observePendingSyncCount()
     val totalScrobbleCount: Flow<Int> = eventDao.observeCount()
@@ -650,6 +710,16 @@ class ScrobbleSyncEngine @Inject constructor(
             eventDao.updateLovedById(eventId, loved)
         }
         eventDao.updateLovedByTrackKey(key, loved)
+        synchronized(lovedLock) {
+            if (loved) {
+                lovedTracksCache.add(artist.trim() to title.trim())
+            } else {
+                val targetKey = key
+                lovedTracksCache.removeAll { (a, t) -> normalizeScrobbleTrackKey(a, t) == targetKey }
+            }
+        }
+        rebuildLovedMarkers()
+        persistLovedCache()
         _scrobbleEvents.tryEmit(Unit)
 
         val settings = currentScrobblerSettings()
@@ -665,42 +735,66 @@ class ScrobbleSyncEngine @Inject constructor(
     }
 
     /**
-     * Pulls the user's loved tracks from Last.fm (`user.getLovedTracks`) and
-     * reconciles `isLoved` on matching events in [OnyxScrobbleDatabase].
+     * Pulls the user's loved tracks from Last.fm (`user.getLovedTracks`) across multiple
+     * pages, updates [lovedTrackMarkers] for Onyx's heart UI, and reconciles `isLoved`
+     * on matching events in [OnyxScrobbleDatabase].
      */
-    suspend fun pullLovedTracksFromLastFm(limit: Int = 200): Result<Int> = withContext(Dispatchers.IO) {
+    suspend fun pullLovedTracksFromLastFm(limit: Int = 500): Result<Int> = withContext(Dispatchers.IO) {
         val session = sessionPreferences.awaitLoadedSession()
         if (session.username.isBlank() || session.apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Last.fm account not connected"))
         }
         try {
-            val response = lastFmApi.get(
-                mapOf(
-                    "method" to "user.getLovedTracks",
-                    "user" to session.username,
-                    "api_key" to session.apiKey,
-                    "limit" to limit.coerceIn(1, 500).toString(),
-                    "format" to "json",
-                ),
-            )
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("Last.fm HTTP ${response.code()}"))
-            }
-            val text = response.body()?.string().orEmpty()
-            val root = json.parseToJsonElement(text).jsonObject
-            val lovedTracksObj = root["lovedtracks"] as? JsonObject
-            val tracksArray = lovedTracksObj?.get("track") as? JsonArray ?: JsonArray(emptyList())
+            val perPage = limit.coerceIn(1, 500)
+            var page = 1
+            var totalPages = 1
             var syncedCount = 0
-            for (item in tracksArray) {
-                val obj = item as? JsonObject ?: continue
-                val title = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                val artistObj = obj["artist"] as? JsonObject
-                val artist = (artistObj?.get("name") as? JsonPrimitive)?.contentOrNull?.trim()
-                    ?: (obj["artist"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                if (title.isNotBlank() && artist.isNotBlank()) {
-                    eventDao.updateLovedByTrackKey(normalizeScrobbleTrackKey(artist, title), true)
-                    syncedCount++
+            val fetchedPairs = LinkedHashSet<Pair<String, String>>()
+            while (page <= totalPages && page <= 5) {
+                val response = lastFmApi.get(
+                    mapOf(
+                        "method" to "user.getLovedTracks",
+                        "user" to session.username,
+                        "api_key" to session.apiKey,
+                        "limit" to perPage.toString(),
+                        "page" to page.toString(),
+                        "format" to "json",
+                    ),
+                )
+                if (!response.isSuccessful) {
+                    if (page == 1) {
+                        return@withContext Result.failure(IOException("Last.fm HTTP ${response.code()}"))
+                    }
+                    break
                 }
+                val text = response.body()?.string().orEmpty()
+                val root = json.parseToJsonElement(text).jsonObject
+                val lovedTracksObj = root["lovedtracks"] as? JsonObject
+                totalPages = ((lovedTracksObj?.get("@attr") as? JsonObject)?.get("totalPages") as? JsonPrimitive)
+                    ?.contentOrNull?.toIntOrNull()?.coerceIn(1, 5) ?: 1
+                val tracksArray = lovedTracksObj?.get("track") as? JsonArray ?: JsonArray(emptyList())
+                if (tracksArray.isEmpty()) break
+                for (item in tracksArray) {
+                    val obj = item as? JsonObject ?: continue
+                    val title = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    val artistObj = obj["artist"] as? JsonObject
+                    val artist = (artistObj?.get("name") as? JsonPrimitive)?.contentOrNull?.trim()
+                        ?: (obj["artist"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    if (title.isNotBlank() && artist.isNotBlank()) {
+                        fetchedPairs.add(artist to title)
+                        eventDao.updateLovedByTrackKey(normalizeScrobbleTrackKey(artist, title), true)
+                        syncedCount++
+                    }
+                }
+                page++
+            }
+            if (fetchedPairs.isNotEmpty()) {
+                synchronized(lovedLock) {
+                    lovedTracksCache.clear()
+                    lovedTracksCache.addAll(fetchedPairs)
+                }
+                rebuildLovedMarkers()
+                persistLovedCache()
             }
             scrobblerPreferences.setLastLovedSyncAt(System.currentTimeMillis())
             _scrobbleEvents.tryEmit(Unit)

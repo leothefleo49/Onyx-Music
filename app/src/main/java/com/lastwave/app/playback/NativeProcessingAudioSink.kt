@@ -298,6 +298,7 @@ class NativeProcessingAudioSink(
             eqCopySource = null
             safeResetProcessor()
             safeFlush(activeDelegate)
+            rhythmAnalyzer.flush()
             formatResetCount++
         } else {
             pendingOutput?.let { pending ->

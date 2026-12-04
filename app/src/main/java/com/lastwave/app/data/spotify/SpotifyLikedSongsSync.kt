@@ -32,8 +32,14 @@ private const val TAG = "SpotifyLiveSync"
 private const val PREFS_NAME = "onyx_spotify_liked_sync_v1"
 private const val KEY_ENTRIES = "liked_entries_json"
 private const val KEY_LAST_SYNC = "last_sync_ms"
-private const val FOREGROUND_POLL_MS = 180_000L
-private const val RESUME_SYNC_COOLDOWN_MS = 15_000L
+private const val FOREGROUND_POLL_MS = 15_000L
+private const val RESUME_SYNC_COOLDOWN_MS = 3_000L
+private const val STALE_LIKES_FALLBACK_MS = 2L * 60_000L
+private val SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX =
+    Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$")
+private val SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX =
+    Regex("(?i)\\s*[(\\[](?:bonus\\s+track|from\\s+[\"“”']?[^)\\]]+[\"“”']?|with\\s+[^)\\]]+)[)\\]]")
+private val SPOTIFY_COMPACT_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
 
 @Serializable
 private data class CachedSpotifyLike(
@@ -157,12 +163,15 @@ class SpotifyLikedSongsSync @Inject constructor(
                 val (cachedCount, cachedTopId) = synchronized(entriesLock) {
                     cachedEntries.size to cachedEntries.firstOrNull()?.spotifyId
                 }
+                val cacheAgeMs = System.currentTimeMillis() - _lastSyncedAtMs.value
                 val needsFullLikesFetch = if (force || cachedCount == 0) {
                     true
                 } else {
                     val head = runCatching { spotifyPlaylistImporter.fetchLikedSongsHeadSnapshot() }.getOrNull()
                     if (head == null) {
-                        false // Skip full pagination when rate-limited or offline
+                        // Never permanently freeze likes sync if head check fails transiently;
+                        // retry full sync via Web API fallback once cache is stale.
+                        cacheAgeMs >= STALE_LIKES_FALLBACK_MS
                     } else {
                         head.totalCount != cachedCount ||
                             (head.topTrackId != null && head.topTrackId != cachedTopId)
@@ -170,11 +179,12 @@ class SpotifyLikedSongsSync @Inject constructor(
                 }
 
                 if (needsFullLikesFetch && !spotifyPlaylistImporter.isRateLimited()) {
-                    runCatching { spotifyPlaylistImporter.fetchLikedSongsWithIds(forceRefresh = true) }
-                        .onSuccess { entries ->
+                    runCatching { spotifyPlaylistImporter.fetchLikedSongsWithStatus(forceRefresh = true) }
+                        .onSuccess { fetchResult ->
+                            val entries = fetchResult.entries
                             if (entries.isNotEmpty()) {
                                 val prevSize = _likedCount.value
-                                val persisted = entries.map {
+                                val incoming = entries.map {
                                     CachedSpotifyLike(
                                         spotifyId = it.spotifyId,
                                         title = it.title,
@@ -187,13 +197,31 @@ class SpotifyLikedSongsSync @Inject constructor(
                                     )
                                 }
                                 synchronized(entriesLock) {
-                                    cachedEntries = persisted.toMutableList()
+                                    if (fetchResult.isComplete) {
+                                        cachedEntries = incoming.toMutableList()
+                                    } else {
+                                        // Partial fetch (e.g. HTTP 429 mid-pagination) must NEVER
+                                        // wipe older cached Spotify likes — merge additively instead.
+                                        val incomingIds = incoming.mapNotNullTo(HashSet()) { it.spotifyId }
+                                        val incomingKeys = incoming.mapTo(HashSet()) {
+                                            SpotifyTrackNormalizer.canonicalTrackKey(it.title, it.artist)
+                                        }
+                                        val preservedTail = cachedEntries.filter { old ->
+                                            (old.spotifyId == null || old.spotifyId !in incomingIds) &&
+                                                SpotifyTrackNormalizer.canonicalTrackKey(old.title, old.artist) !in incomingKeys
+                                        }
+                                        cachedEntries = (incoming + preservedTail).toMutableList()
+                                    }
                                 }
                                 rebuildMarkersAndPersist()
-                                if (entries.size != prevSize) {
+                                if (_likedCount.value != prevSize) {
                                     FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
                                 }
-                                Log.i(TAG, "Live-synced ${entries.size} Spotify Liked Songs")
+                                Log.i(TAG, "Live-synced ${entries.size} Spotify Liked Songs (complete=${fetchResult.isComplete})")
+                            } else if (fetchResult.isComplete && cachedCount > 0) {
+                                synchronized(entriesLock) { cachedEntries.clear() }
+                                rebuildMarkersAndPersist()
+                                FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
                             }
                         }
                         .onFailure { err ->
@@ -204,10 +232,12 @@ class SpotifyLikedSongsSync @Inject constructor(
 
                 // 2. Sync Spotify User Playlists -> live Library list & invalidate changed detail caches
                 if (!spotifyPlaylistImporter.isRateLimited()) {
+                    val hasMissingCounts = _livePlaylists.value.isEmpty() ||
+                        _livePlaylists.value.any { it.trackCount == null || it.snapshotId == null }
                     runCatching {
                         spotifyPlaylistImporter.fetchUserPlaylists(
                             forceRefresh = true,
-                            resolveMissingCounts = force || _livePlaylists.value.isEmpty(),
+                            resolveMissingCounts = force || hasMissingCounts,
                         )
                     }
                         .onSuccess { playlists ->
@@ -215,7 +245,12 @@ class SpotifyLikedSongsSync @Inject constructor(
                                 val previousById = _livePlaylists.value.associateBy { it.id }
                                 for (pl in playlists) {
                                     val prev = previousById[pl.id]
-                                    if (prev == null || prev.trackCount != pl.trackCount || prev.name != pl.name) {
+                                    if (
+                                        prev == null ||
+                                        prev.snapshotId != pl.snapshotId ||
+                                        prev.trackCount != pl.trackCount ||
+                                        prev.name != pl.name
+                                    ) {
                                         spotifyPlaylistImporter.invalidateCache(pl.id)
                                         FeedPlaylistDetailViewModel.invalidateCache("sp_${pl.id}")
                                     }
@@ -258,54 +293,60 @@ class SpotifyLikedSongsSync @Inject constructor(
 
     /**
      * Called when the user hearts or unhearts a track in Onyx.
-     * Updates local Spotify liked state immediately, resolves a Spotify ID via
-     * [SpotifyPlaylistWriter] if missing, and pushes two-way Pathfinder/Web API mutation.
+     * Runs strictly off the Main thread so tapping Like is 100% lag-free: updates
+     * local Spotify liked state, resolves a Spotify ID if missing, and pushes the
+     * two-way Pathfinder/Web API mutation in the background.
      */
     fun onLocalLikeChanged(track: PlayableTrack, liked: Boolean) {
         if (!isConnectedCached) return
-        val normKeys = SpotifyTrackNormalizer.canonicalTrackKeys(track.title, track.artist)
-        val primaryNorm = SpotifyTrackNormalizer.canonicalTrackKey(track.title, track.artist)
-        if (primaryNorm.isBlank() && normKeys.isEmpty()) return
-
-        var knownSpotifyId: String? = track.spotifyId?.takeIf { it.isNotBlank() }
-        synchronized(entriesLock) {
-            if (knownSpotifyId == null) {
-                knownSpotifyId = normKeys.firstNotNullOfOrNull { spotifyIdByNormKey[it] }
-                    ?: spotifyIdByNormKey[primaryNorm]
-            }
-            if (liked) {
-                val exists = cachedEntries.any { existing ->
-                    val existingKeys = SpotifyTrackNormalizer.canonicalTrackKeys(existing.title, existing.artist)
-                    (knownSpotifyId != null && existing.spotifyId == knownSpotifyId) ||
-                        existingKeys.any { it in normKeys }
-                }
-                if (!exists) {
-                    cachedEntries.add(
-                        0,
-                        CachedSpotifyLike(
-                            spotifyId = knownSpotifyId,
-                            title = track.title,
-                            artist = track.artist,
-                            album = track.album,
-                            artworkUrl = track.artworkUrl,
-                            durationMs = track.durationMs,
-                            isrc = track.isrc,
-                            previewUrl = track.previewUrl,
-                        ),
-                    )
-                }
-            } else {
-                cachedEntries.removeAll { existing ->
-                    val existingKeys = SpotifyTrackNormalizer.canonicalTrackKeys(existing.title, existing.artist)
-                    (knownSpotifyId != null && existing.spotifyId == knownSpotifyId) ||
-                        existingKeys.any { it in normKeys }
-                }
-            }
-        }
-        rebuildMarkersAndPersist()
-        FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
-
         applicationScope.launch(Dispatchers.IO) {
+            val normKeys = SpotifyTrackNormalizer.canonicalTrackKeys(track.title, track.artist)
+            val primaryNorm = SpotifyTrackNormalizer.canonicalTrackKey(track.title, track.artist)
+            val targetIsrc = track.isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }
+            if (primaryNorm.isBlank() && normKeys.isEmpty() && targetIsrc == null && track.spotifyId.isNullOrBlank()) {
+                return@launch
+            }
+
+            var knownSpotifyId: String? = track.spotifyId?.takeIf { it.isNotBlank() }
+            synchronized(entriesLock) {
+                if (knownSpotifyId == null) {
+                    knownSpotifyId = normKeys.firstNotNullOfOrNull { spotifyIdByNormKey[it] }
+                        ?: spotifyIdByNormKey[primaryNorm]
+                }
+                if (liked) {
+                    val exists = cachedEntries.any { existing ->
+                        val existingKeys = SpotifyTrackNormalizer.canonicalTrackKeys(existing.title, existing.artist)
+                        (knownSpotifyId != null && existing.spotifyId == knownSpotifyId) ||
+                            (targetIsrc != null && existing.isrc?.trim()?.uppercase() == targetIsrc) ||
+                            existingKeys.any { it in normKeys }
+                    }
+                    if (!exists) {
+                        cachedEntries.add(
+                            0,
+                            CachedSpotifyLike(
+                                spotifyId = knownSpotifyId,
+                                title = track.title,
+                                artist = track.artist,
+                                album = track.album,
+                                artworkUrl = track.artworkUrl,
+                                durationMs = track.durationMs,
+                                isrc = track.isrc,
+                                previewUrl = track.previewUrl,
+                            ),
+                        )
+                    }
+                } else {
+                    cachedEntries.removeAll { existing ->
+                        val existingKeys = SpotifyTrackNormalizer.canonicalTrackKeys(existing.title, existing.artist)
+                        (knownSpotifyId != null && existing.spotifyId == knownSpotifyId) ||
+                            (targetIsrc != null && existing.isrc?.trim()?.uppercase() == targetIsrc) ||
+                            existingKeys.any { it in normKeys }
+                    }
+                }
+            }
+            rebuildMarkersAndPersist()
+            FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
+
             val idToPush = knownSpotifyId
                 ?: spotifyPlaylistWriter.resolveSpotifyTrackUri(track)?.removePrefix("spotify:track:")
             if (!idToPush.isNullOrBlank()) {
@@ -371,7 +412,10 @@ class SpotifyLikedSongsSync @Inject constructor(
             tracks += gen
             if (gen.key.isNotBlank()) markers += gen.key
             if (!entry.spotifyId.isNullOrBlank()) {
-                markers += "sp:${entry.spotifyId}"
+                markers += "sp:${entry.spotifyId.trim()}"
+            }
+            entry.isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }?.let { isrc ->
+                markers += "isrc:$isrc"
             }
             val normKeys = SpotifyTrackNormalizer.canonicalTrackKeys(entry.title, entry.artist)
             for (norm in normKeys) {
@@ -381,12 +425,14 @@ class SpotifyLikedSongsSync @Inject constructor(
                 }
             }
             val strippedTitle = com.lastwave.app.data.music.TextMatch.baseTitle(entry.title)
-                .replace(Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$"), " ")
+                .replace(SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX, " ")
+                .replace(SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX, " ")
             if (com.lastwave.app.data.music.TextMatch.takes(entry.title) ==
                 com.lastwave.app.data.music.TextMatch.takes(strippedTitle)
             ) {
                 val baseNorm = com.lastwave.app.data.music.TextMatch.normalize(strippedTitle)
-                val artists = SpotifyTrackNormalizer.splitArtists(entry.artist)
+                val rawArtists = SpotifyTrackNormalizer.splitArtists(entry.artist)
+                val artists = rawArtists
                     .map(com.lastwave.app.data.music.TextMatch::normalize)
                     .filter { it.isNotBlank() }
                 if (baseNorm.isNotBlank()) {
@@ -395,6 +441,23 @@ class SpotifyLikedSongsSync @Inject constructor(
                         markers += "norm:$markerKey"
                         if (!entry.spotifyId.isNullOrBlank()) {
                             idMap.putIfAbsent(markerKey, entry.spotifyId)
+                        }
+                    }
+                    val compactBase = SPOTIFY_COMPACT_ALNUM_REGEX.replace(baseNorm, "")
+                    if (compactBase.length >= 2) {
+                        for (rawArtist in rawArtists) {
+                            val lowerArtist = rawArtist.lowercase()
+                            val compactArtist = SPOTIFY_COMPACT_ALNUM_REGEX.replace(lowerArtist, "")
+                            if (compactArtist.length >= 2) {
+                                markers += "norm:$compactBase|$compactArtist"
+                            }
+                            val stylized = lowerArtist
+                                .replace('!', 'i')
+                                .replace('$', 's')
+                                .let { SPOTIFY_COMPACT_ALNUM_REGEX.replace(it, "") }
+                            if (stylized.length >= 2 && stylized != compactArtist) {
+                                markers += "norm:$compactBase|$stylized"
+                            }
                         }
                     }
                 }

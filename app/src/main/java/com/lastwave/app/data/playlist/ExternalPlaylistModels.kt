@@ -27,6 +27,7 @@ data class ExternalTrackRow(
     val isrc: String? = null,
     val spotifyId: String? = null,
     val previewUrl: String? = null,
+    val addedAt: String? = null,
 )
 
 /** A parsed provider playlist — the preview payload shown before importing. */
@@ -36,6 +37,8 @@ data class ExternalPlaylistResult(
     val author: String? = null,
     val artworkUrl: String? = null,
     val rows: List<ExternalTrackRow>,
+    val snapshotId: String? = null,
+    val createdAtMillis: Long? = null,
 )
 
 /** Outcome of a match pass: mirrors [CsvImportResult] so the UI reports identically. */
@@ -54,6 +57,10 @@ data class SpotifyUserPlaylist(
     val description: String? = null,
     val artworkUrl: String? = null,
     val trackCount: Int? = null,
+    val snapshotId: String? = null,
+    val ownerName: String? = null,
+    val createdAtMillis: Long? = null,
+    val updatedAtMillis: Long? = null,
 )
 
 /**

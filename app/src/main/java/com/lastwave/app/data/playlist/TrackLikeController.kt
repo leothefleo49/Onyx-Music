@@ -3,27 +3,37 @@ package com.lastwave.app.data.playlist
 import com.lastwave.app.data.generate.LocalAudioFormats
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.localmusic.LocalOfflineRepository
+import com.lastwave.app.data.scrobble.ScrobbleSyncEngine
 import com.lastwave.app.data.spotify.SpotifyLikedSongsSync
 import com.lastwave.app.data.ytmusic.YtMusicAuthManager
 import com.lastwave.app.playback.PlayableTrack
 import com.lastwave.app.playback.isLocalTrack
 import com.lastwave.app.playback.toGeneratedTrack
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 /**
- * Coordinates local heart state, YouTube Music Liked Songs, and Spotify Liked Songs:
+ * Coordinates local heart state, YouTube Music Liked Songs, Spotify Liked Songs,
+ * and Last.fm Loved Tracks with **instant 0 ms optimistic UI** and per-track
+ * coalesced background persistence (rapid taps never queue behind sync locks).
  *
  * - Device-local files (no YouTube id) persist into [LocalOfflineRepository],
  *   isolated from online Liked Songs, Spotify, Last.fm, and YouTube sync.
- * - Online/streaming tracks persist into the local Liked Songs playlist via
- *   [LikedSongsManager] and merge with live-synced [SpotifyLikedSongsSync] markers
- *   so every track liked on YouTube Music OR Spotify appears hearted immediately.
+ * - Online/streaming tracks flip instantaneously in an in-memory optimistic overlay
+ *   on the same frame the user taps, then coalesce and persist to Room + YouTube
+ *   Music + Spotify + Last.fm asynchronously on [Dispatchers.IO].
  */
 @Singleton
 class TrackLikeController @Inject constructor(
@@ -31,72 +41,192 @@ class TrackLikeController @Inject constructor(
     private val localOfflineRepository: LocalOfflineRepository,
     private val ytAuth: YtMusicAuthManager,
     private val spotifyLikedSongsSync: SpotifyLikedSongsSync,
-    applicationScope: CoroutineScope,
+    private val scrobbleSyncEngine: ScrobbleSyncEngine,
+    private val applicationScope: CoroutineScope,
 ) {
+    private data class OptimisticOverlay(
+        val addedMarkers: Set<String> = emptySet(),
+        val removedMarkers: Set<String> = emptySet(),
+        val revision: Long = 0L,
+    )
+
+    private data class PendingEntry(
+        val markers: Set<String>,
+        val liked: Boolean,
+        val generation: Long,
+    )
+
+    private val overlayLock = Any()
+    private val generationCounter = AtomicLong(0L)
+    private val pendingByTrackKey = HashMap<String, PendingEntry>()
+    private val persistJobs = ConcurrentHashMap<String, Job>()
+    private val _optimisticOverlay = MutableStateFlow(OptimisticOverlay())
+
     val youTubeConnection = ytAuth.connection
 
     val likedTrackKeys: StateFlow<Set<String>> = combine(
         likedSongsManager.likedTrackKeys,
         spotifyLikedSongsSync.likedTrackMarkers,
         localOfflineRepository.likedUrls,
-    ) { onlineKeys, spotifyKeys, offlineUrls ->
-        val merged = HashSet<String>(onlineKeys.size + spotifyKeys.size + offlineUrls.size)
+        scrobbleSyncEngine.lovedTrackMarkers,
+        _optimisticOverlay,
+    ) { onlineKeys, spotifyKeys, offlineUrls, lastFmKeys, overlay ->
+        val merged = HashSet<String>(
+            onlineKeys.size + spotifyKeys.size + offlineUrls.size + lastFmKeys.size + overlay.addedMarkers.size + 8,
+        )
         merged.addAll(onlineKeys)
         merged.addAll(spotifyKeys)
+        merged.addAll(lastFmKeys)
         for (u in offlineUrls) merged.add("local:$u")
+        if (overlay.removedMarkers.isNotEmpty()) merged.removeAll(overlay.removedMarkers)
+        if (overlay.addedMarkers.isNotEmpty()) merged.addAll(overlay.addedMarkers)
         merged
     }.stateIn(
         scope = applicationScope,
         started = SharingStarted.Eagerly,
         initialValue = likedSongsManager.likedTrackKeys.value +
             spotifyLikedSongsSync.likedTrackMarkers.value +
+            scrobbleSyncEngine.lovedTrackMarkers.value +
             localOfflineRepository.likedUrls.value.map { "local:$it" },
     )
 
     fun isLiked(track: PlayableTrack, likedKeys: Set<String> = likedTrackKeys.value): Boolean {
-        if (!track.spotifyId.isNullOrBlank() && "sp:${track.spotifyId}" in likedKeys) return true
         val localNorm = deviceLocalUrl(track)
-        if (localNorm != null && (localOfflineRepository.isLiked(localNorm) || "local:$localNorm" in likedKeys)) {
-            return true
+        if (localNorm != null) {
+            val localMarker = "local:$localNorm"
+            val overlay = _optimisticOverlay.value
+            if (localMarker in overlay.addedMarkers) return true
+            if (localMarker in overlay.removedMarkers) return false
+            return localOfflineRepository.isLiked(localNorm) || localMarker in likedKeys
         }
-        return track.toGeneratedTrack().isLikedIn(likedKeys)
+        val gen = track.toGeneratedTrack()
+        val markers = gen.likedMarkers()
+        val overlay = _optimisticOverlay.value
+        val spMarker = track.spotifyId?.trim()?.takeIf { it.isNotBlank() }?.let { "sp:$it" }
+        val isrcMarker = track.isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }?.let { "isrc:$it" }
+
+        // Optimistic overlay ALWAYS wins immediately for in-flight taps so the UI never lags.
+        if ((spMarker != null && spMarker in overlay.addedMarkers) ||
+            (isrcMarker != null && isrcMarker in overlay.addedMarkers) ||
+            markers.any { it in overlay.addedMarkers }
+        ) return true
+        if ((spMarker != null && spMarker in overlay.removedMarkers) ||
+            (isrcMarker != null && isrcMarker in overlay.removedMarkers) ||
+            markers.any { it in overlay.removedMarkers }
+        ) return false
+
+        if (spMarker != null && spMarker in likedKeys) return true
+        if (isrcMarker != null && isrcMarker in likedKeys) return true
+        return markers.any { it in likedKeys }
     }
 
-    /** Flips the heart across Onyx, YouTube Music, and Spotify. */
+    /** Flips the heart instantly (0 ms UI) and coalesces persistence across Onyx, YTM, Spotify & Last.fm. */
     suspend fun toggle(track: PlayableTrack): Boolean {
-        val localUrl = deviceLocalUrl(track)
-        if (localUrl != null) {
-            return localOfflineRepository.toggleLike(localUrl)
-        }
         val currentlyLiked = isLiked(track)
-        val desired = !currentlyLiked
-        val result = likedSongsManager.setLiked(track.toGeneratedTrack(), desired)
-        spotifyLikedSongsSync.onLocalLikeChanged(track, result)
-        return result
+        return setLiked(track, !currentlyLiked)
     }
 
     /** Idempotent local like for artwork double-tap: it never unlikes. */
-    suspend fun like(track: PlayableTrack): Boolean {
-        val localUrl = deviceLocalUrl(track)
-        if (localUrl != null) {
-            localOfflineRepository.setLiked(localUrl, true)
-            return true
-        }
-        val result = likedSongsManager.like(track.toGeneratedTrack())
-        spotifyLikedSongsSync.onLocalLikeChanged(track, true)
-        return result
-    }
+    suspend fun like(track: PlayableTrack): Boolean = setLiked(track, true)
 
-    /** Idempotent media rating / explicit like command. */
+    /** Idempotent media rating / explicit like command with instant optimistic UI. */
     suspend fun setLiked(track: PlayableTrack, liked: Boolean): Boolean {
         val localUrl = deviceLocalUrl(track)
         if (localUrl != null) {
-            localOfflineRepository.setLiked(localUrl, liked)
+            val marker = "local:$localUrl"
+            val gen = recordOptimistic(marker, setOf(marker), liked)
+            dispatchCoalesced(marker, gen) {
+                localOfflineRepository.setLiked(localUrl, liked)
+            }
             return liked
         }
-        val result = likedSongsManager.setLiked(track.toGeneratedTrack(), liked)
-        spotifyLikedSongsSync.onLocalLikeChanged(track, result)
-        return result
+
+        val generated = track.toGeneratedTrack()
+        val allMarkers = buildSet {
+            addAll(generated.likedMarkers())
+            track.spotifyId?.trim()?.takeIf { it.isNotBlank() }?.let { add("sp:$it") }
+            track.isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }?.let { add("isrc:$it") }
+        }
+        val trackBucketKey = track.videoId?.takeIf { it.isNotBlank() }?.let { "vid:$it" }
+            ?: track.spotifyId?.takeIf { it.isNotBlank() }?.let { "sp:$it" }
+            ?: generated.key.ifBlank { "${track.title.lowercase()}|${track.artist.lowercase()}" }
+
+        val gen = recordOptimistic(trackBucketKey, allMarkers, liked)
+        dispatchCoalesced(trackBucketKey, gen) {
+            // Persist locally to Room + queue YouTube Music outbox, and push Spotify + Last.fm in parallel.
+            val result = likedSongsManager.setLiked(generated, liked)
+            spotifyLikedSongsSync.onLocalLikeChanged(track, result)
+            runCatching {
+                scrobbleSyncEngine.setTrackLoved(
+                    artist = track.artist,
+                    title = track.title,
+                    loved = result,
+                )
+            }
+        }
+        return liked
+    }
+
+    private fun recordOptimistic(bucketKey: String, markers: Set<String>, liked: Boolean): Long {
+        val gen = generationCounter.incrementAndGet()
+        synchronized(overlayLock) {
+            pendingByTrackKey[bucketKey] = PendingEntry(markers = markers, liked = liked, generation = gen)
+            publishOverlayLocked(gen)
+        }
+        return gen
+    }
+
+    private fun clearOptimisticIfCurrent(bucketKey: String, expectedGen: Long) {
+        synchronized(overlayLock) {
+            val current = pendingByTrackKey[bucketKey]
+            if (current != null && current.generation == expectedGen) {
+                pendingByTrackKey.remove(bucketKey)
+                publishOverlayLocked(generationCounter.incrementAndGet())
+            }
+        }
+    }
+
+    private fun publishOverlayLocked(revision: Long) {
+        val added = HashSet<String>()
+        val removed = HashSet<String>()
+        // Apply entries in chronological generation order so newer taps supersede older ones.
+        val ordered = pendingByTrackKey.values.sortedBy { it.generation }
+        for (entry in ordered) {
+            if (entry.liked) {
+                removed.removeAll(entry.markers)
+                added.addAll(entry.markers)
+            } else {
+                added.removeAll(entry.markers)
+                removed.addAll(entry.markers)
+            }
+        }
+        _optimisticOverlay.value = OptimisticOverlay(
+            addedMarkers = added,
+            removedMarkers = removed,
+            revision = revision,
+        )
+    }
+
+    private fun dispatchCoalesced(bucketKey: String, expectedGen: Long, block: suspend () -> Unit) {
+        val previous = persistJobs[bucketKey]
+        val job = applicationScope.launch(Dispatchers.IO) {
+            // Wait briefly for any immediately preceding write on the SAME track to settle,
+            // then skip if an even newer tap superseded this generation!
+            previous?.join()
+            val latestGen = synchronized(overlayLock) { pendingByTrackKey[bucketKey]?.generation }
+            if (latestGen != expectedGen) return@launch
+            try {
+                block()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                android.util.Log.w("TrackLikeController", "Background like persist failed for $bucketKey: ${e.message}")
+            } finally {
+                clearOptimisticIfCurrent(bucketKey, expectedGen)
+            }
+        }
+        persistJobs[bucketKey] = job
+        job.invokeOnCompletion { persistJobs.remove(bucketKey, job) }
     }
 
     fun canUseYouTubeLike(track: PlayableTrack?): Boolean =
@@ -111,5 +241,4 @@ class TrackLikeController @Inject constructor(
 
     private fun youTubeIdOf(track: PlayableTrack): String? =
         track.videoId?.takeIf { it.isNotBlank() } ?: track.toGeneratedTrack().youtubeVideoIdOrNull()
-
 }

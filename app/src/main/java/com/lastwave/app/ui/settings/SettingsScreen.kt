@@ -2863,13 +2863,13 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.onSecondaryContainer
                                 },
                                 title = when {
-                                    updateInfo.isStagedReady -> "Install Update (v${updateInfo.latestVersion})"
+                                    updateInfo.isStagedReady -> "Finalize Update (v${updateInfo.latestVersion})"
                                     updateInfo.isUpdateAvailable -> "Update Available (v${updateInfo.latestVersion})"
                                     else -> "Check for Updates"
                                 },
                                 subtitle = when {
                                     updateInfo.isChecking -> "Checking GitHub releases…"
-                                    updateInfo.isStagedReady -> "Downloaded & verified • tap to install v${updateInfo.latestVersion} now (keeps all data)"
+                                    updateInfo.isStagedReady -> "Downloaded & ready • tap to initiate Android authentication and install v${updateInfo.latestVersion}"
                                     updateInfo.isUpdateAvailable -> {
                                         val fileName = updateInfo.downloadFileName
                                         if (!fileName.isNullOrBlank()) "Tap to download & install $fileName" else "Tap to install new version"
@@ -2893,11 +2893,11 @@ fun SettingsScreen(
                                 icon = Icons.Filled.AutoAwesome,
                                 iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                title = "Automatic Background Updates",
+                                title = "Background Update Downloads",
                                 subtitle = if (updateInfo.autoInstallUpdates) {
-                                    "On • Checks every 15 min even when closed, pre-downloads verified APKs & applies silently when permitted"
+                                    "On • Pre-downloads verified updates quietly in the background; never interrupts you until you open Onyx and tap Finalize"
                                 } else {
-                                    "Off • Manual update checks only (turn back on anytime to check & update immediately)"
+                                    "Off • Manual update checks only (turn back on anytime to pre-download updates in background)"
                                 },
                                 checked = updateInfo.autoInstallUpdates,
                                 onCheckedChange = viewModel::setAutoInstallUpdates,

@@ -55,10 +55,13 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -105,6 +108,8 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.playlist.SavedPlaylist
+import com.lastwave.app.ui.common.scrollMarquee
+import com.lastwave.app.data.playlist.DETECTED_SONGS_MODE
 import com.lastwave.app.data.playlist.LIKED_SONGS_MODE
 import com.lastwave.app.data.playlist.isYouTubeOnly
 import com.lastwave.app.playback.toPlayableTrack
@@ -155,25 +160,14 @@ internal fun PlaylistCard(
     onMakeLocal: () -> Unit,
     onPlay: () -> Unit,
     isSelected: Boolean = false,
-    onLongClick: () -> Unit = {},
+    onToggleSelect: () -> Unit = {},
 ) {
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
-    val isThisPlaylistPlaying = isPlaying && (isActivePlaylist ?: (playbackSource == playlist.title))
+    val isThisPlaylistPlaying = isPlaying && (isActivePlaylist == true)
     var menuExpanded by remember { mutableStateOf(false) }
 
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    // Hoisted above the tracks-empty branch: remember calls must run
-    // unconditionally so slot-table positions stay stable when YTM sync
-    // flips tracks between empty and non-empty.
-    val playInteractionSource = remember { MutableInteractionSource() }
-    val isPlayPressed by playInteractionSource.collectIsPressedAsState()
-    val playScale by animateFloatAsState(
-        targetValue = if (isPlayPressed) 0.88f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-        label = "playScale",
-    )
     val cardScale by animateFloatAsState(
         targetValue = if (isPressed) 0.975f else 1f,
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
@@ -212,7 +206,7 @@ internal fun PlaylistCard(
                     },
                     onLongClick = {
                         haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                        onLongClick()
+                        menuExpanded = true
                     },
                 )
                 .padding(14.dp),
@@ -249,7 +243,9 @@ internal fun PlaylistCard(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .scrollMarquee(),
                     )
                     if (playlist.isPinned) {
                         Spacer(Modifier.width(6.dp))
@@ -264,7 +260,11 @@ internal fun PlaylistCard(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     if (playlist.isYouTubeOnly) {
-                        "YouTube Music • ${playlist.remoteTrackCount?.let { stringResource(R.string.pl_yt_tracks, it) } ?: stringResource(R.string.pl_yt_connected)}"
+                        val countStr = (playlist.remoteTrackCount ?: playlist.tracks.size.takeIf { it > 0 })
+                            ?.let { stringResource(R.string.pl_yt_tracks, it) }
+                            ?: stringResource(R.string.pl_yt_connected)
+                        val dateStr = playlist.createdAtMillis.takeIf { it > 0L }?.let { " • ${formatDate(it)}" }.orEmpty()
+                        "YouTube Music • $countStr$dateStr"
                     } else {
                         stringResource(R.string.pl_subtitle_local, playlist.tracks.size, formatDate(playlist.createdAtMillis))
                     },
@@ -272,36 +272,11 @@ internal fun PlaylistCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
                 )
             }
 
-            // Quick play button
-            if (playlist.tracks.isNotEmpty()) {
-                Surface(
-                    onClick = onPlay,
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    interactionSource = playInteractionSource,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .graphicsLayer {
-                            scaleX = playScale
-                            scaleY = playScale
-                        },
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Filled.PlayArrow,
-                            contentDescription = stringResource(R.string.pl_play_cd),
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(4.dp))
-            }
-
-            // More options menu
+            // More options menu (holding anywhere on the card also opens this exact menu)
             Box {
                 IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
                     Icon(
@@ -319,10 +294,22 @@ internal fun PlaylistCard(
                     tonalElevation = 4.dp,
                     shadowElevation = 10.dp,
                 ) {
+                    if (playlist.tracks.isNotEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Play") },
+                            leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                            onClick = { onPlay(); menuExpanded = false },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(if (playlist.isPinned) stringResource(R.string.pl_unpin) else stringResource(R.string.pl_pin)) },
                         leadingIcon = { Icon(Icons.Filled.PushPin, contentDescription = null) },
                         onClick = { onTogglePin(); menuExpanded = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (isSelected) "Deselect" else "Select") },
+                        leadingIcon = { Icon(Icons.Filled.CheckBox, contentDescription = null) },
+                        onClick = { onToggleSelect(); menuExpanded = false },
                     )
                     val isLocalSongs = playlist.mode == com.lastwave.app.data.playlist.LOCAL_SONGS_MODE
                     if (!isLocalSongs) DropdownMenuItem(
@@ -337,7 +324,7 @@ internal fun PlaylistCard(
                             onClick = { onMakeLocal(); menuExpanded = false },
                         )
                     } else {
-                        if (playlist.mode != LIKED_SONGS_MODE && !isLocalSongs) {
+                        if (playlist.mode != LIKED_SONGS_MODE && playlist.mode != DETECTED_SONGS_MODE && !isLocalSongs) {
                             DropdownMenuItem(
                                 text = { Text(if (isRegenerating) stringResource(R.string.pl_regenerating) else stringResource(R.string.pl_regenerate)) },
                                 leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
@@ -578,11 +565,17 @@ internal fun SpotifyPlaylistCard(
     isPlaying: Boolean = false,
     playbackSource: String = "",
     isActivePlaylist: Boolean = false,
+    linkedServices: List<String> = emptyList(),
+    onRefresh: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val isLiked = playlist.id == "liked"
-    val isThisPlaylistPlaying = isPlaying && (isActivePlaylist || playbackSource.equals(playlist.name, ignoreCase = true))
+    // Strictly require explicit active playlist match — never light up on unrelated Search/Album playback.
+    val isThisPlaylistPlaying = isPlaying && isActivePlaylist
+    var menuExpanded by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val cardScale by animateFloatAsState(
@@ -621,6 +614,10 @@ internal fun SpotifyPlaylistCard(
                         haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.ContextClick)
                         onClick()
                     },
+                    onLongClick = {
+                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                        menuExpanded = true
+                    },
                 )
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -653,8 +650,15 @@ internal fun SpotifyPlaylistCard(
                         )
                     }
                 } else if (!playlist.artworkUrl.isNullOrBlank()) {
+                    val thumbReq = remember(playlist.artworkUrl, context) {
+                        coil.request.ImageRequest.Builder(context)
+                            .data(playlist.artworkUrl)
+                            .size(180)
+                            .crossfade(false)
+                            .build()
+                    }
                     coil.compose.AsyncImage(
-                        model = playlist.artworkUrl,
+                        model = thumbReq,
                         contentDescription = playlist.name,
                         contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
@@ -690,20 +694,87 @@ internal fun SpotifyPlaylistCard(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
                 )
                 Spacer(Modifier.height(2.dp))
                 val trackCount = playlist.trackCount
+                val serviceLabel = if (linkedServices.size > 1) {
+                    linkedServices.joinToString(" + ")
+                } else {
+                    "Spotify"
+                }
+                val datePart = playlist.createdAtMillis?.takeIf { it > 0L }?.let { formatDate(it) }
+                val countPart = when {
+                    trackCount != null -> stringResource(R.string.pl_yt_tracks, trackCount)
+                    isLiked -> stringResource(R.string.spotify_liked_songs_sub)
+                    else -> "Syncing…"
+                }
+                val subtitleLine = listOfNotNull(serviceLabel, countPart, datePart).joinToString(" • ")
                 Text(
-                    text = when {
-                        isLiked -> "Spotify • ${trackCount?.let { stringResource(R.string.pl_yt_tracks, it) } ?: stringResource(R.string.spotify_liked_songs_sub)}"
-                        trackCount != null -> "Spotify • ${stringResource(R.string.pl_yt_tracks, trackCount)}"
-                        else -> "Spotify"
-                    },
+                    text = subtitleLine,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
                 )
+            }
+
+            // 3-dot overflow menu (holding anywhere on the card also opens this exact menu)
+            Box {
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Filled.MoreVert,
+                        contentDescription = stringResource(R.string.pl_options_cd),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(22.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 4.dp,
+                    shadowElevation = 10.dp,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Open playlist") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                        onClick = { menuExpanded = false; onClick() },
+                    )
+                    if (onRefresh != null) {
+                        DropdownMenuItem(
+                            text = { Text("Sync now") },
+                            leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
+                            onClick = { menuExpanded = false; onRefresh() },
+                        )
+                    }
+                    if (!isLiked) {
+                        val spotifyUrl = "https://open.spotify.com/playlist/${playlist.id}"
+                        DropdownMenuItem(
+                            text = { Text("Copy Spotify link") },
+                            leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                clipboard.setText(androidx.compose.ui.text.AnnotatedString(spotifyUrl))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Open in Spotify") },
+                            leadingIcon = { Icon(Icons.Filled.OpenInNew, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, android.net.Uri.parse(spotifyUrl))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
     }

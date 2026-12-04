@@ -329,7 +329,12 @@ class InnerTubeMusicApi @Inject constructor(
         if (initialSongs.isEmpty() && initialContainers.isEmpty()) {
             if (header != null) {
                 // An incomplete/error response must not erase a synced library.
-                if ((trackCountFromHeader(header) ?: 0) > 0) return@withContext null
+                val headerCount = trackCountFromHeader(header)
+                if ((headerCount ?: 0) > 0) return@withContext null
+                // For Liked Music, a missing/localized trackCount with 0 parsed rows is far
+                // more likely a parser/auth glitch than an actually empty account — refuse to
+                // emit an authoritative empty snapshot unless the header explicitly says 0.
+                if (isLiked && headerCount != 0) return@withContext null
                 return@withContext YouTubePlaylistResult(
                     id = rawId,
                     title = title ?: if (isLiked) com.lastwave.app.data.playlist.LIKED_YT_SONGS_TITLE else "YouTube Playlist",
@@ -523,24 +528,27 @@ class InnerTubeMusicApi @Inject constructor(
         val isLiked = com.lastwave.app.data.playlist.PlaylistImportManager.isYtLikedId(browseId)
         val isConnected = ytAuth.connection.value.isConnected
 
-        // Liked Music always requires authenticated browse.
+        // Liked Music always requires authenticated browse. Require actual parsed songs
+        // (not just an empty header) before short-circuiting so VLLM / FEmusic_liked_videos
+        // / next("LM") fallbacks always get a chance to recover the user's likes.
         if (isLiked && isConnected) {
-            runCatching { browseRoot(browseId, authenticated = true) }.getOrNull()?.let {
-                if (hasPlaylistContent(it)) return it to true
+            var headerOnlyFallback: JsonElement? = null
+            val likedCandidates = buildList {
+                add(browseId)
+                if (browseId != "FEmusic_liked_videos") add("FEmusic_liked_videos")
+                if (browseId != YT_LIKED_BROWSE_ID) add(YT_LIKED_BROWSE_ID)
             }
-            if (browseId != "FEmusic_liked_videos") {
-                runCatching { browseRoot("FEmusic_liked_videos", authenticated = true) }.getOrNull()?.let {
-                    if (hasPlaylistContent(it)) return it to true
+            for (candidate in likedCandidates) {
+                val res = runCatching { browseRoot(candidate, authenticated = true) }.getOrNull() ?: continue
+                if (parseSongRenderers(res).isNotEmpty()) return res to true
+                if (headerOnlyFallback == null && hasPlaylistContent(res)) {
+                    headerOnlyFallback = res
                 }
             }
-            if (browseId != YT_LIKED_BROWSE_ID) {
-                runCatching { browseRoot(YT_LIKED_BROWSE_ID, authenticated = true) }.getOrNull()?.let {
-                    if (hasPlaylistContent(it)) return it to true
-                }
+            runCatching { fetchPlaylistViaNext("LM", authenticated = true) }.getOrNull()?.let { nextRoot ->
+                if (parseSongRenderers(nextRoot).isNotEmpty()) return nextRoot to true
             }
-            runCatching { fetchPlaylistViaNext("VLM", authenticated = true) }.getOrNull()?.let {
-                return it to true
-            }
+            if (headerOnlyFallback != null) return headerOnlyFallback to true
             return null
         }
 
@@ -610,7 +618,7 @@ class InnerTubeMusicApi @Inject constructor(
         val root = post(
             url = "$MUSIC_API/next?key=${config.apiKey}&prettyPrint=false",
             body = buildJsonObject {
-                put("context", context("WEB_REMIX", config.clientVersion, config.visitorData))
+                put("context", context("WEB_REMIX", config.clientVersion, config.visitorData, authenticated = authenticated))
                 put("playlistId", playlistId)
                 put("isAudioOnly", true)
             },
@@ -1264,7 +1272,7 @@ class InnerTubeMusicApi @Inject constructor(
             return post(
                 url = "$MUSIC_API/browse?key=${cfg.apiKey}&prettyPrint=false",
                 body = buildJsonObject {
-                    put("context", context("WEB_REMIX", cfg.clientVersion, cfg.visitorData))
+                    put("context", context("WEB_REMIX", cfg.clientVersion, cfg.visitorData, authenticated = authenticated))
                     put("browseId", browseId)
                     params?.takeIf { it.isNotBlank() }?.let { put("params", it) }
                 },
@@ -1306,7 +1314,7 @@ class InnerTubeMusicApi @Inject constructor(
         return post(
             url = "$MUSIC_API/browse?key=${config.apiKey}&prettyPrint=false",
             body = buildJsonObject {
-                put("context", context("WEB_REMIX", config.clientVersion, config.visitorData))
+                put("context", context("WEB_REMIX", config.clientVersion, config.visitorData, authenticated = authenticated))
                 put("continuation", token)
             },
             clientName = "WEB_REMIX",

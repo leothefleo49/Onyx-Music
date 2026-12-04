@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.4.8] - 2026-12-03
+
+### ⚡ Instant Likes & Reliable Cross-Service Liked Sync
+* **Zero-lag instant hearts** (`TrackLikeController`, `LikedSongsManager`, `SpotifyLikedSongsSync`): tapping Like flips immediately in an in-memory optimistic overlay with per-track coalescing (rapid taps never queue behind sync locks or snap back), while Room, YouTube Music, Spotify, and Last.fm sync asynchronously in the background.
+* **Complete cross-service liked sync** (`InnerTubeMusicApi`, `YtLikedSongsSync`, `SpotifyPlaylistImporter`, `SpotifyLikedSongsSync`, `ScrobbleSyncEngine`, `LastWaveApplication`): fixed YouTube Music brand/delegated channel auth & `"LM"` fallback (blocking false-empty wipes), added dynamic Spotify Pathfinder hash recovery + Web API `/v1/me/tracks` fallback + partial-429 tail preservation, added multi-page Last.fm loved track sync, added ISRC & stylized artist marker matching (`P!nk`↔`Pink`, `Ke$ha`↔`Kesha`, `AC/DC`↔`ACDC`), and loaded cached likes immediately on startup.
+
+### 🔍 Spotify-Style Fuzzy Lyrics Search & Cleaner Search Results
+* **Fuzzy lyrics search** (`SearchRepository`, `GeniusLyricsApi`, `MusixmatchLyricsApi`, `DownloadedTrackDao`): tracks can now be found by partial or non-exact lyrics across Genius, Musixmatch (`quorum_factor=0.75`), offline downloaded lyrics, and YouTube Music lyrics fallback — automatically promoted to the top when title/artist matches are weak and annotated with the matched lyric line.
+* **Removed "Top Song" card** (`SearchScreen`): removed the Top Result hero card (which lacked a 3-dot queue menu) so best matches sit cleanly at the top as standard rows with full 3-dot and long-press actions.
+
+### 📚 Playlists Deduplication, Live Auto-Sync, Diagnostics, Full Backup/Restore & Quick Fix Undo
+* **Three-way playlist deduplication & live auto-sync** (`PlaylistSyncLinkStore`, `PlaylistViewModel`, `SpotifyPlaylistImporter`, `SpotifyLikedSongsSync`): deduplicates Onyx local, YouTube Music mirrors, and Spotify playlists together (merging count-mismatched mirrors like 111 vs 110, truncated 10-track `"Playlist"` stubs, and renamed/duplicate copies via explicit links + track-overlap backtracking), fixes bare `"Spotify"` subtitles with accurate track counts & creation dates, removes side Play buttons from Library playlist cards, and tightens live auto-sync polling/resume checks to ~3–5 seconds.
+* **Fixed false "Now Playing" Library playlist badge** (`PlaylistRecencyStore`, `MusicPlayer`, `PlaylistCards`): starting playback from Search, Home, Album, or Recognition immediately clears any active Library playlist highlight.
+* **Playlist Diagnostic Export, Full Pre-Change Backup/Restore & Quick Fix with Persistent Undo** (`PlaylistDiagnosticAndFixManager`, `PlaylistDiagnosticSheet`, `SpotifyPlaylistWriter`, `PlaylistRepository`): export a full JSON diagnostic report of all playlists across Onyx, Spotify, and YouTube Music (tracks, lengths, images, per-service creation dates, duplicate groups, anomalies); export & deterministically import/restore a complete pre-change snapshot backup across Onyx + connected services; and run a safe Quick Fix planner backed by a persistent on-disk **Undo** button that reverts both local and remote changes.
+
+### ✨ Performance, UX Polish & Always-On Display Reactivity
+* **Smoother Library switching, faster playlist open & low-data playback** (`MainShell`, `PlaylistViewModel`, `PlaylistCover`, `PlaylistDetailScreen`, `NetworkMonitor`, `MusicPlayer`): pre-warms tabs gently, skips cross-blur multi-page jumps, moves heavy playlist reconciliation off-Main, downsamples cover thumbnails, defers prefetch warming on playlist open, tunes `DefaultLoadControl` buffers (`35s`/`90s`/`450ms` start), and adapts quality/preloading automatically on cellular/Data Saver connections.
+* **Long-press = 3-dot menu everywhere & smooth marquee scrolling** (`AmbientAnimations.scrollMarquee`, `SearchScreen`, `PlaylistCards`, `PlaylistDetailScreen`, `AlbumDetailScreen`, `ArtistDetailScreen`, `FeedPlaylistDetailScreen`, `QueuePanel`, `GenresScreen`, `FullPlayer`, `FullPlayerLandscape`, `MiniPlayer`, `AlwaysOnDisplay`): holding any track or playlist opens the full action menu, and truncated song/artist/album/playlist titles scroll smoothly across the screen.
+* **Centered permanent album header in Now Playing** (`FullPlayer`): removed `"NOW PLAYING"` text and the 10-second fade-out; the album name now stays permanently centered horizontally.
+* **AOD audio reactivity fixed for all songs** (`MusicHapticsAnalyzer`, `FluidRhythmEngine`, `NativeProcessingAudioSink`, `ExclusiveUsbOutput`, `AmbientEdgeGlow`, `AlwaysOnDisplay`): double-precision Hi-Res/adaptive-decimation biquads, Float32 NaN/Inf immunity, PCM 8-bit & Big-Endian support, clamped >5s Bluetooth lead times, blended bass + vocal + full-spectrum visual pulse for acoustic/piano/quiet tracks, OLED luminance lifting for dark/monochrome album art, and Cast/Atmos harmonic fallback.
+
+### 🎧 Screen-Share Song Detection & Non-Intrusive Updates
+* **Upgraded Screen-Share Song Detection + `"Detected Songs"` playlist** (`ScreenAudioRecognitionService`, `ScreenAudioRecognitionManager`, `MusicRecognitionViewModel`, `MusicRecognitionButton`, `MainActivity`, `PlaylistRepository`): live notification updates (`Listening…` → `Searching…` → `Found: Title – Artist`), tapping the notification opens Onyx's detection popup and stops screen sharing immediately, strict 30-second automatic stop timer, quick **Add to Liked Songs** and **Confirm Match ("That's right")** buttons on all detection modes (Mic, Screen/BT, Lyrics), and a dedicated `"Detected Songs"` playlist that records tracks ONLY when liked or confirmed.
+* **No more intrusive OS/biometric update popups outside Onyx** (`AppUpdateManager`, `OnyxAutoUpdateJobService`, `AppUpdateDialog`, `SettingsScreen`): background jobs now strictly download, verify, and stage APKs silently without ever invoking `PackageInstaller` or Android's fingerprint popup while using other apps; Android authentication only starts when you open Onyx and explicitly tap **Finalize Update**.
+
+### ✅ Verification
+* Added `V148OverhaulRegressionTest` covering cross-service deduplication (`111 vs 110`, 10-track `"Playlist"` stubs), stylized artist liked markers, Search clearing Library active playlist highlight, AOD NaN immunity / mid-band reactivity / long BT lead-time clamping / OLED dark-art luminance lifting, 30s screen-share auto-stop, and non-intrusive background updater rules; full unit suite green (**1,389 tests, 0 failures**).
+
 ## [1.4.7] - 2026-12-03
 
 ### 🎯 Wrong-Song Playback & Heart State Fixed Across New and Existing Queues

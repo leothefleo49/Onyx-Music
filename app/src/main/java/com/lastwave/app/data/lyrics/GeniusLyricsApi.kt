@@ -46,56 +46,115 @@ class GeniusLyricsApi @Inject constructor(
         }
     }
 
+    data class GeniusLyricHit(
+        val title: String,
+        val artist: String,
+        val coverUrl: String? = null,
+        val songUrl: String? = null,
+        val matchedSnippet: String? = null,
+        val fromLyricSection: Boolean = false,
+    )
+
     /**
      * Keyless lyric-snippet / hummed-line search via Genius multi-search.
-     * Checks the `lyric` section first (exact line match inside lyrics) and falls
+     * Checks the `lyric` section first (line match inside lyrics) and falls
      * back to `song` / `top_hit` sections. Used by Sing/Say-Lyrics recognition.
      */
     suspend fun searchByLyricSnippet(snippet: String): List<com.lastwave.app.data.recognition.RecognizedSong> =
-        withContext(Dispatchers.IO) {
-            val cleaned = snippet.trim()
-            if (cleaned.length < 3) return@withContext emptyList()
-            val url = "https://genius.com/api/search/multi?q=${URLEncoder.encode(cleaned, "UTF-8")}"
-            val body = runCatching { httpGet(url) }.getOrNull() ?: return@withContext emptyList()
-            runCatching {
-                val root = json.parseToJsonElement(body).jsonObject
-                val sections = root["response"]?.jsonObject?.get("sections")?.jsonArray
-                    ?: return@withContext emptyList()
-                val preferredTypes = listOf("lyric", "song", "top_hit")
-                val results = ArrayList<com.lastwave.app.data.recognition.RecognizedSong>()
-                val seen = HashSet<String>()
-                for (type in preferredTypes) {
-                    val section = sections.firstOrNull {
-                        (it as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull == type
-                    }?.jsonObject ?: continue
-                    val hits = section["hits"]?.jsonArray ?: continue
-                    for (hit in hits) {
-                        val hitObj = hit as? JsonObject ?: continue
-                        val hitType = hitObj["type"]?.jsonPrimitive?.contentOrNull
-                        if (type == "top_hit" && hitType != "song" && hitType != "lyric") continue
-                        val res = hitObj["result"]?.jsonObject ?: continue
-                        val title = res["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        val artist = res["artist_names"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?: res["primary_artist"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        if (title.isBlank()) continue
-                        val key = "${title.lowercase()}|${artist.lowercase()}"
-                        if (!seen.add(key)) continue
-                        val cover = res["song_art_image_url"]?.jsonPrimitive?.contentOrNull
-                            ?: res["header_image_thumbnail_url"]?.jsonPrimitive?.contentOrNull
-                        val songUrl = res["url"]?.jsonPrimitive?.contentOrNull
-                        results += com.lastwave.app.data.recognition.RecognizedSong(
-                            title = title,
-                            artist = artist,
-                            album = null,
-                            coverUrl = cover,
-                            shazamUrl = songUrl,
-                        )
-                        if (results.size >= 5) return@withContext results
-                    }
-                }
-                results
-            }.getOrDefault(emptyList())
+        searchByLyricSnippetDetailed(snippet, limit = 5).map { hit ->
+            com.lastwave.app.data.recognition.RecognizedSong(
+                title = hit.title,
+                artist = hit.artist,
+                album = null,
+                coverUrl = hit.coverUrl,
+                shazamUrl = hit.songUrl,
+            )
         }
+
+    /**
+     * Detailed Genius lyric search that extracts matched lyric highlights and
+     * retries with a shorter core-word subquery when the user's remembered lyric
+     * is imperfect or slightly paraphrased.
+     */
+    suspend fun searchByLyricSnippetDetailed(
+        snippet: String,
+        limit: Int = 8,
+    ): List<GeniusLyricHit> = withContext(Dispatchers.IO) {
+        val cleaned = snippet.trim()
+        if (cleaned.length < 3) return@withContext emptyList()
+        val primary = queryGeniusMulti(cleaned, limit)
+        if (primary.isNotEmpty()) return@withContext primary
+
+        // Fuzzy fallback for imperfect / misremembered lyrics: strip filler words
+        // or try overlapping core word windows (e.g., 4-word slice of a longer phrase).
+        val words = cleaned.split(Regex("\\s+")).filter { it.length >= 2 }
+        if (words.size >= 4) {
+            val coreWords = words.filterNot { it.lowercase() in LYRIC_FILLER_WORDS }
+            val candidates = buildList {
+                if (coreWords.size in 2 until words.size) add(coreWords.take(5).joinToString(" "))
+                val mid = (words.size - 3).coerceAtLeast(1)
+                add(words.subList(0, minOf(4, words.size)).joinToString(" "))
+                add(words.subList(maxOf(0, mid - 1), words.size).joinToString(" "))
+            }.distinct().filter { !it.equals(cleaned, ignoreCase = true) }
+            for (alt in candidates.take(2)) {
+                val hits = queryGeniusMulti(alt, limit)
+                if (hits.isNotEmpty()) return@withContext hits
+            }
+        }
+        emptyList()
+    }
+
+    private suspend fun queryGeniusMulti(query: String, limit: Int): List<GeniusLyricHit> {
+        val url = "https://genius.com/api/search/multi?q=${URLEncoder.encode(query, "UTF-8")}"
+        val body = runCatching { httpGet(url) }.getOrNull() ?: return emptyList()
+        return runCatching {
+            val root = json.parseToJsonElement(body).jsonObject
+            val sections = root["response"]?.jsonObject?.get("sections")?.jsonArray
+                ?: return emptyList()
+            val preferredTypes = listOf("lyric", "song", "top_hit")
+            val results = ArrayList<GeniusLyricHit>()
+            val seen = HashSet<String>()
+            for (type in preferredTypes) {
+                val section = sections.firstOrNull {
+                    (it as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull == type
+                }?.jsonObject ?: continue
+                val hits = section["hits"]?.jsonArray ?: continue
+                for (hit in hits) {
+                    val hitObj = hit as? JsonObject ?: continue
+                    val hitType = hitObj["type"]?.jsonPrimitive?.contentOrNull
+                    if (type == "top_hit" && hitType != "song" && hitType != "lyric") continue
+                    val res = hitObj["result"]?.jsonObject ?: continue
+                    val title = res["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val artist = res["artist_names"]?.jsonPrimitive?.contentOrNull?.trim()
+                        ?: res["primary_artist"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (title.isBlank()) continue
+                    val key = "${title.lowercase()}|${artist.lowercase()}"
+                    if (!seen.add(key)) continue
+                    val cover = res["song_art_image_url"]?.jsonPrimitive?.contentOrNull
+                        ?: res["header_image_thumbnail_url"]?.jsonPrimitive?.contentOrNull
+                    val songUrl = res["url"]?.jsonPrimitive?.contentOrNull
+                    val highlight = hitObj["highlights"]?.jsonArray
+                        ?.firstOrNull()
+                        ?.let { it as? JsonObject }
+                        ?.get("value")?.jsonPrimitive?.contentOrNull
+                        ?.replace('\n', ' ')
+                        ?.replace(Regex("\\s+"), " ")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                    results += GeniusLyricHit(
+                        title = title,
+                        artist = artist,
+                        coverUrl = cover,
+                        songUrl = songUrl,
+                        matchedSnippet = highlight,
+                        fromLyricSection = type == "lyric" || hitType == "lyric" || highlight != null,
+                    )
+                    if (results.size >= limit) return results
+                }
+            }
+            results
+        }.getOrDefault(emptyList())
+    }
 
     private suspend fun scrape(title: String, artist: String): String? {
         val cleanTitle = cleanQuery(title)
@@ -307,5 +366,11 @@ class GeniusLyricsApi @Inject constructor(
         private val WHITESPACE = Regex("""\s+""")
         private val YOU_MIGHT_ALSO_LIKE = Regex("""\d*You might also like""", RegexOption.IGNORE_CASE)
         private val TRAILING_EMBED = Regex("""\d*Embed\s*$""", RegexOption.IGNORE_CASE)
+        private val LYRIC_FILLER_WORDS = setOf(
+            "the", "and", "that", "this", "with", "from", "your", "you", "are", "was",
+            "were", "for", "but", "not", "all", "can", "had", "her", "him", "his",
+            "how", "its", "let", "may", "now", "our", "out", "she", "too", "use",
+            "just", "like", "know", "when", "what", "will", "dont", "cant", "wont",
+        )
     }
 }

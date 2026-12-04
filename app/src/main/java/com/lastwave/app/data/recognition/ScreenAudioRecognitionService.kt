@@ -70,7 +70,9 @@ class ScreenAudioRecognitionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var mediaProjection: MediaProjection? = null
     private var captureJob: Job? = null
+    private var autoStopJob: Job? = null
     private var projectionCallback: MediaProjection.Callback? = null
+    @Volatile private var lastFoundSong: RecognizedSong? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,14 +84,19 @@ class ScreenAudioRecognitionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopAndRelease()
+                val preserveResult = intent.getBooleanExtra(EXTRA_PRESERVE_RESULT, false)
+                val cancelResultNotif = intent.getBooleanExtra(EXTRA_CANCEL_RESULT_NOTIFICATION, true)
+                stopAndRelease(preserveResult = preserveResult, cancelResultNotification = cancelResultNotif)
                 return START_NOT_STICKY
             }
             ACTION_DETECT_AGAIN -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
+                    lastFoundSong = null
+                    cancelResultNotification()
+                    scheduleAutoStop(AUTO_STOP_MS)
                     startDetectionPass()
                 } else {
-                    stopAndRelease()
+                    stopAndRelease(preserveResult = false, cancelResultNotification = true)
                 }
                 return START_NOT_STICKY
             }
@@ -112,6 +119,9 @@ class ScreenAudioRecognitionService : Service() {
                     return START_NOT_STICKY
                 }
 
+                lastFoundSong = null
+                cancelResultNotification()
+
                 // Android 14-17 requirement:
                 // 1) MUST enter foreground with MEDIA_PROJECTION BEFORE getMediaProjection().
                 // 2) MUST ALSO include FOREGROUND_SERVICE_TYPE_MICROPHONE when RECORD_AUDIO is
@@ -129,11 +139,17 @@ class ScreenAudioRecognitionService : Service() {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                     else -> 0
                 }
+                val initialNotification = buildOngoingNotification(
+                    title = "Listening for screen audio…",
+                    text = "Still searching · Auto-stops in 30s · Tap to return to Onyx",
+                    foundSong = null,
+                    stopOnTap = true,
+                )
                 val fgStarted = runCatching {
                     ServiceCompat.startForeground(
                         this,
                         ONGOING_NOTIFICATION_ID,
-                        buildOngoingNotification("Listening to screen & Bluetooth audio…", "Switch to any app playing music"),
+                        initialNotification,
                         preferredFgsType,
                     )
                     true
@@ -142,7 +158,7 @@ class ScreenAudioRecognitionService : Service() {
                     ServiceCompat.startForeground(
                         this,
                         ONGOING_NOTIFICATION_ID,
-                        buildOngoingNotification("Listening to screen & Bluetooth audio…", "Switch to any app playing music"),
+                        initialNotification,
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                         } else {
@@ -161,7 +177,7 @@ class ScreenAudioRecognitionService : Service() {
                 val projection = runCatching { mpm?.getMediaProjection(resultCode, resultData) }.getOrNull()
                 if (projection == null) {
                     manager.updateState(ScreenRecognitionState.Failed("Couldn't initialize screen audio capture."))
-                    stopAndRelease()
+                    stopAndRelease(preserveResult = false, cancelResultNotification = true)
                     return START_NOT_STICKY
                 }
 
@@ -169,18 +185,44 @@ class ScreenAudioRecognitionService : Service() {
                 val cb = object : MediaProjection.Callback() {
                     override fun onStop() {
                         Log.i(TAG, "MediaProjection stopped by system")
-                        stopAndRelease()
+                        stopAndRelease(preserveResult = lastFoundSong != null, cancelResultNotification = false)
                     }
                 }
                 projection.registerCallback(cb, Handler(Looper.getMainLooper()))
                 projectionCallback = cb
                 mediaProjection = projection
                 manager.setServiceRunning(true)
+                scheduleAutoStop(AUTO_STOP_MS)
                 startDetectionPass()
                 return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Hard auto-stop safety timer so screen sharing never runs forever in the background.
+     * Automatically releases MediaProjection after [delayMs] (30s) while keeping any found
+     * result notification tappable so the user can still open Onyx to inspect it.
+     */
+    private fun scheduleAutoStop(delayMs: Long) {
+        autoStopJob?.cancel()
+        autoStopJob = serviceScope.launch {
+            delay(delayMs)
+            Log.i(TAG, "Auto-stopping screen audio recognition after ${delayMs}ms")
+            val found = lastFoundSong
+            if (found != null) {
+                stopAndRelease(preserveResult = true, cancelResultNotification = false)
+            } else {
+                val cur = manager.state.value
+                if (cur !is ScreenRecognitionState.Found && cur !is ScreenRecognitionState.Failed) {
+                    manager.updateState(
+                        ScreenRecognitionState.Failed("Stopped screen sharing automatically after 30 seconds."),
+                    )
+                }
+                stopAndRelease(preserveResult = true, cancelResultNotification = false)
+            }
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -195,40 +237,62 @@ class ScreenAudioRecognitionService : Service() {
                     ) != PackageManager.PERMISSION_GRANTED
                 ) {
                     manager.updateState(ScreenRecognitionState.Failed("Microphone permission is required by Android for internal audio capture."))
+                    stopAndRelease(preserveResult = true, cancelResultNotification = true)
                     return@launch
                 }
                 manager.updateState(ScreenRecognitionState.WaitingForAudio("Listening for screen / Bluetooth audio…"))
-                updateOngoingNotification("Listening to screen & Bluetooth audio…", "Play your reel, video, or track now")
+                updateOngoingNotification(
+                    title = "Listening for screen audio…",
+                    text = "Still searching · Play your video or song (auto-stops in 30s)",
+                    foundSong = null,
+                    stopOnTap = true,
+                )
 
                 val outcome = runInternalAudioCapture(projection)
                 when (outcome) {
                     is CaptureOutcome.Matched -> {
+                        lastFoundSong = outcome.song
                         manager.updateState(ScreenRecognitionState.Found(outcome.song))
                         postFoundNotification(outcome.song)
                         updateOngoingNotification(
-                            "Found: ${outcome.song.title}",
-                            "${outcome.song.artist} · Tap Detect Again for another song",
+                            title = "Found: ${outcome.song.title}",
+                            text = "${outcome.song.artist} · Tap to view & stop screen sharing",
+                            foundSong = outcome.song,
+                            stopOnTap = true,
                         )
                     }
                     is CaptureOutcome.NoAudioOrBlocked -> {
                         // Try active external MediaSession metadata fallback (handles DRM apps that set ALLOW_CAPTURE_BY_NONE)
                         val sessionFallback = queryActiveExternalMediaSession()
                         if (sessionFallback != null) {
+                            lastFoundSong = sessionFallback
                             manager.updateState(ScreenRecognitionState.Found(sessionFallback))
                             postFoundNotification(sessionFallback)
                             updateOngoingNotification(
-                                "Found: ${sessionFallback.title}",
-                                "${sessionFallback.artist} · Detected from active media session",
+                                title = "Found: ${sessionFallback.title}",
+                                text = "${sessionFallback.artist} · Tap to view & stop screen sharing",
+                                foundSong = sessionFallback,
+                                stopOnTap = true,
                             )
                         } else {
                             val msg = "No capturable audio detected. Some DRM apps block screen audio capture; try tapping Detect Again while the video plays."
                             manager.updateState(ScreenRecognitionState.Failed(msg))
-                            updateOngoingNotification("No match yet", "Tap Detect Again while audio is playing")
+                            updateOngoingNotification(
+                                title = "No song matched yet",
+                                text = "Tap to return to Onyx · Auto-stops shortly",
+                                foundSong = null,
+                                stopOnTap = true,
+                            )
                         }
                     }
                     is CaptureOutcome.Failed -> {
                         manager.updateState(ScreenRecognitionState.Failed(outcome.reason))
-                        updateOngoingNotification("Couldn't match song", "Tap Detect Again to retry")
+                        updateOngoingNotification(
+                            title = "Couldn't match song",
+                            text = "Tap to return to Onyx or Detect Again",
+                            foundSong = null,
+                            stopOnTap = true,
+                        )
                     }
                 }
             } catch (c: CancellationException) {
@@ -236,6 +300,7 @@ class ScreenAudioRecognitionService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "Screen audio recognition error", e)
                 manager.updateState(ScreenRecognitionState.Failed(e.message ?: "Screen audio capture error"))
+                stopAndRelease(preserveResult = true, cancelResultNotification = false)
             }
         }
     }
@@ -368,7 +433,12 @@ class ScreenAudioRecognitionService : Service() {
                         }
                         audioStarted = true
                         Log.i(TAG, "Screen audio detected (peak=$chunkPeak on ${currentFormat.sampleRate}Hz/${currentFormat.channelCount}ch)")
-                        updateOngoingNotification("Matching screen audio…", "Analyzing internal audio stream")
+                        updateOngoingNotification(
+                            title = "Searching for song…",
+                            text = "Analyzing screen audio · Tap to return to Onyx",
+                            foundSong = null,
+                            stopOnTap = true,
+                        )
                     }
 
                     val copyLen = minOf(chunk16k.size, MAX_CAPTURE_SAMPLES - filled)
@@ -416,6 +486,12 @@ class ScreenAudioRecognitionService : Service() {
             readerJob.join()
             if (!matched.get() && audioStarted && filled >= (AudioSignature.SAMPLE_RATE * 1.5).toInt()) {
                 manager.updateState(ScreenRecognitionState.Identifying("Checking full screen audio clip…"))
+                updateOngoingNotification(
+                    title = "Searching for song…",
+                    text = "Still searching · Checking full audio clip…",
+                    foundSong = null,
+                    stopOnTap = true,
+                )
                 val finalSnap = ringBuffer.copyOf(filled)
                 val finalMs = finalSnap.size * 1000L / AudioSignature.SAMPLE_RATE
                 val finalJob = launch(Dispatchers.Default) {
@@ -542,11 +618,32 @@ class ScreenAudioRecognitionService : Service() {
         )
     }
 
-    private fun buildOngoingNotification(title: String, text: String): Notification {
+    private fun buildOpenResultIntent(
+        song: RecognizedSong?,
+        stopSharing: Boolean,
+    ): Intent = Intent(this, MainShellActivity::class.java).apply {
+        action = ACTION_OPEN_RECOGNITION_RESULT
+        putExtra(EXTRA_STOP_SHARING, stopSharing)
+        if (song != null) {
+            putExtra(EXTRA_SONG_TITLE, song.title)
+            putExtra(EXTRA_SONG_ARTIST, song.artist)
+            putExtra(EXTRA_SONG_ALBUM, song.album)
+            putExtra(EXTRA_SONG_ARTWORK, song.coverUrl)
+            putExtra(EXTRA_SONG_SHAZAM_URL, song.shazamUrl)
+        }
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    }
+
+    private fun buildOngoingNotification(
+        title: String,
+        text: String,
+        foundSong: RecognizedSong? = lastFoundSong,
+        stopOnTap: Boolean = true,
+    ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             10,
-            Intent(this, MainShellActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            buildOpenResultIntent(song = foundSong, stopSharing = stopOnTap),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val detectAgainIntent = PendingIntent.getService(
@@ -573,45 +670,72 @@ class ScreenAudioRecognitionService : Service() {
             .build()
     }
 
-    private fun updateOngoingNotification(title: String, text: String) {
+    private fun updateOngoingNotification(
+        title: String,
+        text: String,
+        foundSong: RecognizedSong? = lastFoundSong,
+        stopOnTap: Boolean = true,
+    ) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        runCatching { nm.notify(ONGOING_NOTIFICATION_ID, buildOngoingNotification(title, text)) }
+        runCatching {
+            nm.notify(
+                ONGOING_NOTIFICATION_ID,
+                buildOngoingNotification(title, text, foundSong = foundSong, stopOnTap = stopOnTap),
+            )
+        }
     }
 
     private fun postFoundNotification(song: RecognizedSong) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val openResultPending = PendingIntent.getActivity(
+            this,
+            20,
+            buildOpenResultIntent(song = song, stopSharing = true),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val playIntent = Intent(this, MainShellActivity::class.java).apply {
             action = ACTION_PLAY_RECOGNIZED_SONG
             putExtra(EXTRA_SONG_TITLE, song.title)
             putExtra(EXTRA_SONG_ARTIST, song.artist)
             putExtra(EXTRA_SONG_ALBUM, song.album)
             putExtra(EXTRA_SONG_ARTWORK, song.coverUrl)
+            putExtra(EXTRA_SONG_SHAZAM_URL, song.shazamUrl)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val playPending = PendingIntent.getActivity(
             this,
-            20,
+            22,
             playIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val detectAgainPending = PendingIntent.getService(
+        val stopPending = PendingIntent.getService(
             this,
-            21,
-            Intent(this, ScreenAudioRecognitionService::class.java).setAction(ACTION_DETECT_AGAIN),
+            23,
+            Intent(this, ScreenAudioRecognitionService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val subtitle = buildString {
+            append(song.artist)
+            song.album?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
+        }
         val notification = NotificationCompat.Builder(this, CHANNEL_RESULT)
             .setSmallIcon(R.drawable.ic_lastwave_logo_mono)
-            .setContentTitle(song.title)
-            .setContentText(song.artist)
-            .setSubText("Identified from screen audio")
+            .setContentTitle("Found: ${song.title}")
+            .setContentText(subtitle.ifBlank { "Tap to view in Onyx & stop sharing" })
+            .setSubText("Tap to view & stop screen sharing")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(playPending)
-            .addAction(0, "Play in Onyx", playPending)
-            .addAction(0, "Detect Again", detectAgainPending)
+            .setContentIntent(openResultPending)
+            .addAction(0, "View in Onyx", openResultPending)
+            .addAction(0, "Play Now", playPending)
+            .addAction(0, "Stop", stopPending)
             .build()
         runCatching { nm.notify(RESULT_NOTIFICATION_ID, notification) }
+    }
+
+    private fun cancelResultNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { nm.cancel(RESULT_NOTIFICATION_ID) }
     }
 
     private fun releaseProjectionOnly() {
@@ -625,15 +749,34 @@ class ScreenAudioRecognitionService : Service() {
         }
     }
 
-    private fun stopAndRelease() {
+    private fun stopAndRelease(
+        preserveResult: Boolean = false,
+        cancelResultNotification: Boolean = true,
+    ) {
+        autoStopJob?.cancel()
+        autoStopJob = null
         captureJob?.cancel()
+        captureJob = null
         releaseProjectionOnly()
+        if (cancelResultNotification) {
+            cancelResultNotification()
+        }
         manager.setServiceRunning(false)
+        if (!preserveResult) {
+            lastFoundSong = null
+            manager.clearResult()
+        }
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopAndRelease(preserveResult = false, cancelResultNotification = true)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        autoStopJob?.cancel()
         captureJob?.cancel()
         releaseProjectionOnly()
         manager.setServiceRunning(false)
@@ -646,11 +789,12 @@ class ScreenAudioRecognitionService : Service() {
         private const val CHANNEL_ONGOING = "onyx_screen_audio_recog"
         private const val CHANNEL_RESULT = "onyx_screen_audio_result"
         private const val ONGOING_NOTIFICATION_ID = 4910
-        private const val RESULT_NOTIFICATION_ID = 4911
+        internal const val RESULT_NOTIFICATION_ID = 4911
 
         const val ACTION_START = "com.lastwave.app.action.START_SCREEN_AUDIO_RECOG"
         const val ACTION_DETECT_AGAIN = "com.lastwave.app.action.DETECT_AGAIN_SCREEN_AUDIO"
         const val ACTION_STOP = "com.lastwave.app.action.STOP_SCREEN_AUDIO_RECOG"
+        const val ACTION_OPEN_RECOGNITION_RESULT = "com.lastwave.app.action.OPEN_RECOGNITION_RESULT"
         const val ACTION_PLAY_RECOGNIZED_SONG = "com.lastwave.app.action.PLAY_RECOGNIZED_SONG"
 
         const val EXTRA_RESULT_CODE = "result_code"
@@ -659,6 +803,10 @@ class ScreenAudioRecognitionService : Service() {
         const val EXTRA_SONG_ARTIST = "song_artist"
         const val EXTRA_SONG_ALBUM = "song_album"
         const val EXTRA_SONG_ARTWORK = "song_artwork"
+        const val EXTRA_SONG_SHAZAM_URL = "song_shazam_url"
+        const val EXTRA_STOP_SHARING = "stop_sharing"
+        const val EXTRA_PRESERVE_RESULT = "preserve_result"
+        const val EXTRA_CANCEL_RESULT_NOTIFICATION = "cancel_result_notification"
 
         // Prefer native Android AudioFlinger mixer formats (48 kHz / 44.1 kHz stereo) first;
         // Samsung/Android 14-17 HALs often deliver silence if 16 kHz mono is opened first.
@@ -671,9 +819,10 @@ class ScreenAudioRecognitionService : Service() {
         )
 
         internal val PROBE_CHECKPOINTS_MS = longArrayOf(1_600L, 2_800L, 4_200L, 6_000L, 8_200L)
+        internal const val AUTO_STOP_MS = 30_000L
         private const val MAX_RETRY_DELAY_MS = 1_200L
         private const val FORMAT_SILENCE_FALLBACK_MS = 2_200L
-        private const val WAIT_FOR_AUDIO_MS = 60_000L
+        private const val WAIT_FOR_AUDIO_MS = 26_000L
         private const val MAX_CAPTURE_SAMPLES = AudioSignature.SAMPLE_RATE * 10
         private const val DIGITAL_PEAK_FLOOR = 6
     }

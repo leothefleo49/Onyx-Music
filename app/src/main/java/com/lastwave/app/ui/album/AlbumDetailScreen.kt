@@ -595,6 +595,7 @@ fun AlbumDetailScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                                 viewModel.playAll(startIndex = index)
                             },
+                            onLongClick = { selectedTrackMenu = track },
                             modifier = Modifier.padding(bottom = GroupGap),
                             leading = {
                                 Box(

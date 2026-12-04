@@ -30,12 +30,16 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+private val TRAILING_RELEASE_SUFFIX_REGEX =
+    Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$")
+private val HARMLESS_PAREN_SUFFIX_REGEX =
+    Regex("(?i)\\s*[(\\[](?:bonus\\s+track|from\\s+[\"“”']?[^)\\]]+[\"“”']?|with\\s+[^)\\]]+)[)\\]]")
+private val COMPACT_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
+
 /**
- * What the heart state set holds for one liked song: its title|artist key and,
- * when it has one, its YouTube id. Storage treats two tracks as the same song
- * when either matches ([sameSongAs]), so the heart must too: with only the key,
- * a song whose id was already liked under another title (YouTube titles carry
- * "(Official Video)" etc.) showed as not liked, and liking it wrote nothing.
+ * What the heart state set holds for one liked song: its title|artist key,
+ * canonical normalized keys, ISRC, Spotify ID, and YouTube id. Storage treats
+ * two tracks as the same song when any identity overlaps, so the heart must too.
  */
 internal fun GeneratedTrack.likedMarkers(): List<String> {
     val normKeys = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
@@ -43,26 +47,49 @@ internal fun GeneratedTrack.likedMarkers(): List<String> {
         .map { "norm:$it" }
     val baseTitleMarkers = buildList {
         val stripped = com.lastwave.app.data.music.TextMatch.baseTitle(name)
-            .replace(Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$"), " ")
+            .replace(HARMLESS_PAREN_SUFFIX_REGEX, " ")
+            .replace(TRAILING_RELEASE_SUFFIX_REGEX, " ")
         if (com.lastwave.app.data.music.TextMatch.takes(name) ==
             com.lastwave.app.data.music.TextMatch.takes(stripped)
         ) {
             val baseNorm = com.lastwave.app.data.music.TextMatch.normalize(stripped)
-            val artists = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer.splitArtists(artist)
+            val rawArtists = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer.splitArtists(artist)
+            val artists = rawArtists
                 .map(com.lastwave.app.data.music.TextMatch::normalize)
                 .filter { it.isNotBlank() }
             if (baseNorm.isNotBlank()) {
                 for (a in artists) add("norm:$baseNorm|$a")
+                // Also emit punctuation-collapsed & stylized-symbol artist forms so
+                // "P!nk" == "Pink", "Ke$ha" == "Kesha", and "AC/DC" == "ACDC".
+                val compactBase = COMPACT_ALNUM_REGEX.replace(baseNorm, "")
+                if (compactBase.length >= 2) {
+                    for (rawArtist in rawArtists) {
+                        val lowerArtist = rawArtist.lowercase()
+                        val compactArtist = COMPACT_ALNUM_REGEX.replace(lowerArtist, "")
+                        if (compactArtist.length >= 2) {
+                            add("norm:$compactBase|$compactArtist")
+                        }
+                        val stylized = lowerArtist
+                            .replace('!', 'i')
+                            .replace('$', 's')
+                            .let { COMPACT_ALNUM_REGEX.replace(it, "") }
+                        if (stylized.length >= 2 && stylized != compactArtist) {
+                            add("norm:$compactBase|$stylized")
+                        }
+                    }
+                }
             }
         }
     }
-    val spMarker = spotifyId?.takeIf { it.isNotBlank() }?.let { "sp:$it" }
+    val spMarker = spotifyId?.takeIf { it.isNotBlank() }?.let { "sp:${it.trim()}" }
+    val isrcMarker = isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }?.let { "isrc:$it" }
     return if (isLocalFile()) {
         val normalizedUrl = url.trim().removePrefix("file://")
         buildList {
             normalizedUrl.takeIf { it.isNotBlank() }?.let { add("local:$it") }
             if (key.isNotBlank()) add(key)
             spMarker?.let(::add)
+            isrcMarker?.let(::add)
             addAll(normKeys)
             addAll(baseTitleMarkers)
         }
@@ -71,6 +98,7 @@ internal fun GeneratedTrack.likedMarkers(): List<String> {
             if (key.isNotBlank()) add(key)
             youtubeVideoIdOrNull()?.let { add("vid:$it") }
             spMarker?.let(::add)
+            isrcMarker?.let(::add)
             addAll(normKeys)
             addAll(baseTitleMarkers)
         }
@@ -153,42 +181,79 @@ class LikedSongsManager @Inject constructor(
 
     private suspend fun mutate(track: GeneratedTrack, desired: Boolean?): Boolean =
         withContext(NonCancellable + Dispatchers.Default) {
-            mutationMutex.withLock {
-                val account = likeSync.captureLocalChanges()
-                val saved = playlistRepository.getLikedSongs() ?: playlistRepository.ensureLikedSongs()
-                val liked = desired ?: !saved.tracks.any { it.sameSongAs(track) }
+            val markers = track.likedMarkers()
+            // Apply O(1) optimistic delta immediately BEFORE waiting on mutationMutex so
+            // any UI observing likedTrackKeys reflects the tap in <1ms even while a
+            // remote YouTube Music sync holds the lock.
+            if (desired != null && markers.isNotEmpty()) {
                 synchronized(heartLock) {
                     pendingHeartTaps++
                     heartTapGeneration++
-                    val optimistic = if (liked) saved.tracks + track else saved.tracks.filterNot { it.sameSongAs(track) }
-                    _likedTrackKeys.value = optimistic.flatMapTo(mutableSetOf()) { it.likedMarkers() }
+                    val next = HashSet(_likedTrackKeys.value)
+                    if (desired) next.addAll(markers) else next.removeAll(markers.toSet())
+                    _likedTrackKeys.value = next
                 }
-                try {
-                    writeLikedPlaylist(track, liked)
-                    likeSync.recordIntent(track, liked, account)
+            }
+            var optimisticIncremented = desired != null && markers.isNotEmpty()
+            try {
+                mutationMutex.withLock {
+                    val account = likeSync.captureLocalChanges()
+                    val saved = playlistRepository.getLikedSongs() ?: playlistRepository.ensureLikedSongs()
+                    val markerSet = markers.toHashSet()
+                    val isCurrentlyPresent = saved.tracks.any { it.sameSongAs(track) || it.isLikedIn(markerSet) }
+                    val liked = desired ?: !isCurrentlyPresent
+                    synchronized(heartLock) {
+                        if (!optimisticIncremented) {
+                            pendingHeartTaps++
+                            optimisticIncremented = true
+                        }
+                        heartTapGeneration++
+                        val next = HashSet(_likedTrackKeys.value)
+                        if (liked) {
+                            next.addAll(markers)
+                        } else {
+                            next.removeAll(markerSet)
+                            // Also strip markers of any aliased saved entry being removed.
+                            for (existing in saved.tracks) {
+                                if (existing.sameSongAs(track) || existing.isLikedIn(markerSet)) {
+                                    next.removeAll(existing.likedMarkers().toSet())
+                                }
+                            }
+                        }
+                        _likedTrackKeys.value = next
+                    }
+                    writeLikedPlaylist(track, liked, markerSet)
+                    likeSync.recordIntent(track, liked, account, skipCapture = true)
                     liked
-                } finally {
-                    synchronized(heartLock) { pendingHeartTaps-- }
-                    refresh()
                 }
+            } finally {
+                if (optimisticIncremented) {
+                    synchronized(heartLock) { pendingHeartTaps-- }
+                }
+                refresh()
             }
         }
 
     /**
      * Adds or removes [track] in the Liked Songs playlist as a compare-and-swap.
      *
-     * The old blind write ignored replaceTracksForSync()'s result: when another
-     * writer changed the list between the read and the write (playback pinning
-     * a videoId, the startup backfill, a sync), the like was silently dropped
-     * and never reached Liked Songs. A conflict now re-reads and retries; if it
-     * still cannot land, this throws so the player says the like failed.
+     * Matches on both [sameSongAs] and [likedMarkers] overlap when removing so
+     * unliking a track that matched via cross-service normalization (different
+     * videoId / YouTube suffix / ISRC / Spotify ID) never snaps back to red.
      */
-    private suspend fun writeLikedPlaylist(track: GeneratedTrack, liked: Boolean) {
+    private suspend fun writeLikedPlaylist(
+        track: GeneratedTrack,
+        liked: Boolean,
+        targetMarkers: Set<String> = track.likedMarkers().toHashSet(),
+    ) {
         repeat(LIKE_WRITE_ATTEMPTS) {
             val playlist = playlistRepository.getLikedSongs() ?: playlistRepository.ensureLikedSongs()
-            val present = playlist.tracks.any { it.sameSongAs(track) }
+            val matchesTrack: (GeneratedTrack) -> Boolean = { existing ->
+                existing.sameSongAs(track) || (targetMarkers.isNotEmpty() && existing.isLikedIn(targetMarkers))
+            }
+            val present = playlist.tracks.any(matchesTrack)
             if (liked == present) return
-            val updated = if (liked) playlist.tracks + track else playlist.tracks.filterNot { it.sameSongAs(track) }
+            val updated = if (liked) playlist.tracks + track else playlist.tracks.filterNot(matchesTrack)
             if (playlistRepository.replaceTracksForSync(playlist.id, updated, expectedTracks = playlist.tracks) != null) return
         }
         throw IllegalStateException("Liked Songs kept changing during the write")

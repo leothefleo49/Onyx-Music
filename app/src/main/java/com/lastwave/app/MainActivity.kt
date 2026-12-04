@@ -70,6 +70,9 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
     @Inject
     lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
 
+    @Inject
+    lateinit var screenAudioRecognitionManager: dagger.Lazy<com.lastwave.app.data.recognition.ScreenAudioRecognitionManager>
+
     private val audioPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
         if (isGranted) {
             lifecycleScope.launch(Dispatchers.IO) {
@@ -277,6 +280,8 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
                         }
                         // Desktop-style in-app update dialog, shared by every screen.
                         com.lastwave.app.ui.update.AppUpdateDialogHost()
+                        // Global screen-share recognition result popup when returning from notification.
+                        com.lastwave.app.ui.recognition.GlobalScreenRecognitionSheetHost()
                     }
                 }
             }
@@ -369,7 +374,35 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     private fun handlePlaybackIntent(intent: Intent?) {
+        if (intent?.action == com.lastwave.app.data.recognition.ScreenAudioRecognitionService.ACTION_OPEN_RECOGNITION_RESULT) {
+            val title = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_TITLE).orEmpty()
+            val artist = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ARTIST).orEmpty()
+            val album = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ALBUM)
+            val artwork = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ARTWORK)
+            val shazamUrl = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_SHAZAM_URL)
+            val stopSharing = intent.getBooleanExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_STOP_SHARING, true)
+            val song = if (title.isNotBlank()) {
+                com.lastwave.app.data.recognition.RecognizedSong(
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    coverUrl = artwork,
+                    shazamUrl = shazamUrl,
+                )
+            } else {
+                null
+            }
+            runCatching {
+                screenAudioRecognitionManager.get().onNotificationTapped(
+                    context = this,
+                    song = song,
+                    stopSharing = stopSharing,
+                )
+            }
+            return
+        }
         if (intent?.action == com.lastwave.app.data.recognition.ScreenAudioRecognitionService.ACTION_PLAY_RECOGNIZED_SONG) {
+            runCatching { screenAudioRecognitionManager.get().stopCapturePreservingResult(this) }
             val title = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_TITLE).orEmpty()
             val artist = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ARTIST).orEmpty()
             val album = intent.getStringExtra(com.lastwave.app.data.recognition.ScreenAudioRecognitionService.EXTRA_SONG_ALBUM)

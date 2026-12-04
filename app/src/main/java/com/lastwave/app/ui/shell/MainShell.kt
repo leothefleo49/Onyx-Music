@@ -447,8 +447,14 @@ fun MainShell(
         // frame already composes all of them and a dock jump back to Feed never
         // disposes and rebuilds it.
         var composeAllTabs by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            // Gently pre-compose Stats & Library once Feed finishes settling so
+            // switching to Library later is instant instead of cold-composing mid-tap.
+            kotlinx.coroutines.delay(1_600L)
+            composeAllTabs = true
+        }
         val allTabs = composeAllTabs || selectedTabIndex != feedIndex || pagerState.isScrollInProgress
-        if (allTabs) LaunchedEffect(Unit) { composeAllTabs = true }
+        if (allTabs && !composeAllTabs) LaunchedEffect(Unit) { composeAllTabs = true }
         HorizontalPager(
             state = pagerState,
             // Tabs change only by tapping the dock. A horizontal swipe here
@@ -543,8 +549,14 @@ fun MainShell(
                 }
                 feedTapEvents.tryEmit(Unit)
             } else {
+                val jumpDistance = kotlin.math.abs(index - pagerState.currentPage)
                 if (index != selectedTabIndex) selectedTabIndex = index
-                scope.launch { pagerState.animateScrollToPage(index) }
+                scope.launch {
+                    // Instant jump across >1 tab (e.g. Feed <-> Library) avoids dragging
+                    // through the Stats screen while re-recording full-screen LiquidGlass blur.
+                    if (jumpDistance > 1) pagerState.scrollToPage(index)
+                    else pagerState.animateScrollToPage(index)
+                }
             }
             Unit
         }
@@ -564,10 +576,11 @@ fun MainShell(
             }
             val request = ++liquidNavigationRequest
             liquidNavigationJob?.cancel()
+            val jumpDistance = kotlin.math.abs(index - pagerState.currentPage)
             selectedTabIndex = index
             liquidNavigationJob = scope.launch {
                 try {
-                    if (returnedFromDetail) pagerState.scrollToPage(index)
+                    if (returnedFromDetail || jumpDistance > 1) pagerState.scrollToPage(index)
                     else pagerState.animateScrollToPage(index)
                 } finally {
                     // A previous canceled request must not reset a newer target.

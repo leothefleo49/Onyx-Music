@@ -24,6 +24,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.lastwave.app.ui.common.PredictiveBackScreen
+import com.lastwave.app.ui.common.scrollMarquee
 import com.lastwave.app.playback.haptics.MusicHapticsConfig
 import com.lastwave.app.playback.haptics.MusicHapticsEngineMode
 import com.lastwave.app.playback.haptics.MusicHapticsIntensity
@@ -855,9 +856,8 @@ internal fun QueuePanel(
                             }
                         },
                         content = {
-                            LiquidGlassSurface(
-                                glassModifier = Modifier.liquidGlassChrome(itemShape, LocalLiquidGlass.current),
-                                onClick = { player.seekToQueueItem(currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex) },
+                            val queueRowHaptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+                            Surface(
                                 shape = itemShape,
                                 color = if (isCurrent) {
                                     if (LocalLiquidGlass.current) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
@@ -870,6 +870,19 @@ internal fun QueuePanel(
                                 else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .liquidGlassChrome(itemShape, LocalLiquidGlass.current)
+                                        .clip(itemShape)
+                                        .combinedClickable(
+                                            onClick = { player.seekToQueueItem(currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex) },
+                                            onLongClick = {
+                                                queueRowHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                                menuIndex = currentQueueKeys.indexOf(stableKey).takeIf { it >= 0 } ?: currentIndex
+                                            },
+                                        ),
+                                ) {
                                 Row(
                                     Modifier.fillMaxWidth().padding(9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -891,6 +904,7 @@ internal fun QueuePanel(
                                             overflow = TextOverflow.Ellipsis,
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                                            modifier = Modifier.scrollMarquee(),
                                         )
                                         Text(
                                             item.artist,
@@ -899,6 +913,7 @@ internal fun QueuePanel(
                                             else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.scrollMarquee(),
                                         )
                                     }
                                     IconButton(
@@ -978,6 +993,7 @@ internal fun QueuePanel(
                                                 },
                                         )
                                     }
+                                }
                                 }
                             }
                         }

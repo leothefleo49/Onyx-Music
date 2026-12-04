@@ -177,7 +177,7 @@ private sealed interface LibraryCardItem {
         override val sortTitle: String = playlist.name.lowercase()
         override val isPinned: Boolean = playlist.id == "liked"
         override val isUnifiedLiked: Boolean = false
-        override val createdMs: Long = 0L
+        override val createdMs: Long = playlist.createdAtMillis ?: 0L
         override val trackCount: Int = playlist.trackCount ?: 0
     }
 }
@@ -205,6 +205,7 @@ fun PlaylistScreen(
     viewModel: PlaylistViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     val playbackState by musicPlayer.listPlaybackState.collectAsStateWithLifecycle()
@@ -225,12 +226,10 @@ fun PlaylistScreen(
         coverPickerPlaylistId = null
     }
 
-    // PlaylistViewModel already observes Room changes, Spotify live sync, and YT library
-    // reactively; only trigger a throttled background sync if playlists haven't loaded yet.
+    // Lightweight live auto-sync (3s cooldown) whenever Library becomes visible so
+    // playlist changes made in Spotify or YouTube Music appear within seconds.
     LifecycleResumeEffect(Unit) {
-        if (state.playlists.isEmpty() && !state.isLoading) {
-            viewModel.load()
-        }
+        viewModel.syncLiveIfStale()
         onPauseOrDispose { }
     }
 
@@ -251,10 +250,18 @@ fun PlaylistScreen(
                 subtitle = if (selectedPlaylists.isNotEmpty()) {
                     stringResource(R.string.pl_select_more_hint)
                 } else {
-                    val totalPlaylistsCount = state.playlists.size + (if (state.isSpotifySyncEnabled) state.spotifyPlaylists.size else 0)
-                    // A playlist whose remote count is still unknown adds 0 rather than hiding the whole total.
-                    val totalTracks = state.playlists.sumOf { it.remoteTrackCount ?: it.tracks.size } +
-                        (if (state.isSpotifySyncEnabled) state.spotifyPlaylists.sumOf { it.trackCount ?: 0 } else 0)
+                    val headerSaved = remember(state.playlists) {
+                        state.playlists.filter { pl ->
+                            pl.mode != LOCAL_SONGS_MODE &&
+                                pl.remotePlaylistId?.let { com.lastwave.app.data.playlist.PlaylistImportManager.isYtLikedId(it) } != true
+                        }
+                    }
+                    val headerSpotify = remember(state.spotifyPlaylists, state.isSpotifySyncEnabled) {
+                        if (state.isSpotifySyncEnabled) state.spotifyPlaylists.filter { it.id != "liked" } else emptyList()
+                    }
+                    val totalPlaylistsCount = headerSaved.size + headerSpotify.size
+                    val totalTracks = headerSaved.sumOf { it.remoteTrackCount ?: it.tracks.size } +
+                        headerSpotify.sumOf { it.trackCount ?: 0 }
                     stringResource(R.string.pl_count_tracks, totalPlaylistsCount, totalTracks)
                 },
                 actions = {
@@ -271,6 +278,11 @@ fun PlaylistScreen(
                         ) { selectedPlaylists = setOf() }
                     } else {
                         com.lastwave.app.ui.recognition.MusicRecognitionButton(key = "recognition_library")
+                        HeaderActionIcon(
+                            Icons.Filled.CloudSync,
+                            "Playlist Diagnostics, Backup & Quick Fix",
+                            viewModel::openDiagnosticSheet,
+                        )
                         HeaderActionIcon(
                             Icons.Filled.Add,
                             stringResource(R.string.pl_create_cd),
@@ -651,20 +663,21 @@ fun PlaylistScreen(
                                     is LibraryCardItem.Spotify -> {
                                         val pl = item.playlist
                                         val spKey = com.lastwave.app.data.playlist.PlaylistRecencyStore.spotifyKey(pl.id)
-                                        val isActiveSp = state.activePlaylistKey == spKey ||
-                                            (state.activePlaylistKey == null && playbackState.sourceLabel.equals(pl.name, ignoreCase = true))
+                                        val isActiveSp = state.activePlaylistKey == spKey
                                         SpotifyPlaylistCard(
                                             playlist = pl,
                                             position = position,
                                             isPlaying = playbackState.isPlaying,
                                             playbackSource = playbackState.sourceLabel,
                                             isActivePlaylist = isActiveSp,
+                                            linkedServices = state.linkedServicesBySpotifyId[pl.id].orEmpty(),
+                                            onRefresh = viewModel::refreshLibrary,
                                             onClick = {
                                                 val routeId = if (pl.id == "liked") "sp_liked" else "sp_${pl.id}"
                                                 com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel.primeMetadataHint(
                                                     playlistId = routeId,
                                                     title = pl.name,
-                                                    author = "Spotify",
+                                                    author = pl.ownerName ?: "Spotify",
                                                     artworkUrl = pl.artworkUrl,
                                                 )
                                                 onOpenFeedPlaylist(routeId)
@@ -679,10 +692,7 @@ fun PlaylistScreen(
                                         } else {
                                             com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(playlist.id)
                                         }
-                                        val isActiveSaved = when {
-                                            state.activePlaylistKey != null -> state.activePlaylistKey == plKey
-                                            else -> playbackState.sourceLabel == playlist.title
-                                        }
+                                        val isActiveSaved = state.activePlaylistKey == plKey
                                         PlaylistCard(
                                             playlist = playlist,
                                             isNewest = isNewest,
@@ -720,7 +730,7 @@ fun PlaylistScreen(
                                                 )
                                             },
                                             isSelected = selectedPlaylists.contains(playlist.id),
-                                            onLongClick = {
+                                            onToggleSelect = {
                                                 selectedPlaylists = if (selectedPlaylists.contains(playlist.id)) selectedPlaylists - playlist.id else selectedPlaylists + playlist.id
                                             },
                                         )
@@ -907,6 +917,21 @@ fun PlaylistScreen(
             onRefreshArtwork = { viewModel.refreshArtwork(track.name, track.artist) },
         )
     }
+
+    PlaylistDiagnosticSheet(
+        state = diagnosticState,
+        onDismiss = viewModel::dismissDiagnosticSheet,
+        onScanAll = viewModel::runDiagnosticScan,
+        onShareDiagnostic = viewModel::shareDiagnosticReport,
+        onSaveDiagnosticToUri = viewModel::saveDiagnosticToUri,
+        onCreateAndSaveBackupToUri = viewModel::createAndSaveBackupToUri,
+        onCreateAndShareBackup = viewModel::createAndShareBackup,
+        onPickImportBackupUri = viewModel::loadImportBackupFromUri,
+        onConfirmImportBackup = viewModel::confirmRestoreBackup,
+        onDismissImportConfirm = viewModel::dismissImportBackupConfirm,
+        onApplyQuickFix = viewModel::applyQuickFix,
+        onUndoQuickFix = viewModel::undoLastQuickFix,
+    )
 }
 
 private fun SavedPlaylist.matchesPlaylistSearch(query: String): Boolean =

@@ -19,13 +19,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Android built-in [JobScheduler] background auto-update service.
+ * Android built-in [JobScheduler] background update pre-downloader.
  *
  * Runs periodically every 15 minutes whenever the device has network connectivity —
- * even while Onyx Music is completely closed — checking GitHub releases, downloading
- * & cryptographically verifying the new APK into `filesDir/updates/`, and silently
- * applying it via Android's native `PackageInstaller` (`USER_ACTION_NOT_REQUIRED`)
- * when idle (or posting a 1-tap ready notification if OS confirmation is still needed).
+ * even while Onyx Music is closed — checking GitHub releases and downloading &
+ * cryptographically verifying the new APK into `filesDir/updates/`. Never commits
+ * a PackageInstaller session or interrupts the user with an OS biometric prompt in
+ * the background; finalization waits until the user opens Onyx and taps "Finalize Update".
  */
 class OnyxAutoUpdateJobService : JobService() {
 

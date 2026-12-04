@@ -87,6 +87,10 @@ const val LEGACY_LIKED_SONGS_TITLE = "Liked Local Song"
 const val LOCAL_SONGS_MODE = "local"
 const val LOCAL_SONGS_TITLE = "Local songs"
 
+/** Dedicated playlist for songs identified via Song Detection (Mic / Screen / Lyrics) that the user confirmed or liked. */
+const val DETECTED_SONGS_MODE = "detected"
+const val DETECTED_SONGS_TITLE = "Detected Songs"
+
 @Singleton
 class PlaylistRepository @Inject constructor(
     private val dao: SavedPlaylistDao,
@@ -397,8 +401,12 @@ class PlaylistRepository @Inject constructor(
         return saveMutex.withLock {
             val entity = dao.getById(id) ?: return@withLock null
             val playlist = entity.toDomain()
-            if (playlist.mode != "custom" && playlist.mode != LIKED_SONGS_MODE) return@withLock playlist
-            if ((playlist.mode == LIKED_SONGS_MODE || !allowDuplicate) && playlist.tracks.any { it.sameSongAs(track) }) return@withLock playlist
+            if (playlist.mode != "custom" && playlist.mode != LIKED_SONGS_MODE && playlist.mode != DETECTED_SONGS_MODE) {
+                return@withLock playlist
+            }
+            if ((playlist.mode == LIKED_SONGS_MODE || playlist.mode == DETECTED_SONGS_MODE || !allowDuplicate) &&
+                playlist.tracks.any { it.sameSongAs(track) }
+            ) return@withLock playlist
             // An imported file is playable by definition (it is on disk). If unpinned, try to resolve YouTube ID, but always keep the track.
             val trackToAdd = if (!track.isLocalFile() && track.youtubeVideoIdOrNull() == null) {
                 runCatching {
@@ -606,6 +614,69 @@ class PlaylistRepository @Inject constructor(
         awaitStartupSync()
         dao.clear()
         notifyChanged()
+    }
+
+    /**
+     * Atomically replaces all Room playlists with an exact snapshot (preserving exact IDs,
+     * titles, modes, covers, timestamps, pinned flags, and ordered tracks). Used by
+     * Full Backup Restore and Quick Fix Undo.
+     */
+    suspend fun restoreExactSnapshot(playlists: List<SavedPlaylist>) {
+        awaitStartupSync()
+        saveMutex.withLock {
+            val entities = playlists.map { pl ->
+                SavedPlaylistEntity(
+                    id = pl.id,
+                    title = pl.title,
+                    subtitle = pl.subtitle,
+                    mode = pl.mode,
+                    tracksJson = json.encodeToString(pl.tracks.map { it.toStored() }),
+                    createdAtMillis = pl.createdAtMillis,
+                    discoverSignature = pl.discoverSignature,
+                    customCoverUri = pl.customCoverUri,
+                    isPinned = pl.isPinned,
+                )
+            }
+            dao.replaceAll(entities)
+            notifyChanged()
+        }
+    }
+
+    /**
+     * Ensures the dedicated "Detected Songs" playlist exists and prepends [track] (deduped via
+     * [sameSongAs], newest first) ONLY when the user confirms or likes a detected song.
+     */
+    suspend fun addDetectedSong(track: GeneratedTrack): SavedPlaylist {
+        awaitStartupSync()
+        val ensured = likedSongsMutex.withLock {
+            dao.getNewestByMode(DETECTED_SONGS_MODE)?.toDomain() ?: save(
+                title = DETECTED_SONGS_TITLE,
+                subtitle = "Confirmed & liked song detections",
+                mode = DETECTED_SONGS_MODE,
+                tracks = emptyList(),
+            )
+        }
+        return saveMutex.withLock {
+            val entity = dao.getById(ensured.id) ?: return@withLock ensured
+            val current = entity.toDomain()
+            val resolvedTrack = if (!track.isLocalFile() && track.youtubeVideoIdOrNull() == null) {
+                runCatching {
+                    innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)?.let { match ->
+                        track.copy(
+                            name = track.name.ifBlank { match.title },
+                            artist = track.artist.ifBlank { match.artist },
+                            album = track.album ?: match.album,
+                            artworkUrl = track.artworkUrl ?: match.artworkUrl,
+                            url = "https://music.youtube.com/watch?v=${match.videoId}",
+                        )
+                    }
+                }.getOrNull() ?: track
+            } else {
+                track
+            }
+            val deduped = listOf(resolvedTrack) + current.tracks.filterNot { it.sameSongAs(resolvedTrack) }
+            persist(entity.withTracks(deduped))
+        }
     }
 
     fun publicMirrorPlaylistCount(content: String): Int? = publicMirror.playlistCount(content)

@@ -16,6 +16,9 @@ interface DownloadedTrackDao {
     @Query("SELECT * FROM downloaded_tracks ORDER BY downloadedAtMillis DESC")
     suspend fun getAllList(): List<DownloadedTrackEntity>
 
+    @Query("SELECT * FROM downloaded_tracks WHERE hasLyrics = 1")
+    suspend fun getTracksWithLyrics(): List<DownloadedTrackEntity>
+
     @Query("SELECT * FROM downloaded_tracks WHERE LOWER(title) = LOWER(:title) AND LOWER(artist) = LOWER(:artist) LIMIT 1")
     suspend fun findByTitleAndArtist(title: String, artist: String): DownloadedTrackEntity?
 

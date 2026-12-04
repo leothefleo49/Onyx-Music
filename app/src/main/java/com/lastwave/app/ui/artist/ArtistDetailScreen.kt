@@ -691,6 +691,7 @@ fun ArtistDetailScreen(
                                             val fullIndex = data.topSongs.indexOf(track).takeIf { it >= 0 } ?: index
                                             viewModel.playAll(startIndex = fullIndex)
                                         },
+                                        onLongClick = { selectedTrackMenu = track },
                                         modifier = Modifier.fillMaxWidth(),
                                         leading = {
                                             Box(

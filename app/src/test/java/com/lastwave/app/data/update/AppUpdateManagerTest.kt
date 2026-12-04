@@ -175,10 +175,10 @@ class AppUpdateManagerTest {
     }
 
     @Test
-    fun shouldAutoCommitNow_defersSilentCommitWhilePlayingOrBuffering() {
+    fun shouldAutoCommitNow_neverCommitsSilentlyInBackground() {
         assertThat(AppUpdateManager.shouldAutoCommitNow(silentBackground = true, isPlaying = true, isBuffering = false)).isFalse()
         assertThat(AppUpdateManager.shouldAutoCommitNow(silentBackground = true, isPlaying = false, isBuffering = true)).isFalse()
-        assertThat(AppUpdateManager.shouldAutoCommitNow(silentBackground = true, isPlaying = false, isBuffering = false)).isTrue()
+        assertThat(AppUpdateManager.shouldAutoCommitNow(silentBackground = true, isPlaying = false, isBuffering = false)).isFalse()
         assertThat(AppUpdateManager.shouldAutoCommitNow(silentBackground = false, isPlaying = true, isBuffering = true)).isTrue()
     }
 

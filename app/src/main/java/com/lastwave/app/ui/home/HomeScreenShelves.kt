@@ -1,6 +1,7 @@
 package com.lastwave.app.ui.home
 
 import androidx.compose.foundation.border
+import com.lastwave.app.ui.common.scrollMarquee
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
@@ -222,6 +223,7 @@ internal fun TrackRow(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.scrollMarquee(),
                 )
                 val displayArtist = com.lastwave.app.util.ArtistHelper.primaryArtist(track.artist)
                 if (displayArtist.isNotBlank()) {
@@ -232,6 +234,7 @@ internal fun TrackRow(
                         color = secondaryTextColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.scrollMarquee(),
                     )
                 }
             }

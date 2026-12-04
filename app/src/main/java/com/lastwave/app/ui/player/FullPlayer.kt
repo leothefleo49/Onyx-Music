@@ -72,6 +72,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import com.lastwave.app.ui.common.playingMarquee
+import com.lastwave.app.ui.common.scrollMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -1162,13 +1163,17 @@ internal fun FullPlayer(
                             ),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Row(
+                        val endButtonCount = 1 +
+                            (if (onEnterAod != null) 1 else 0) +
+                            (if (musicVideoEnabled && musicVideoNowPlayingButtonEnabled && onToggleSyncedVideo != null) 1 else 0)
+                        val endSlotWidth = (endButtonCount * 42 + (endButtonCount - 1) * 6).dp
+                        val symmetricHeaderInset = maxOf(44.dp, endSlotWidth) + 8.dp
+                        Box(
                             Modifier
                                 .fillMaxWidth()
                                 .height(if (isCompactHeightLandscape) 38.dp else 52.dp)
                                 .padding(horizontal = if (isTabletLandscape) 32.dp else 16.dp)
                                 .playerVerticalSwipe(enabled = currentTab == FullPlayerTab.QUEUE),
-                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             // FullPlayer sits on a dark blurred-artwork scrim in both light and
                             // dark mode, so foreground must use the white overlay palette —
@@ -1191,7 +1196,9 @@ internal fun FullPlayer(
                                     LocalLiquidGlass.current,
                                     LiquidGlassPreset.FloatingControls,
                                 ),
-                                modifier = Modifier.size(44.dp),
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .size(44.dp),
                             ) {
                                 Icon(
                                     if (playerLyricsActive || currentTab != FullPlayerTab.NOW_PLAYING) Icons.Filled.ArrowBack else Icons.Filled.ExpandMore,
@@ -1199,53 +1206,37 @@ internal fun FullPlayer(
                                     modifier = Modifier.size(26.dp),
                                 )
                             }
-                            // The Now Playing label fades after 10 s so the artwork stays clean;
-                            // a new song or tab brings it back.
-                            var headerLabelShown by remember(track.videoId, currentTab) { mutableStateOf(true) }
-                            if (currentTab == FullPlayerTab.NOW_PLAYING) {
-                                LaunchedEffect(track.videoId) {
-                                    delay(10_000L)
-                                    headerLabelShown = false
-                                }
+                            // True horizontal center across the full header width: displays the
+                            // album name (never "NOW PLAYING" and never fading away), with smooth
+                            // marquee scrolling when long.
+                            val albumOrSource = track.album?.takeIf { it.isNotBlank() }
+                                ?: state.sourceLabel.takeIf { it.isNotBlank() }
+                                ?: "Onyx"
+                            val headerText = when (currentTab) {
+                                FullPlayerTab.NOW_PLAYING -> albumOrSource
+                                FullPlayerTab.LYRICS -> "${track.title} • ${track.artist}"
+                                FullPlayerTab.QUEUE -> albumOrSource
                             }
-                            val headerLabelAlpha by animateFloatAsState(
-                                targetValue = if (headerLabelShown) 1f else 0f,
-                                animationSpec = tween(400),
-                                label = "headerLabelAlpha",
-                            )
-                            Column(
-                                Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 10.dp)
-                                    .graphicsLayer { alpha = headerLabelAlpha },
-                                horizontalAlignment = Alignment.CenterHorizontally,
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = symmetricHeaderInset),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    when (currentTab) {
-                                        FullPlayerTab.NOW_PLAYING -> "NOW PLAYING"
-                                        FullPlayerTab.LYRICS -> "LYRICS"
-                                        FullPlayerTab.QUEUE -> "PLAYING QUEUE"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isThemeLight) Color(0xFF222226) else Color.White.copy(alpha = 0.95f),
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp,
+                                    text = headerText,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (isThemeLight) Color(0xFF222226) else Color.White.copy(alpha = 0.94f),
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    if (currentTab == FullPlayerTab.LYRICS) {
-                                        "${track.title} • ${track.artist}"
-                                    } else {
-                                        state.sourceLabel.takeIf { it.isNotBlank() } ?: "Onyx"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (isThemeLight) Color(0xFF444448) else Color.White.copy(alpha = 0.70f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.scrollMarquee(enabled = windowActive),
                                 )
                             }
                             Row(
+                                modifier = Modifier.align(Alignment.CenterEnd),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -1997,7 +1988,7 @@ internal fun FullPlayer(
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .playingMarquee(state.isPlaying && windowActive),
+                                                    .scrollMarquee(enabled = windowActive),
                                             )
                                             Spacer(Modifier.height(4.dp))
                                             val splitArtists = remember(track.artist) {
@@ -2006,7 +1997,7 @@ internal fun FullPlayer(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .playingMarquee(state.isPlaying && windowActive),
+                                                    .scrollMarquee(enabled = windowActive),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 splitArtists.forEachIndexed { index, artName ->

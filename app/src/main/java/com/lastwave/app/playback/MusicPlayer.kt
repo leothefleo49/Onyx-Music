@@ -204,6 +204,7 @@ class MusicPlayer @Inject constructor(
     internal val previewQueueRepository: dagger.Lazy<com.lastwave.app.data.queue.PreviewQueueRepository>,
     private val headTracker: com.lastwave.app.playback.spatial.HeadTracker,
     internal val iTunesSearchClient: com.lastwave.app.data.network.ITunesSearchClient,
+    private val playlistRecencyStore: com.lastwave.app.data.playlist.PlaylistRecencyStore,
 ) {
 
     private class VpnYoutubeLoginRequiredException(message: String) : java.io.IOException(message)
@@ -488,8 +489,13 @@ class MusicPlayer @Inject constructor(
         get() = stopPlaybackOnTaskRemovedPref
     internal var activePlayer: ExoPlayer? = null
         set(value) {
+            val previousSink = com.lastwave.app.playback.rhythm.FluidRhythmEngine.liveSink
+            val nextSink = value?.let { playerToSink[it] }
             field = value
-            com.lastwave.app.playback.rhythm.FluidRhythmEngine.liveSink = value?.let { playerToSink[it] }
+            com.lastwave.app.playback.rhythm.FluidRhythmEngine.liveSink = nextSink
+            if (previousSink !== nextSink) {
+                com.lastwave.app.playback.rhythm.FluidRhythmEngine.onAnalysisFlushed()
+            }
         }
     internal var secondaryPlayer: ExoPlayer? = null
     internal var secondaryNativeEngine: NativeAudioEngine? = null
@@ -2036,10 +2042,10 @@ class MusicPlayer @Inject constructor(
         // dry on any network dip and stalled songs mid-way.
         val baseLoadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 50_000,
-                /* maxBufferMs = */ 150_000,
-                /* bufferForPlaybackMs = */ 250,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_200,
+                /* minBufferMs = */ 35_000,
+                /* maxBufferMs = */ 90_000,
+                /* bufferForPlaybackMs = */ 450,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(20_000, true)
@@ -3183,6 +3189,7 @@ class MusicPlayer @Inject constructor(
         playWhenReady: Boolean = true,
     ) {
         if (playWhenReady && shouldBlockPlayForZeroVolume()) return
+        playlistRecencyStore.onPlaybackContextChanged(sourceLabel)
         zeroVolumePlaybackObserver.onManualAction()
         captureOutgoingQueueBeforeSwitch(incomingFirstTrack = track, incomingSize = 1)
         pendingRestoredSession = null
@@ -3223,6 +3230,7 @@ class MusicPlayer @Inject constructor(
         savedShuffleOrder: List<Int> = emptyList(),
         isQueueReplay: Boolean = false,
     ) {
+        playlistRecencyStore.onPlaybackContextChanged(sourceLabel)
         if (!enableRadioContinuation) disableRadioQueue()
         playQueueInternal(
             tracks = tracks,
@@ -3249,6 +3257,7 @@ class MusicPlayer @Inject constructor(
         sourceLabel: String = "Podcasts",
     ) {
         if (tracks.isEmpty()) return
+        playlistRecencyStore.onPlaybackContextChanged(sourceLabel)
         disableRadioQueue()
         disableDiscoverQueue()
         pendingRestoredSession = null
@@ -5499,7 +5508,10 @@ class MusicPlayer @Inject constructor(
             val misc = latestPlaybackSettings
             val quality = selectedStreamingQuality(misc)
             val wantProvider = misc.preferLosslessStreaming &&
-                quality != LosslessMusicApi.QUALITY_YOUTUBE && !losslessMusicApi.isCoolingDown
+                quality != LosslessMusicApi.QUALITY_YOUTUBE &&
+                quality != LosslessMusicApi.QUALITY_DATA_SAVER &&
+                !networkMonitor.isLowDataNetwork() &&
+                !losslessMusicApi.isCoolingDown
             val preloadScope = this
             // These are read and written only on Main. A higher-quality, ready
             // result can replace the fallback while the item is still upcoming.
@@ -7672,12 +7684,14 @@ class MusicPlayer @Inject constructor(
         )
     }
 
-    /** Adaptive streaming is the "Auto" choice on either cellular or Wi-Fi; every other choice is played as picked. */
+    /** Adaptive streaming is the "Auto" choice on either cellular or Wi-Fi, or automatically on low-data/Data Saver links. */
     private fun isAdaptive(misc: MiscSettings, route: NetworkMonitor.ActiveRoute): Boolean =
         StreamingQualityPolicy.isAdaptive(misc.cellularStreamingQuality, route.isCellular) ||
-            (!route.isCellular && misc.wifiStreamingQuality == com.lastwave.app.data.local.CELLULAR_QUALITY_AUTO)
+            (!route.isCellular && misc.wifiStreamingQuality == com.lastwave.app.data.local.CELLULAR_QUALITY_AUTO) ||
+            networkMonitor.isLowDataNetwork()
 
     internal fun selectedStreamingQuality(misc: MiscSettings): Int {
+        if (networkMonitor.isSystemDataSaverEnabled()) return LosslessMusicApi.QUALITY_DATA_SAVER
         val route = networkMonitor.activeRoute.value
         val profile = streamingProfile(misc, route)
         if (!isAdaptive(misc, route)) return profile

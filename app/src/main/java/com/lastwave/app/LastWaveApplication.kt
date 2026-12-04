@@ -106,7 +106,15 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                 }
             }
         }
-        // Stagger optional background subsystems across 2.5s -> 9.0s instead of waking all 7 at
+        // Hydrate liked-songs & Spotify cached heart state promptly on IO so heart indicators
+        // are immediately accurate right after launch instead of waiting 2.5 seconds.
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching { likedSongsManager.get().start() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Liked Songs startup disabled", it) }
+            runCatching { spotifyLikedSongsSync.get().start() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Spotify live sync startup disabled", it) }
+        }
+        // Stagger optional background cleanup across 2.5s -> 9.0s instead of waking all subsystems at
         // once, keeping cold start and the user's first playlist tap completely uncontended.
         applicationScope.launch(Dispatchers.IO) {
             delay(OPTIONAL_STARTUP_DELAY_MS)
@@ -125,10 +133,6 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                         file.lastModified() < orphanCutoff
                 }?.forEach { file -> runCatching { file.delete() } }
             }
-            runCatching { likedSongsManager.get().start() }
-                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Liked Songs startup disabled", it) }
-            runCatching { spotifyLikedSongsSync.get().start() }
-                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Spotify live sync startup disabled", it) }
         }
         // YouTube Music playlist & playback-history sync (staggered at +5.0s).
         applicationScope.launch(Dispatchers.IO) {

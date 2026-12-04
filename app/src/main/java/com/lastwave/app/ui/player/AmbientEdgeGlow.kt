@@ -371,15 +371,17 @@ internal fun AmbientEdgeGlow(
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
     cornerRadiiOverride: DisplayCornerRadii? = null,
+    forceLiveAudio: Boolean = false,
 ) {
     if (!config.enabled || config.mode == EdgeGlowMode.OFF || config.style == "off") return
-    val animActive = LocalAmbientAnimationsActive.current && rememberPlayerWindowActive()
+    val animActive = LocalAmbientAnimationsActive.current && (forceLiveAudio || rememberPlayerWindowActive())
     val needsLiveAudio = animActive && isPlaying && (
-        config.motion == EdgeGlowMotion.BEAT ||
+        forceLiveAudio ||
+            config.motion == EdgeGlowMotion.BEAT ||
             config.style == "bars" ||
             config.style == "wave"
         )
-    val needsFrameLoop = animActive && config.motion != EdgeGlowMotion.STATIC
+    val needsFrameLoop = animActive && (forceLiveAudio || config.motion != EdgeGlowMotion.STATIC)
 
     DisposableEffect(needsLiveAudio) {
         if (needsLiveAudio) FluidRhythmEngine.acquire()
@@ -389,6 +391,7 @@ internal fun AmbientEdgeGlow(
     val view = LocalView.current
     val frameClockNanos = remember { mutableLongStateOf(0L) }
     val phaseState = remember { FloatArray(2) } // [fastPhase, slowPhase]
+    val fallbackSpectrum = remember { FloatArray(FluidRhythmEngine.SPECTRUM_BAND_COUNT) }
     val geomCache = remember { PerimeterGeometryCache() }
     val orbPosBuf = remember { FloatArray(2) }
 
@@ -422,10 +425,27 @@ internal fun AmbientEdgeGlow(
 
         val radii = (cornerRadiiOverride ?: resolveHardwareCornerRadii(view, fallbackPx = 28.dp.toPx()))
             .clampedFor(w, h)
-        val beat = if (needsLiveAudio && isPlaying) FluidRhythmEngine.currentRhythmValue else 0f
-        val spectrum = FluidRhythmEngine.currentSpectrum
         val phase = phaseState[0]
         val slowPhase = phaseState[1]
+        val hasLivePcm = needsLiveAudio && isPlaying && FluidRhythmEngine.hasRecentLiveAudio()
+        val beat = when {
+            hasLivePcm -> FluidRhythmEngine.currentRhythmValue
+            // Fallback harmonic pulse for Cast or compressed passthrough (Dolby Atmos/E-AC-3)
+            // where no local PCM enters NativeProcessingAudioSink.
+            needsLiveAudio && isPlaying -> (0.28f + 0.24f * (0.5f + 0.5f * sin(phase * 2.1f)) + 0.12f * (0.5f + 0.5f * sin(slowPhase * 3.7f))).coerceIn(0f, 1f)
+            else -> 0f
+        }
+        val spectrum = if (hasLivePcm) {
+            FluidRhythmEngine.currentSpectrum
+        } else if (needsLiveAudio && isPlaying) {
+            for (b in fallbackSpectrum.indices) {
+                val wave = 0.5f + 0.5f * sin(phase * (1.7f + b * 0.35f) + b * 0.85f)
+                fallbackSpectrum[b] = (0.18f + 0.48f * wave).coerceIn(0f, 1f)
+            }
+            fallbackSpectrum
+        } else {
+            FluidRhythmEngine.currentSpectrum
+        }
 
         val pulse = when (config.motion) {
             EdgeGlowMotion.BEAT -> if (isPlaying) 0.48f + beat * 0.62f else 0.34f

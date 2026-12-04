@@ -80,6 +80,7 @@ import com.lastwave.app.data.local.EdgeGlowMode
 import com.lastwave.app.data.lyrics.LyricLine
 import com.lastwave.app.playback.PlayableTrack
 import com.lastwave.app.ui.common.ArtworkImage
+import com.lastwave.app.ui.common.scrollMarquee
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -168,6 +169,70 @@ private fun formatAodTime(ms: Long): String {
 }
 
 /**
+ * Ensures cover-art palette swatches remain luminous on a true-black OLED AOD canvas
+ * (where [AmbientEdgeGlow] composites using `BlendMode.Screen`). Dark navy/maroon/black
+ * covers otherwise evaluate near-zero luminance and make AOD look unresponsive.
+ * Pure Kotlin (no Android ColorUtils dependency) so JVM unit tests can verify it directly.
+ */
+internal fun liftColorForOledGlow(color: Color, fallback: Color): Color {
+    val r = color.red.coerceIn(0f, 1f)
+    val g = color.green.coerceIn(0f, 1f)
+    val b = color.blue.coerceIn(0f, 1f)
+    val max = maxOf(r, g, b)
+    val min = minOf(r, g, b)
+    val delta = max - min
+    val l = (max + min) * 0.5f
+
+    // Near-black artwork carries no usable chromatic hue; fall back to the vibrant theme accent.
+    if (max < 0.08f) {
+        return liftFallbackIfNeeded(fallback)
+    }
+
+    val s = if (delta <= 1e-5f) 0f else delta / (1f - kotlin.math.abs(2f * l - 1f)).coerceAtLeast(1e-5f)
+    // Pure grayscale / very dark monochrome art: lift into a luminous tint blended gently with fallback.
+    if (s < 0.10f) {
+        val liftedMono = hslToComposeColor(h = 0f, s = 0f, l = l.coerceIn(0.60f, 0.80f))
+        return lerp(liftedMono, liftFallbackIfNeeded(fallback), 0.35f)
+    }
+
+    val h = when {
+        delta <= 1e-5f -> 0f
+        max == r -> 60f * (((g - b) / delta) % 6f)
+        max == g -> 60f * (((b - r) / delta) + 2f)
+        else -> 60f * (((r - g) / delta) + 4f)
+    }.let { if (it < 0f) it + 360f else it }
+
+    val liftedS = s.coerceIn(0.50f, 0.96f)
+    val liftedL = l.coerceIn(0.52f, 0.74f)
+    return hslToComposeColor(h, liftedS, liftedL)
+}
+
+private fun liftFallbackIfNeeded(fallback: Color): Color {
+    val max = maxOf(fallback.red, fallback.green, fallback.blue)
+    return if (max < 0.40f) lerp(fallback, Color(0xFF7DD3FC), 0.65f) else fallback
+}
+
+private fun hslToComposeColor(h: Float, s: Float, l: Float): Color {
+    val c = (1f - kotlin.math.abs(2f * l - 1f)) * s
+    val x = c * (1f - kotlin.math.abs(((h / 60f) % 2f) - 1f))
+    val m = l - c * 0.5f
+    val (r1, g1, b1) = when {
+        h < 60f -> Triple(c, x, 0f)
+        h < 120f -> Triple(x, c, 0f)
+        h < 180f -> Triple(0f, c, x)
+        h < 240f -> Triple(0f, x, c)
+        h < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    return Color(
+        red = (r1 + m).coerceIn(0f, 1f),
+        green = (g1 + m).coerceIn(0f, 1f),
+        blue = (b1 + m).coerceIn(0f, 1f),
+        alpha = 1f,
+    )
+}
+
+/**
  * Unified Always-On Display (AOD):
  *  - True OLED black canvas framed by hardware-matched [AmbientEdgeGlow] (zero corner overlap,
  *    curved perimeter beat bars, exact screen corner radii).
@@ -206,51 +271,76 @@ internal fun AlwaysOnDisplayOverlay(
     val touchSlopPx = remember(density) { with(density) { 20.dp.toPx() } }
     val currentOnExit by rememberUpdatedState(onExit)
 
-    // Extract 3 vibrant cover-art colors when EdgeGlowMode.ART is active.
-    var artPrimary by remember(track?.videoId, track?.artworkUrl, track?.title) { mutableStateOf<Color?>(null) }
-    var artSecondary by remember(track?.videoId, track?.artworkUrl, track?.title) { mutableStateOf<Color?>(null) }
-    var artTertiary by remember(track?.videoId, track?.artworkUrl, track?.title) { mutableStateOf<Color?>(null) }
-    LaunchedEffect(track?.artworkUrl, glow.mode) {
-        if (glow.mode != EdgeGlowMode.ART) return@LaunchedEffect
-        val url = ArtworkNormalizer.upscaleYoutubeArtwork(track?.artworkUrl)?.takeIf { it.isNotBlank() }
-            ?: return@LaunchedEffect
+    val effectiveMode = if (glow.mode == EdgeGlowMode.OFF) EdgeGlowMode.ART else glow.mode
+    val artworkViewModel = com.lastwave.app.ui.common.LocalArtworkViewModel.current
+    val resolvedArtworkMap = artworkViewModel?.resolved?.value
+    val fallbackResolvedUrl = remember(track?.title, track?.artist, resolvedArtworkMap) {
+        if (track == null || resolvedArtworkMap == null) null
+        else resolvedArtworkMap["${track.title.trim().lowercase()}|${track.artist.trim().lowercase()}"]
+    }
+    val rawArtUrl = track?.artworkUrl?.takeIf { it.isNotBlank() && !it.contains("2a96cbd8b46e442fc41c2b86b821562f") }
+        ?: fallbackResolvedUrl?.takeIf { it.isNotBlank() }
+
+    // Extract 3 luminous cover-art colors when ART mode is active.
+    // Key remember strictly on (rawArtUrl, effectiveMode) matching LaunchedEffect so consecutive
+    // tracks on the same album never wipe extracted art colors to null!
+    var artPrimary by remember(rawArtUrl, effectiveMode) { mutableStateOf<Color?>(null) }
+    var artSecondary by remember(rawArtUrl, effectiveMode) { mutableStateOf<Color?>(null) }
+    var artTertiary by remember(rawArtUrl, effectiveMode) { mutableStateOf<Color?>(null) }
+    LaunchedEffect(rawArtUrl, effectiveMode) {
+        if (effectiveMode != EdgeGlowMode.ART) return@LaunchedEffect
+        val baseUrl = rawArtUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val upscaledUrl = ArtworkNormalizer.upscaleYoutubeArtwork(baseUrl)?.takeIf { it.isNotBlank() } ?: baseUrl
+        val candidates = listOf(upscaledUrl, baseUrl).distinct()
         withContext(Dispatchers.Default) {
+            var bitmap: android.graphics.Bitmap? = null
+            for (candidateUrl in candidates) {
+                bitmap = runCatching {
+                    val request = ImageRequest.Builder(context)
+                        .data(candidateUrl)
+                        .memoryCacheKey("$candidateUrl#aod_palette_128")
+                        .allowHardware(false)
+                        .size(128)
+                        .build()
+                    ((context.imageLoader.execute(request) as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap
+                }.getOrNull()
+                if (bitmap != null) break
+            }
+            val bmp = bitmap ?: return@withContext
             runCatching {
-                val request = ImageRequest.Builder(context)
-                    .data(url)
-                    .memoryCacheKey("$url#aod_palette_128")
-                    .allowHardware(false)
-                    .size(128)
-                    .build()
-                val bitmap = ((context.imageLoader.execute(request) as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap
-                    ?: return@runCatching
-                val palette = Palette.from(bitmap).clearFilters().generate()
+                val palette = Palette.from(bmp).generate()
+                val rawPalette = Palette.from(bmp).clearFilters().generate()
                 val p = palette.vibrantSwatch ?: palette.lightVibrantSwatch ?: palette.dominantSwatch
+                    ?: rawPalette.vibrantSwatch ?: rawPalette.dominantSwatch
                 val s = palette.lightVibrantSwatch?.takeIf { it != p }
                     ?: palette.darkVibrantSwatch?.takeIf { it != p }
                     ?: palette.mutedSwatch
-                    ?: palette.dominantSwatch
+                    ?: rawPalette.lightVibrantSwatch?.takeIf { it != p }
+                    ?: rawPalette.mutedSwatch
+                    ?: p
                 val t = palette.darkVibrantSwatch?.takeIf { it != p && it != s }
                     ?: palette.mutedSwatch?.takeIf { it != p && it != s }
                     ?: palette.lightMutedSwatch
+                    ?: rawPalette.lightMutedSwatch
                     ?: s
-                artPrimary = p?.let { Color(it.rgb) }
-                artSecondary = s?.let { Color(it.rgb) }
-                artTertiary = t?.let { Color(it.rgb) }
+                // Lift dark/monochrome album art so BlendMode.Screen on Color.Black is NEVER invisible!
+                artPrimary = p?.let { liftColorForOledGlow(Color(it.rgb), fallback = glow.color1) }
+                artSecondary = s?.let { liftColorForOledGlow(Color(it.rgb), fallback = glow.color2) }
+                artTertiary = t?.let { liftColorForOledGlow(Color(it.rgb), fallback = lerp(glow.color1, glow.color2, 0.5f)) }
             }
         }
     }
 
-    val targetColor1 = when (glow.mode) {
+    val targetColor1 = when (effectiveMode) {
         EdgeGlowMode.ART -> artPrimary ?: glow.color1
         else -> glow.color1
     }
-    val targetColor2 = when (glow.mode) {
+    val targetColor2 = when (effectiveMode) {
         EdgeGlowMode.ART -> artSecondary ?: glow.color2
         EdgeGlowMode.CUSTOM -> lerp(glow.color1, Color.White, 0.30f)
         else -> glow.color2
     }
-    val targetColor3 = when (glow.mode) {
+    val targetColor3 = when (effectiveMode) {
         EdgeGlowMode.ART -> artTertiary ?: lerp(targetColor1, targetColor2, 0.5f)
         EdgeGlowMode.CUSTOM -> lerp(glow.color1, targetColor2, 0.5f)
         else -> lerp(glow.color1, glow.color2, 0.5f)
@@ -259,13 +349,13 @@ internal fun AlwaysOnDisplayOverlay(
     val resolvedColor2 by animateColorAsState(targetColor2, tween(800), label = "aodColor2")
     val resolvedColor3 by animateColorAsState(targetColor3, tween(800), label = "aodColor3")
 
-    val effectiveMode = if (glow.mode == EdgeGlowMode.OFF) EdgeGlowMode.ART else glow.mode
     val resolvedGlow = remember(glow, resolvedColor1, resolvedColor2, resolvedColor3, visualizerMode, effectiveMode) {
         glow.copy(
             enabled = visualizerMode != "off",
             mode = effectiveMode,
+            motion = com.lastwave.app.data.local.EdgeGlowMotion.BEAT,
             style = visualizerMode,
-            intensity = (glow.intensity * 1.10f).coerceIn(0.35f, 2.2f),
+            intensity = (glow.intensity * 1.10f).coerceIn(0.45f, 2.2f),
             color1 = resolvedColor1,
             color2 = resolvedColor2,
             color3 = resolvedColor3,
@@ -365,6 +455,7 @@ internal fun AlwaysOnDisplayOverlay(
         AmbientEdgeGlow(
             config = resolvedGlow,
             isPlaying = isPlaying,
+            forceLiveAudio = true,
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -442,7 +533,7 @@ internal fun AlwaysOnDisplayOverlay(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.widthIn(max = 520.dp),
+                modifier = Modifier.widthIn(max = 520.dp).scrollMarquee(),
             )
             Spacer(Modifier.height(3.dp))
             Text(
@@ -452,7 +543,7 @@ internal fun AlwaysOnDisplayOverlay(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.widthIn(max = 520.dp),
+                modifier = Modifier.widthIn(max = 520.dp).scrollMarquee(),
             )
 
             // Subtle accent playback progress bar so users see track progress at a glance.

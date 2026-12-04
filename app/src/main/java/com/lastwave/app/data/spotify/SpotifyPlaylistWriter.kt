@@ -173,6 +173,159 @@ class SpotifyPlaylistWriter @Inject constructor(
         restOk
     }
 
+    /**
+     * Batch-adds Spotify track URIs (`spotify:track:...`) to [playlistId] (chunks of 100).
+     * Returns the number of URIs successfully added.
+     */
+    suspend fun addTrackUrisToPlaylist(
+        playlistId: String,
+        trackUris: List<String>,
+    ): Int = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = cleanSpotifyPlaylistId(playlistId) ?: return@withContext 0
+        val normalized = trackUris.mapNotNull { SpotifyTrackNormalizer.extractSpotifyUri(it) }.distinct()
+        if (normalized.isEmpty()) return@withContext 0
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext 0
+        val clientToken = spotifyAuthRepository.getClientToken()
+        var added = 0
+        for (chunk in normalized.chunked(100)) {
+            val restPayload = buildJsonObject {
+                put("uris", buildJsonArray { chunk.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            }.toString()
+            val req = Request.Builder()
+                .url("https://api.spotify.com/v1/playlists/${Uri.encode(cleanPlaylistId)}/tracks")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .post(restPayload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val restOk = runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+            if (restOk) {
+                added += chunk.size
+            } else {
+                // Fallback to per-track Pathfinder v2 when Web API rejects web-player tokens.
+                for (uri in chunk) {
+                    if (executeAddToPlaylistPathfinder("spotify:playlist:$cleanPlaylistId", uri, token, clientToken)) {
+                        added++
+                    }
+                }
+            }
+        }
+        if (added > 0) spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+        added
+    }
+
+    /**
+     * Removes specific Spotify track URIs from [playlistId] (used by Quick Fix Undo & Backup Restore).
+     */
+    suspend fun removeTrackUrisFromPlaylist(
+        playlistId: String,
+        trackUris: List<String>,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = cleanSpotifyPlaylistId(playlistId) ?: return@withContext false
+        val normalized = trackUris.mapNotNull { SpotifyTrackNormalizer.extractSpotifyUri(it) }.distinct()
+        if (normalized.isEmpty()) return@withContext true
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext false
+        var allOk = true
+        for (chunk in normalized.chunked(100)) {
+            val payload = buildJsonObject {
+                put(
+                    "tracks",
+                    buildJsonArray {
+                        chunk.forEach { uri ->
+                            add(buildJsonObject { put("uri", uri) })
+                        }
+                    },
+                )
+            }.toString()
+            val req = Request.Builder()
+                .url("https://api.spotify.com/v1/playlists/${Uri.encode(cleanPlaylistId)}/tracks")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .delete(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val ok = runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+            if (!ok) allOk = false
+        }
+        spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+        allOk
+    }
+
+    /**
+     * Deterministically replaces a Spotify playlist's full ordered track list with [orderedTrackUris]
+     * (used exclusively by Full Backup Restore / Undo so Spotify returns to the exact snapshot state).
+     */
+    suspend fun replacePlaylistTracks(
+        playlistId: String,
+        orderedTrackUris: List<String>,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = cleanSpotifyPlaylistId(playlistId) ?: return@withContext false
+        val normalized = orderedTrackUris.mapNotNull { SpotifyTrackNormalizer.extractSpotifyUri(it) }
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext false
+        val firstBatch = normalized.take(100)
+        val putPayload = buildJsonObject {
+            put("uris", buildJsonArray { firstBatch.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        }.toString()
+        val putReq = Request.Builder()
+            .url("https://api.spotify.com/v1/playlists/${Uri.encode(cleanPlaylistId)}/tracks")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .put(putPayload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val putOk = runCatching { client.newCall(putReq).execute().use { it.isSuccessful } }.getOrDefault(false)
+        if (!putOk) return@withContext false
+        val remainder = normalized.drop(100)
+        for (chunk in remainder.chunked(100)) {
+            val postPayload = buildJsonObject {
+                put("uris", buildJsonArray { chunk.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            }.toString()
+            val postReq = Request.Builder()
+                .url("https://api.spotify.com/v1/playlists/${Uri.encode(cleanPlaylistId)}/tracks")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .post(postPayload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val ok = runCatching { client.newCall(postReq).execute().use { it.isSuccessful } }.getOrDefault(false)
+            if (!ok) return@withContext false
+        }
+        spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+        true
+    }
+
+    /** Updates a Spotify playlist's name and optional description (used by Backup Restore / Undo). */
+    suspend fun updatePlaylistDetails(
+        playlistId: String,
+        name: String,
+        description: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = cleanSpotifyPlaylistId(playlistId) ?: return@withContext false
+        val cleanName = name.trim().takeIf { it.isNotBlank() } ?: return@withContext false
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext false
+        val payload = buildJsonObject {
+            put("name", cleanName)
+            if (description != null) put("description", description)
+        }.toString()
+        val req = Request.Builder()
+            .url("https://api.spotify.com/v1/playlists/${Uri.encode(cleanPlaylistId)}")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .put(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val ok = runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        if (ok) spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+        ok
+    }
+
+    private fun cleanSpotifyPlaylistId(raw: String): String? = raw
+        .removePrefix("sp_")
+        .removePrefix("sp:")
+        .removePrefix("spotify:playlist:")
+        .trim()
+        .takeIf { it.isNotBlank() }
+
     private suspend fun executeAddToPlaylistPathfinder(
         playlistUri: String,
         trackUri: String,
