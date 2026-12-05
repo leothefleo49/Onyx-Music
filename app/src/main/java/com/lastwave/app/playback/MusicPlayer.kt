@@ -451,6 +451,8 @@ class MusicPlayer @Inject constructor(
     /** Recovery attempts per mediaId, so a hopeless window stops at 2 and
      *  the existing error/unavailable machinery owns it from there. */
     private val silentRecoveries = mutableMapOf<String, Int>()
+    /** One same-track re-resolve for a stream that reported ENDED well before its known duration. */
+    private val prematureEndRecoveries = mutableMapOf<String, Int>()
     /** Tail-pin watchdog cursor: window key + when the tail park began
      *  (0 = not parked). A track change always starts a fresh grace. */
     private var tailPinnedKey: String? = null
@@ -1425,6 +1427,7 @@ class MusicPlayer @Inject constructor(
             }
             losslessBypassMediaIds.retainAll(setOf(mediaItem.mediaId))
             silentRecoveries.remove(mediaItem.mediaId)
+            prematureEndRecoveries.remove(mediaItem.mediaId)
             if (retryMediaId != mediaItem.mediaId) {
                 retryMediaId = mediaItem.mediaId
                 errorRetryCount = 0
@@ -1818,8 +1821,12 @@ class MusicPlayer @Inject constructor(
                             failedMediaId = failedMediaId,
                             expectedGeneration = generation,
                             failure = retryResolutionFailure ?: error,
-                            // The source failed and every YouTube attempt failed too.
-                            allowAutoSkip = true,
+                            // Only a proven-dead/unsupported source may skip.
+                            // Network failures keep the song and pause with a
+                            // retry message instead of consuming the queue.
+                            allowAutoSkip = retryProvenUnplayable ||
+                                confirmedUnplayable ||
+                                isUnsupportedMediaFailure(error),
                             exhausted = true,
                         )
                     }
@@ -1855,7 +1862,7 @@ class MusicPlayer @Inject constructor(
                 failedIndex,
                 failedMediaId,
                 failure = error,
-                allowAutoSkip = retriesExhausted || shouldAutoSkipForPlaybackError(error, playedAudibly, confirmedUnplayable),
+                allowAutoSkip = confirmedUnplayable || shouldAutoSkipForPlaybackError(error, playedAudibly, confirmedUnplayable),
                 exhausted = retriesExhausted,
             )
         }
@@ -6554,10 +6561,39 @@ class MusicPlayer @Inject constructor(
         // do not auto-advance past it.
         if (pos < 2_000L && (trueDurMs > 5_000L || currentUriScheme == "lastwave")) return
 
-        val stuckAtEnd = (player.playbackState == Player.STATE_ENDED && (pos >= trueDurMs - END_OF_TRACK_STALL_THRESHOLD_MS || trueDurMs <= 0L || pos > 2_000L)) ||
+        val hasKnownDuration = trueDurMs > 0L
+        val nearEnd = hasKnownDuration && pos >= trueDurMs - END_OF_TRACK_STALL_THRESHOLD_MS
+        // ExoPlayer can report ENDED when a stream is cut short (network/range
+        // truncation). A known duration with the playhead far from it is a
+        // premature end, not a finished song: re-resolve the same track once
+        // instead of jumping to the next one.
+        if (player.playbackState == Player.STATE_ENDED && hasKnownDuration && !nearEnd && mediaId != null) {
+            val prematureKey = "$mediaId|$currentIndex"
+            val attempts = (prematureEndRecoveries[prematureKey] ?: 0) + 1
+            if (attempts <= 1) {
+                prematureEndRecoveries[prematureKey] = attempts
+                android.util.Log.w(
+                    "MusicPlayer",
+                    "Premature ENDED for '${_state.value.current?.title}' at ${pos}ms of ${trueDurMs}ms; re-resolving same track",
+                )
+                com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                    action = "premature_end",
+                    detail = "pos=${pos}ms dur=${trueDurMs}ms",
+                    result = "resolving_same_track",
+                )
+                resetRenderWatchdog()
+                resolveAndPlayQueueItem(
+                    index = currentIndex,
+                    startPositionMs = pos.coerceAtLeast(0L),
+                    forceReResolve = true,
+                )
+                return
+            }
+        }
+        val stuckAtEnd = (player.playbackState == Player.STATE_ENDED && (!hasKnownDuration || nearEnd)) ||
             (
-                trueDurMs > 0L &&
-                    pos >= trueDurMs - END_OF_TRACK_STALL_THRESHOLD_MS &&
+                hasKnownDuration &&
+                    nearEnd &&
                     player.playWhenReady &&
                     !player.isPlaying &&
                     player.playbackState == Player.STATE_READY &&
@@ -6965,6 +7001,23 @@ class MusicPlayer @Inject constructor(
                         player.getMediaItemAt(failedIndex).mediaId == failedMediaId
                 }
                 if (!stillOurs) return@launch
+                // Offline: every resolve attempt times out the same way. Stop
+                // the storm and wait for connectivity instead of burning the
+                // battery/queue.
+                if (!isDeviceOnline()) {
+                    withContext(Dispatchers.Main.immediate) {
+                        pausedForTransientOfflineAtMs = SystemClock.elapsedRealtime()
+                        player.pause()
+                        _state.update {
+                            it.copy(
+                                isPlaying = false,
+                                isBuffering = false,
+                                error = "No internet connection. Waiting to reconnect.",
+                            )
+                        }
+                    }
+                    return@launch
+                }
                 attempt++
                 if (attempt > 1) {
                     // A tap on play during the backoff wants a retry NOW: poll
