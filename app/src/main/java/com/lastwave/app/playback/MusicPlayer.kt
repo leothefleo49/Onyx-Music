@@ -3868,26 +3868,46 @@ class MusicPlayer @Inject constructor(
         val enriched = track.withYoutubeArtwork()
         userQueuedKeys.add(enriched.mediaIdKey())
         if (isCasting) {
-            _state.update { it.copy(queue = it.queue + enriched) }
+            _state.update { snapshot ->
+                val queue = snapshot.queue.toMutableList()
+                var insertIndex = (snapshot.currentIndex + 1).coerceIn(0, queue.size)
+                while (insertIndex < queue.size && queue[insertIndex].mediaIdKey() in userQueuedKeys) {
+                    insertIndex++
+                }
+                queue.add(insertIndex, enriched)
+                snapshot.copy(queue = queue)
+            }
             persistPlaybackSession()
         } else {
             val wasEnded = player.playbackState == Player.STATE_ENDED
             val wasEmpty = player.mediaItemCount == 0
             val previousCount = player.mediaItemCount
-            player.addMediaItem(enriched.toMediaItem())
-            // Under shuffle the append lands at a random permutation
-            // spot; pin it at the end of the actual play order.
-            placeInsertedIndexInShuffleOrder(player.mediaItemCount - 1, last = true)
+            val currentIndex = player.currentMediaItemIndex
+            // Add to queue lands after the block of explicitly queued songs
+            // (Play next + earlier Add to queue), not at the end of the
+            // playlist. Play Next inserts at current+1, so the block is the
+            // contiguous run of userQueuedKeys after the current track.
+            var insertIndex = (currentIndex + 1).coerceIn(0, player.mediaItemCount)
+            while (insertIndex < player.mediaItemCount &&
+                player.getMediaItemAt(insertIndex).mediaId in userQueuedKeys
+            ) {
+                insertIndex++
+            }
+            player.addMediaItem(insertIndex, enriched.toMediaItem())
+            placeInsertedIndexInShuffleOrder(
+                index = insertIndex,
+                last = false,
+                afterQueueIndex = (insertIndex - 1).coerceAtLeast(0),
+            )
             refresh(player)
             bumpPlayOrderVersion()
-            val currentIndex = player.currentMediaItemIndex
             enrichUpcomingQueue(currentIndex.coerceAtLeast(0))
             val nextIndex = if (player.shuffleModeEnabled) player.nextMediaItemIndex else currentIndex + 1
-            if (nextIndex == player.mediaItemCount - 1) {
+            if (nextIndex != C.INDEX_UNSET && nextIndex in 0 until player.mediaItemCount) {
                 preloadNextTrack(nextIndex, player.getMediaItemAt(nextIndex).toPlayableTrack())
             }
             if (wasEmpty || (wasEnded && currentIndex >= previousCount - 1)) {
-                player.seekToDefaultPosition(previousCount)
+                player.seekToDefaultPosition(insertIndex)
                 player.prepare()
                 player.play()
             }
