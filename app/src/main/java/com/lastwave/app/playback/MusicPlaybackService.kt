@@ -868,6 +868,18 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         if (state.isPlaying || state.isBuffering || intent?.action == null || startsPlayback || state.current != null || fromWaveWidget) {
             if (!promoteForPlayback()) return START_NOT_STICKY
         }
+        val loggedAction = intent?.action
+        if (loggedAction != null) {
+            val keyDetail = if (loggedAction == Intent.ACTION_MEDIA_BUTTON) {
+                @Suppress("DEPRECATION")
+                (intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) as? android.view.KeyEvent)
+                    ?.let { " key=${it.keyCode} event=${it.action}" }.orEmpty()
+            } else ""
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "media_action",
+                detail = loggedAction + keyDetail,
+            )
+        }
         when (intent?.action) {
             Intent.ACTION_MEDIA_BUTTON -> {
                 if (fromWaveWidget) handleWaveWidgetMediaButton(intent)
@@ -883,6 +895,13 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
             ACTION_SHUFFLE -> musicPlayer.toggleShuffle()
             ACTION_REPEAT, ACTION_TOGGLE_REPEAT -> musicPlayer.cycleRepeatMode()
             ACTION_STOP -> musicPlayer.stopAndClear()
+        }
+        if (loggedAction != null) {
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "media_action_result",
+                detail = loggedAction,
+                result = if (musicPlayer.state.value.isPlaying) "playing" else "paused",
+            )
         }
         return START_NOT_STICKY
     }

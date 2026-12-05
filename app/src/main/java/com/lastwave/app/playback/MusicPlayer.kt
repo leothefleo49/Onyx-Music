@@ -2552,8 +2552,21 @@ class MusicPlayer @Inject constructor(
                         // Bluetooth Device A to Bluetooth Device B (NOT falling back to phone speakers!),
                         // seamlessly resume onto the newly selected external sink.
                         val noisyElapsed = SystemClock.elapsedRealtime() - lastNoisyPauseAtElapsedMs
+                        if (lastNoisyPauseAtElapsedMs > 0L && !player.playWhenReady) {
+                            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                                action = "route_change_paused",
+                                detail = "noisyElapsed=${noisyElapsed}ms prev=${prev.deviceKey} next=${output.deviceKey}",
+                                result = if (noisyElapsed in 0L..10_000L &&
+                                    output.routeKind != AudioRouteKind.SPEAKER &&
+                                    output.deviceKey != lastNoisyPauseDeviceKey
+                                ) "resuming" else "staying_paused",
+                            )
+                        }
                         if (lastNoisyPauseAtElapsedMs > 0L &&
-                            noisyElapsed in 0L..1_800L &&
+                            // Handoffs (especially Bluetooth -> headphones / car)
+                            // can take several seconds; 1.8s left the player
+                            // silently paused after the device was connected.
+                            noisyElapsed in 0L..10_000L &&
                             output.routeKind != AudioRouteKind.SPEAKER &&
                             output.deviceKey != lastNoisyPauseDeviceKey &&
                             !player.playWhenReady

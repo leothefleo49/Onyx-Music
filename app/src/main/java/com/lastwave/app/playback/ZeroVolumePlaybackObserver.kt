@@ -116,7 +116,19 @@ class ZeroVolumePlaybackObserver(
             pausedByZeroVolume = false
         }
 
+        val volumeBefore = lastKnownVolume
         lastKnownVolume = effectiveVolume
+        if (volumeBefore != effectiveVolume) {
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "volume_changed",
+                detail = "$volumeBefore -> $effectiveVolume muted=$isMuted",
+                result = when {
+                    isZero -> "zero"
+                    pausedByZeroVolume -> "resume_pending"
+                    else -> "ok"
+                },
+            )
+        }
     }
 
     /**
@@ -128,6 +140,11 @@ class ZeroVolumePlaybackObserver(
         val currentVolume = getCurrentStreamVolume()
         val isMuted = isStreamMuted()
         if (currentVolume <= 0 || isMuted) {
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "play_blocked_zero_volume",
+                detail = "volume=$currentVolume muted=$isMuted",
+                result = "blocked",
+            )
             _snackbarEvent.tryEmit(EASTER_EGG_SNACKBAR_TEXT)
             return true
         }

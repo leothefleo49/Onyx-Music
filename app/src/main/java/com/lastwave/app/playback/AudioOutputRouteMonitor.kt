@@ -15,6 +15,7 @@ import android.os.Looper
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
+import com.lastwave.app.diagnostics.FlightRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,14 +61,33 @@ class AudioOutputRouteMonitor @Inject constructor(
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            addedDevices?.forEach { info ->
+                FlightRecorder.recordPlayback("bt_device_added", deviceLabel(info), "connected")
+            }
             refresh()
             mainHandler.postDelayed({ refresh() }, 180L)
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            removedDevices?.forEach { info ->
+                FlightRecorder.recordPlayback("bt_device_removed", deviceLabel(info), "disconnected")
+            }
             refresh()
             mainHandler.postDelayed({ refresh() }, 180L)
         }
+    }
+
+    private fun deviceLabel(info: AudioDeviceInfo): String {
+        val kind = when (info.type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "BT_A2DP"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT_SCO"
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "WIRED"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "SPEAKER"
+            else -> "TYPE_${info.type}"
+        }
+        val name = runCatching { info.productName?.toString()?.trim().orEmpty() }.getOrDefault("")
+        return "$kind:${name.ifBlank { "unknown" }}"
     }
 
     private val mediaRouterCallback = object : MediaRouter.SimpleCallback() {
@@ -86,6 +106,7 @@ class AudioOutputRouteMonitor @Inject constructor(
 
     private val btActiveDeviceReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
+            FlightRecorder.recordPlayback("bt_broadcast", intent?.action.orEmpty(), "received")
             refresh()
             mainHandler.postDelayed({ refresh() }, 250L)
         }
@@ -120,9 +141,15 @@ class AudioOutputRouteMonitor @Inject constructor(
     }
 
     fun refresh() {
+        val previous = _activeOutput.value
         val next = detectCurrentOutput()
-        if (_activeOutput.value != next) {
+        if (previous != next) {
             _activeOutput.value = next
+            FlightRecorder.recordPlayback(
+                action = "audio_route_changed",
+                detail = "${previous.routeKind.name}:${previous.deviceName} -> ${next.routeKind.name}:${next.deviceName}",
+                result = next.routeKind.name.lowercase(),
+            )
         }
     }
 

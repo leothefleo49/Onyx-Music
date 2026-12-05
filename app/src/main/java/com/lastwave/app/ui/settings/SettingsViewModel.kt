@@ -1662,7 +1662,9 @@ class SettingsViewModel @Inject constructor(
                 val report = diagnosticAndFixManager.runFullDiagnosticScan { msg ->
                     _diagnosticState.update { it.copy(progressMessage = msg) }
                 }
-                val plan = diagnosticAndFixManager.buildQuickFixPlan(report)
+                val plan = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    diagnosticAndFixManager.buildQuickFixPlan(report)
+                }
                 _diagnosticState.update {
                     it.copy(
                         isBusy = false,

@@ -1,6 +1,7 @@
 package com.lastwave.app.ui.playlist
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.lastwave.app.data.playlist.FullServicesSnapshotBackup
 import com.lastwave.app.data.playlist.PlaylistDiagnosticReport
 import com.lastwave.app.data.playlist.QuickFixPlan
+import com.lastwave.app.ui.common.ExpressiveHeader
 
 data class PlaylistDiagnosticUiState(
     val isVisible: Boolean = false,
@@ -116,31 +119,34 @@ internal fun PlaylistDiagnosticSheet(
         if (uri != null) onPickImportBackupUri(uri)
     }
 
-    ModalBottomSheet(
-        onDismissRequest = { if (!state.isBusy) onDismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        // A downward scroll used to dismiss the sheet. That made it impossible
-        // to scroll a long report without accidentally closing it.
-        sheetGesturesEnabled = false,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    BackHandler(enabled = state.isVisible) {
+        // Back always works now: cancel any running task and leave instead of
+        // trapping the user inside a full-screen popup.
+        onCancelWork()
+        onDismiss()
+    }
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Playlist Sync Diagnostics & Auto Fix",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onDismiss, enabled = !state.isBusy) { Text("Close") }
-            }
+        Column(modifier = Modifier.fillMaxSize()) {
+            ExpressiveHeader(
+                title = "Playlist Sync Diagnostics",
+                subtitle = "Scan, back up and auto-fix playlists",
+                onBack = {
+                    onCancelWork()
+                    onDismiss()
+                },
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
             Text(
                 text = "The scan checks Onyx, Spotify and YouTube Music, then repairs duplicate/merged copies, generic names and stale ordering automatically. A full Undo checkpoint is saved first.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -560,6 +566,7 @@ internal fun PlaylistDiagnosticSheet(
                     }
                 }
             }
+        }
         }
     }
 
