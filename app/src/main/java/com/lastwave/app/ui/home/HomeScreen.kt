@@ -349,6 +349,18 @@ fun HomeScreen(
                                     },
                                     onLongClick = { miniTrayTrack = row.track },
                                     onMenuClick = { menuTrack = row.track },
+                                    onSwipeToQueue = {
+                                        musicPlayer.addToQueue(
+                                            com.lastwave.app.playback.PlayableTrack(
+                                                title = row.track.name,
+                                                artist = row.track.artist,
+                                                album = row.track.album,
+                                                artworkUrl = row.track.artworkUrl,
+                                                videoId = row.track.videoId,
+                                                durationMs = row.track.durationMs,
+                                            ),
+                                        )
+                                    },
                                 )
                                 is HomeRow.Album -> AlbumRow(
                                     album = row.album,

@@ -158,6 +158,7 @@ internal fun TrackRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onMenuClick: () -> Unit,
+    onSwipeToQueue: (() -> Unit)? = null,
 ) {
     val isNowPlaying = track.isNowPlaying
     val secondaryTextColor =
@@ -183,6 +184,10 @@ internal fun TrackRow(
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     }
 
+    com.lastwave.app.ui.common.SwipeToQueueContainer(
+        enabled = onSwipeToQueue != null,
+        onAddToQueue = { onSwipeToQueue?.invoke() },
+    ) {
     Surface(
         shape = if (isNowPlaying) NowPlayingCardShape else TrackRowShape,
         color = Color.Transparent,
@@ -314,6 +319,7 @@ internal fun TrackRow(
             // used on every screen's song list, not just Home.
             com.lastwave.app.ui.common.OverflowMenuButton(onClick = onMenuClick)
         }
+    }
     }
 }
 

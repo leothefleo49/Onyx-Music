@@ -866,8 +866,17 @@ private fun SearchResultRow(
         } catch (e: Exception) { }
     }
 
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
+    val canQueue = tab == SearchTab.TRACKS || tab == SearchTab.LOCAL || tab == SearchTab.PODCASTS
+    com.lastwave.app.ui.common.SwipeToQueueContainer(
+        enabled = canQueue,
+        onAddToQueue = {
+            musicPlayer.addToQueue(item.toPlayableTrack(podcast = tab == SearchTab.PODCASTS))
+        },
+        modifier = modifier,
+    ) {
     Row(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(
                 enabled = tab != SearchTab.USERS,
@@ -962,6 +971,7 @@ private fun SearchResultRow(
         } else if (tab != SearchTab.PLAYLISTS && item.entityId?.startsWith("offline_playlist:") != true) {
             com.lastwave.app.ui.common.OverflowMenuButton(onClick = onMenu)
         }
+    }
     }
 }
 

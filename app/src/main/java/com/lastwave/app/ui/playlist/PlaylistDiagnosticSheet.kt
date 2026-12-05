@@ -144,7 +144,11 @@ internal fun PlaylistDiagnosticSheet(
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 32.dp),
+                    .padding(
+                        bottom = 32.dp +
+                            com.lastwave.app.ui.player.LocalMiniPlayerScrollClearance.current +
+                            com.lastwave.app.ui.common.safeDrawingBottomPadding(),
+                    ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
             Text(

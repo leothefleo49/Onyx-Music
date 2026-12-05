@@ -122,7 +122,7 @@ class ArtistViewModel @Inject constructor(
                 .filter { it.isNotBlank() }
                 .forEach { add(it) }
         }
-        if (targetNames.isEmpty() || likedKeys.isEmpty()) return@combine emptyList()
+        if (targetNames.isEmpty()) return@combine emptyList()
 
         fun matchesArtist(artistField: String): Boolean {
             val normWhole = TextMatch.normalize(artistField)
@@ -133,9 +133,12 @@ class ArtistViewModel @Inject constructor(
         }
 
         val byKey = LinkedHashMap<String, PlayableTrack>()
-        fun offer(track: PlayableTrack) {
+        fun offer(track: PlayableTrack, trusted: Boolean = false) {
             if (!matchesArtist(track.artist)) return
-            if (!trackLikeController.isLiked(track, likedKeys)) return
+            // Source lists (Onyx/YouTube Liked, Spotify Liked) are already
+            // liked by definition. Re-checking them against the marker set
+            // dropped real likes whenever the marker key format differed.
+            if (!trusted && !trackLikeController.isLiked(track, likedKeys)) return
             val key = SpotifyTrackNormalizer.canonicalTrackKey(track.title, track.artist)
                 .ifBlank { "${TextMatch.normalize(track.title)}|${TextMatch.normalize(track.artist)}" }
             if (key.isBlank() || key == "|") return
@@ -154,11 +157,11 @@ class ArtistViewModel @Inject constructor(
         // 1. Onyx Room / YouTube Music Liked Songs (usually carries videoId)
         val localLiked = runCatching { playlistRepository.getLikedSongs()?.tracks.orEmpty() }
             .getOrDefault(emptyList())
-        localLiked.forEach { offer(it.toPlayableTrack()) }
+        localLiked.forEach { offer(it.toPlayableTrack(), trusted = true) }
         // 2. Artist's top songs that are liked
         data?.topSongs.orEmpty().forEach(::offer)
         // 3. Spotify Liked Songs
-        spotifyLiked.forEach { offer(it.toPlayableTrack()) }
+        spotifyLiked.forEach { offer(it.toPlayableTrack(), trusted = true) }
 
         byKey.values.toList()
     }.flowOn(Dispatchers.Default)

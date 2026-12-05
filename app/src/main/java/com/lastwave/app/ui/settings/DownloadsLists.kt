@@ -233,6 +233,10 @@ internal fun DownloadedSongsList(
                     playbackState.current?.artist.equals(track.artist, ignoreCase = true)
 
                 Box(Modifier.animateItem()) {
+                    com.lastwave.app.ui.common.SwipeToQueueContainer(
+                        enabled = true,
+                        onAddToQueue = { onAddToQueue(track) },
+                    ) {
                     DownloadedTrackCard(
                         track = track,
                         isPlaying = isPlayingThis,
@@ -250,6 +254,7 @@ internal fun DownloadedSongsList(
                             onDeleteTrack(track)
                         },
                     )
+                    }
                 }
             }
         }
@@ -770,6 +775,10 @@ internal fun ArtistDetailView(
                 playbackState.current?.title.equals(track.title, ignoreCase = true) &&
                 playbackState.current?.artist.equals(track.artist, ignoreCase = true)
 
+            com.lastwave.app.ui.common.SwipeToQueueContainer(
+                enabled = true,
+                onAddToQueue = { onAddToQueue(track) },
+            ) {
             DownloadedTrackCard(
                 track = track,
                 isPlaying = isPlayingThis,
@@ -787,6 +796,7 @@ internal fun ArtistDetailView(
                     onDeleteTrack(track)
                 },
             )
+            }
         }
     }
 }
@@ -925,6 +935,10 @@ internal fun AlbumDetailView(
                 playbackState.current?.title.equals(track.title, ignoreCase = true) &&
                 playbackState.current?.artist.equals(track.artist, ignoreCase = true)
 
+            com.lastwave.app.ui.common.SwipeToQueueContainer(
+                enabled = true,
+                onAddToQueue = { onAddToQueue(track) },
+            ) {
             DownloadedTrackCard(
                 track = track,
                 trackNumber = index + 1,
@@ -943,6 +957,7 @@ internal fun AlbumDetailView(
                     onDeleteTrack(track)
                 },
             )
+            }
         }
     }
 }

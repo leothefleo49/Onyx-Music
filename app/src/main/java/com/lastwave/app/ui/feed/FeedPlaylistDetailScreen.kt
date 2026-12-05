@@ -63,6 +63,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lastwave.app.data.music.YouTubeMusicTrack
+import com.lastwave.app.playback.toPlayableTrack
 import com.lastwave.app.data.music.YouTubePlaylistResult
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ExpressiveGroupTrackRow
@@ -560,12 +561,16 @@ private fun PlaylistContent(
             },
             contentType = { _, _ -> "playlist_track" },
         ) { index, track ->
+            val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
             ExpressiveGroupTrackRow(
                 title = track.title,
                 subtitle = track.artistAndAlbum(),
                 position = groupPositionFor(index, displayedTracks.size),
                 onClick = { onPlay(displayedTracks, index) },
                 onLongClick = { menuTrack = track },
+                onSwipeToQueue = {
+                    musicPlayer.addToQueue(track.toPlayableTrack())
+                },
                 modifier = Modifier.padding(horizontal = 16.dp),
                 leading = {
                     ArtworkImage(
