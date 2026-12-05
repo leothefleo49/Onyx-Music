@@ -303,6 +303,10 @@ object FlightRecorder {
     fun clearAll() {
         synchronized(ringLock) { ring.clear() }
         diskQueue.clear()
+        // Reset the sequence too. Without this, zeroing the displayed total was
+        // immediately undone by the next event, whose seq continued from the
+        // old pre-reset count.
+        seqGen.set(0L)
         _recentEvents.value = emptyList()
         _totalEvents.value = 0L
         flightDir?.listFiles { f -> f.isFile && f.name.startsWith("flight-") }?.forEach { runCatching { it.delete() } }

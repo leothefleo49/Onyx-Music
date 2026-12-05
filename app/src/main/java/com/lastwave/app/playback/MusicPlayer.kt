@@ -6804,11 +6804,14 @@ class MusicPlayer @Inject constructor(
         val directOutputBypass = exclusiveUsbOutput.isActive() || internalDirectOutput.isActive()
         val musicActive = directOutputBypass || runCatching { audioManager?.isMusicActive == true }.getOrDefault(true)
         if (posNow == lastAdvancingPositionMs || musicActive) {
+            val advanced = lastAdvancingPositionMs >= 0L && posNow > lastAdvancingPositionMs
             lastAdvancingPositionMs = posNow
-            if (musicActive && posNow != lastFrozenPositionMs) {
-                silentRecoveries.remove(mediaId)
-                inaudibleSinceMs = 0L
-            } else if (musicActive && frozenPlayheadSinceMs == 0L) {
+            // Only real playhead movement proves playback recovered.
+            // isMusicActive can stay true on a wedged Bluetooth AudioTrack
+            // (the sink is "active" but silent), and clearing the recovery
+            // counter there made the watchdog repeat the same renderer reset
+            // forever instead of escalating to PCM16 / provider fallback.
+            if (advanced) {
                 silentRecoveries.remove(mediaId)
                 inaudibleSinceMs = 0L
             }
