@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.1] - 2026-12-06
+
+### Adding one song to many Spotify playlists
+* **Resolve the Spotify track once per batch** (`PlayerViewModel`, `SpotifyPlaylistWriter`): “Add to playlists” no longer runs a Spotify catalog search for every playlist. One resolved `spotify:track:` URI is reused for all selected Spotify playlists.
+* **Stop the overlapping forced syncs** (`SpotifyLikedSongsSync`): each successful playlist add used to schedule its own forced Spotify library sync, which competed with the remaining writes for the same rate limit. The sync is now debounced into one trailing refresh.
+* **Space out writes and honour 429s** (`SpotifyPlaylistWriter`): playlist additions are paced 450 ms apart, and both Pathfinder and REST paths retry once using Spotify's `Retry-After` header instead of silently failing the third or fourth playlist.
+
 ## [1.6.0] - 2026-12-06
 
 ### Search is now results-first and personalised

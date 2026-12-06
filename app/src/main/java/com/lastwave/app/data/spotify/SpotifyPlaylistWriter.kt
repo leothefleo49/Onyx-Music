@@ -14,6 +14,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
@@ -66,6 +67,26 @@ class SpotifyPlaylistWriter @Inject constructor(
         track: PlayableTrack,
         playlistTitle: String? = null,
     ): AddResult = withContext(Dispatchers.IO) {
+        val trackUri = resolveSpotifyTrackUri(track, forceRefresh = true)
+            ?: resolveSpotifyTrackUriViaWebPlayer(
+                track,
+                spotifyAuthRepository.getPersonalToken().orEmpty(),
+                spotifyAuthRepository.getClientToken(),
+            )
+            ?: return@withContext AddResult(false, errorMessage = "Couldn't match '${track.title}' on Spotify")
+        addTrackUriToPlaylist(playlistId, trackUri, playlistTitle)
+    }
+
+    /**
+     * Adds an already-resolved Spotify track URI. Bulk "add to playlists"
+     * resolves the song once, then calls this for each playlist so Spotify's
+     * search rate limit is not consumed N times.
+     */
+    suspend fun addTrackUriToPlaylist(
+        playlistId: String,
+        trackUri: String,
+        playlistTitle: String? = null,
+    ): AddResult = withContext(Dispatchers.IO) {
         val cleanPlaylistId = playlistId
             .removePrefix("sp_")
             .removePrefix("sp:")
@@ -74,21 +95,18 @@ class SpotifyPlaylistWriter @Inject constructor(
         if (cleanPlaylistId.isBlank()) {
             return@withContext AddResult(false, errorMessage = "Invalid Spotify playlist ID")
         }
-
+        val normalizedUri = SpotifyTrackNormalizer.extractSpotifyUri(trackUri)
+            ?: return@withContext AddResult(false, errorMessage = "Invalid Spotify track URI")
         val token = spotifyAuthRepository.getPersonalToken()
             ?: return@withContext AddResult(false, errorMessage = "Connect Spotify to add tracks to Spotify playlists")
         val clientToken = spotifyAuthRepository.getClientToken()
-
-        val trackUri = resolveSpotifyTrackUri(track, forceRefresh = true)
-            ?: resolveSpotifyTrackUriViaWebPlayer(track, token, clientToken)
-            ?: return@withContext AddResult(false, errorMessage = "Couldn't match '${track.title}' on Spotify")
 
         val playlistUri = "spotify:playlist:$cleanPlaylistId"
 
         // 1. Primary path: Spotify Web Player Pathfinder v2 GraphQL mutation
         val pathfinderOk = executeAddToPlaylistPathfinder(
             playlistUri = playlistUri,
-            trackUri = trackUri,
+            trackUri = normalizedUri,
             token = token,
             clientToken = clientToken,
         )
@@ -96,7 +114,7 @@ class SpotifyPlaylistWriter @Inject constructor(
         // 2. Fallback path: Official Spotify Web API REST POST /v1/playlists/{id}/tracks
         val added = pathfinderOk || executeAddToPlaylistRest(
             playlistId = cleanPlaylistId,
-            trackUri = trackUri,
+            trackUri = normalizedUri,
             token = token,
         )
 
@@ -106,10 +124,10 @@ class SpotifyPlaylistWriter @Inject constructor(
                 key = PlaylistRecencyStore.spotifyKey(cleanPlaylistId),
                 title = playlistTitle,
             )
-            Log.i(TAG, "Added $trackUri to Spotify playlist $cleanPlaylistId (via ${if (pathfinderOk) "pathfinder" else "rest"})")
-            AddResult(success = true, spotifyTrackUri = trackUri)
+            Log.i(TAG, "Added $normalizedUri to Spotify playlist $cleanPlaylistId (via ${if (pathfinderOk) "pathfinder" else "rest"})")
+            AddResult(success = true, spotifyTrackUri = normalizedUri)
         } else {
-            AddResult(false, spotifyTrackUri = trackUri, errorMessage = "Spotify rejected adding to this playlist")
+            AddResult(false, spotifyTrackUri = normalizedUri, errorMessage = "Spotify rejected adding to this playlist")
         }
     }
 
@@ -400,7 +418,7 @@ class SpotifyPlaylistWriter @Inject constructor(
         return false
     }
 
-    private fun executeAddToPlaylistRest(
+    private suspend fun executeAddToPlaylistRest(
         playlistId: String,
         trackUri: String,
         token: String,
@@ -411,54 +429,84 @@ class SpotifyPlaylistWriter @Inject constructor(
                 buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(trackUri)) },
             )
         }.toString()
-        val request = Request.Builder()
-            .url("https://api.spotify.com/v1/playlists/${Uri.encode(playlistId)}/tracks")
-            .header("Authorization", "Bearer $token")
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        return runCatching {
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    Log.w(TAG, "REST addToPlaylist failed HTTP ${resp.code}")
+        repeat(2) { attempt ->
+            var retryAfterMs = 0L
+            val ok = runCatching {
+                val request = Request.Builder()
+                    .url("https://api.spotify.com/v1/playlists/${Uri.encode(playlistId)}/tracks")
+                    .header("Authorization", "Bearer $token")
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                client.newCall(request).execute().use { resp ->
+                    if (resp.code == 429 && attempt == 0) {
+                        retryAfterMs = resp.header("Retry-After")
+                            ?.toLongOrNull()
+                            ?.times(1_000L)
+                            ?.coerceIn(600L, 4_000L)
+                            ?: 1_000L
+                    }
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "REST addToPlaylist failed HTTP ${resp.code}")
+                    }
+                    resp.isSuccessful
                 }
-                resp.isSuccessful
-            }
-        }.getOrDefault(false)
+            }.getOrDefault(false)
+            if (ok) return true
+            if (retryAfterMs <= 0L) return false
+            Log.i(TAG, "Spotify rate limited playlist add; retrying in ${retryAfterMs}ms")
+            delay(retryAfterMs)
+        }
+        return false
     }
 
-    private fun postPathfinder(
+    private suspend fun postPathfinder(
         payload: String,
         token: String,
         clientToken: String?,
     ): Boolean {
-        val builder = Request.Builder()
-            .url(PATHFINDER_ENDPOINT)
-            .header("Authorization", "Bearer $token")
-            .header("User-Agent", DESKTOP_USER_AGENT)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .header("Origin", "https://open.spotify.com")
-            .header("Referer", "https://open.spotify.com/")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-        if (!clientToken.isNullOrBlank()) {
-            builder.header("Client-Token", clientToken)
-        }
-        return runCatching {
-            client.newCall(builder.build()).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    Log.w(TAG, "Pathfinder mutation HTTP ${resp.code}: ${body.take(180)}")
-                    return@use false
-                }
-                if (body.contains("PersistedQueryNotFound") || body.contains("\"errors\"")) {
-                    Log.w(TAG, "Pathfinder mutation GraphQL error: ${body.take(200)}")
-                    return@use false
-                }
-                true
+        repeat(2) { attempt ->
+            var retryAfterMs = 0L
+            val builder = Request.Builder()
+                .url(PATHFINDER_ENDPOINT)
+                .header("Authorization", "Bearer $token")
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            if (!clientToken.isNullOrBlank()) {
+                builder.header("Client-Token", clientToken)
             }
-        }.getOrDefault(false)
+            val ok = runCatching {
+                client.newCall(builder.build()).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.code == 429 && attempt == 0) {
+                        retryAfterMs = resp.header("Retry-After")
+                            ?.toLongOrNull()
+                            ?.times(1_000L)
+                            ?.coerceIn(600L, 4_000L)
+                            ?: 1_000L
+                    }
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "Pathfinder mutation HTTP ${resp.code}: ${body.take(180)}")
+                        return@use false
+                    }
+                    if (body.contains("PersistedQueryNotFound") || body.contains("\"errors\"")) {
+                        Log.w(TAG, "Pathfinder mutation GraphQL error: ${body.take(200)}")
+                        return@use false
+                    }
+                    true
+                }
+            }.getOrDefault(false)
+            if (ok) return true
+            if (retryAfterMs <= 0L) return false
+            Log.i(TAG, "Spotify rate limited Pathfinder add; retrying in ${retryAfterMs}ms")
+            delay(retryAfterMs)
+        }
+        return false
     }
 
     private suspend fun resolveOperationHash(operation: String, fallback: String): String {

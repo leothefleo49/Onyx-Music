@@ -13,6 +13,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -100,6 +101,7 @@ class SpotifyLikedSongsSync @Inject constructor(
     private var cachedEntries: MutableList<CachedSpotifyLike> = mutableListOf()
     private var spotifyIdByNormKey: MutableMap<String, String> = mutableMapOf()
     @Volatile private var partialLikesBackoffUntilMs: Long = 0L
+    @Volatile private var playlistAddedSyncJob: Job? = null
 
     @Synchronized
     fun start() {
@@ -293,8 +295,12 @@ class SpotifyLikedSongsSync @Inject constructor(
         _livePlaylists.value = _livePlaylists.value.map { pl ->
             if (pl.id == cleanId) pl.copy(trackCount = (pl.trackCount ?: 0) + 1) else pl
         }
-        applicationScope.launch(Dispatchers.IO) {
-            delay(800L)
+        // Adding to several playlists used to schedule one forced Spotify sync
+        // per playlist. Those syncs overlapped, consumed the same rate limit as
+        // the writes, and later adds failed. Keep one trailing sync.
+        playlistAddedSyncJob?.cancel()
+        playlistAddedSyncJob = applicationScope.launch(Dispatchers.IO) {
+            delay(1_800L)
             runCatching { syncNow(force = true) }
         }
     }

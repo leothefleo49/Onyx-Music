@@ -1029,6 +1029,9 @@ class PlayerViewModel @Inject constructor(
                 var addedCount = 0
                 var removedCount = 0
                 var likedStateChanged: Boolean? = null
+                val spotifyTrackUri = if (toAdd.any { byId[it]?.remotePlaylistId?.startsWith("sp:") == true }) {
+                    runCatching { spotifyPlaylistWriter.resolveSpotifyTrackUri(track) }.getOrNull()
+                } else null
 
                 for (playlistId in toAdd) {
                     val target = byId[playlistId]
@@ -1042,17 +1045,24 @@ class PlayerViewModel @Inject constructor(
                             }
                             remoteId?.startsWith("sp:") == true -> {
                                 val spId = remoteId.removePrefix("sp:")
-                                val res = spotifyPlaylistWriter.addTrackToPlaylist(
-                                    playlistId = spId,
-                                    track = track,
-                                    playlistTitle = target.title,
-                                )
-                                if (res.success) {
-                                    spotifyChanged = true
-                                    addedCount++
-                                    spotifyLikedSongsSync.onPlaylistTrackAdded(spId)
+                                if (spotifyTrackUri.isNullOrBlank()) {
+                                    lastSpotifyError = "Couldn't match '${track.title}' on Spotify"
                                 } else {
-                                    lastSpotifyError = res.errorMessage
+                                    val res = spotifyPlaylistWriter.addTrackUriToPlaylist(
+                                        playlistId = spId,
+                                        trackUri = spotifyTrackUri,
+                                        playlistTitle = target.title,
+                                    )
+                                    if (res.success) {
+                                        spotifyChanged = true
+                                        addedCount++
+                                        spotifyLikedSongsSync.onPlaylistTrackAdded(spId)
+                                    } else {
+                                        lastSpotifyError = res.errorMessage
+                                    }
+                                    // Space out playlist writes; Spotify throttles
+                                    // bursts of add-to-playlist mutations.
+                                    delay(450L)
                                 }
                             }
                             playlistId < 0L -> {
@@ -1178,6 +1188,9 @@ class PlayerViewModel @Inject constructor(
                 var spotifyAdded = false
                 var lastSpotifyError: String? = null
                 var anyAdded = false
+                val spotifyTrackUri = if (playlistIds.any { byId[it]?.remotePlaylistId?.startsWith("sp:") == true }) {
+                    runCatching { spotifyPlaylistWriter.resolveSpotifyTrackUri(track) }.getOrNull()
+                } else null
                 playlistIds.forEach { playlistId ->
                     val allowDuplicate = playlistId in duplicatePlaylistIds
                     val target = byId[playlistId]
@@ -1186,17 +1199,22 @@ class PlayerViewModel @Inject constructor(
                         when {
                             remoteId?.startsWith("sp:") == true -> {
                                 val spId = remoteId.removePrefix("sp:")
-                                val res = spotifyPlaylistWriter.addTrackToPlaylist(
-                                    playlistId = spId,
-                                    track = track,
-                                    playlistTitle = target.title,
-                                )
-                                if (res.success) {
-                                    spotifyAdded = true
-                                    anyAdded = true
-                                    spotifyLikedSongsSync.onPlaylistTrackAdded(spId)
+                                if (spotifyTrackUri.isNullOrBlank()) {
+                                    lastSpotifyError = "Couldn't match '${track.title}' on Spotify"
                                 } else {
-                                    lastSpotifyError = res.errorMessage
+                                    val res = spotifyPlaylistWriter.addTrackUriToPlaylist(
+                                        playlistId = spId,
+                                        trackUri = spotifyTrackUri,
+                                        playlistTitle = target.title,
+                                    )
+                                    if (res.success) {
+                                        spotifyAdded = true
+                                        anyAdded = true
+                                        spotifyLikedSongsSync.onPlaylistTrackAdded(spId)
+                                    } else {
+                                        lastSpotifyError = res.errorMessage
+                                    }
+                                    delay(450L)
                                 }
                             }
                             playlistId < 0L -> {
