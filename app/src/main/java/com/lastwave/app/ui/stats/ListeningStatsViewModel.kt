@@ -460,11 +460,25 @@ class ListeningStatsViewModel @Inject constructor(
             runCatching {
                 rawSongPlayStats = songPlayStatsDao.getAll()
                 localStatsCache = runCatching { localStatsRepository.load() }.getOrNull()
-                tasteTags = runCatching { tasteProfileProvider.get().topTags.toList() }.getOrNull().orEmpty()
-                downloadedFallbackList = runCatching { downloadedTrackDao.getAllList() }.getOrNull().orEmpty()
             }
+            // First paint uses the local DB only. Network taste data and the
+            // large download fallback must never hold the Stats tab hostage.
             recalculate()
             _uiState.update { it.copy(isLoading = false, isRefreshing = false) }
+            val needsDownloadFallback = allEvents.isEmpty() && rawSongPlayStats.isEmpty()
+            val newTags = runCatching {
+                tasteProfileProvider.get().topTags.toList()
+            }.getOrDefault(tasteTags)
+            val newDownloads = if (needsDownloadFallback) {
+                runCatching { downloadedTrackDao.getAllList() }.getOrDefault(downloadedFallbackList)
+            } else {
+                downloadedFallbackList
+            }
+            if (newTags != tasteTags || newDownloads != downloadedFallbackList) {
+                tasteTags = newTags
+                downloadedFallbackList = newDownloads
+                recalculate()
+            }
         }
     }
 

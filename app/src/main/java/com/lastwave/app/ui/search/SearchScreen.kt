@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -89,9 +90,11 @@ import androidx.compose.ui.res.stringResource
 import com.lastwave.app.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -101,6 +104,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.lastwave.app.data.search.SearchResultItem
 import com.lastwave.app.data.search.SearchTab
+import com.lastwave.app.data.search.effectiveTab
 import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ArtworkViewModel
 import com.lastwave.app.ui.common.scrollMarquee
@@ -149,6 +153,13 @@ fun SearchScreen(
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var queryField by remember { mutableStateOf(TextFieldValue(state.query)) }
+    var searchFieldFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(state.query) {
+        if (queryField.text != state.query) {
+            queryField = TextFieldValue(state.query, TextRange(state.query.length))
+        }
+    }
     val artworkViewModel: ArtworkViewModel = hiltViewModel()
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     val playbackState by musicPlayer.listPlaybackState.collectAsStateWithLifecycle()
@@ -220,8 +231,11 @@ fun SearchScreen(
 
 
                     BasicTextField(
-                        value = state.query,
-                        onValueChange = viewModel::setQuery,
+                        value = queryField,
+                        onValueChange = { value ->
+                            queryField = value
+                            if (value.text != state.query) viewModel.setQuery(value.text)
+                        },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface,
@@ -245,7 +259,19 @@ fun SearchScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(46.dp)
-                            .focusRequester(focusRequester),
+                            .focusRequester(focusRequester)
+                            .onFocusChanged { focusState ->
+                                // Entering the field puts the caret after the
+                                // last character, so deleting a long query is
+                                // immediate. Once focused, the caret still
+                                // follows the user's tap/drag.
+                                if (focusState.isFocused && !searchFieldFocused) {
+                                    queryField = queryField.copy(
+                                        selection = TextRange(queryField.text.length),
+                                    )
+                                }
+                                searchFieldFocused = focusState.isFocused
+                            },
                         decorationBox = { innerTextField ->
                             Row(
                                 modifier = Modifier
@@ -358,103 +384,6 @@ fun SearchScreen(
 
         Box(Modifier.fillMaxSize().safeHorizontalContentPadding()) {
             when {
-                // 1. Live Auto-Complete Suggestions (while actively typing)
-                state.isShowingSuggestions && (state.songSuggestions.isNotEmpty() || state.suggestions.isNotEmpty()) -> {
-                    val matchingRecent = remember(state.query, state.recentSearches) {
-                        val q = state.query.trim().lowercase()
-                        if (q.isEmpty()) emptyList()
-                        else state.recentSearches.filter { it.lowercase().contains(q) }.take(3)
-                    }
-                    val nonRecentSuggestions = remember(state.suggestions, matchingRecent) {
-                        state.suggestions.filter { !matchingRecent.contains(it) }.distinct()
-                    }
-
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                    LazyColumn(
-                        contentPadding = PaddingValues(
-                            top = 8.dp,
-                            bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
-                        ),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        itemsIndexed(state.songSuggestions, key = { index, song -> "song_sugg_${song.videoId}_$index" }) { _, song ->
-                            SuggestionRow(
-                                fullText = song.name,
-                                query = state.query,
-                                isHistory = false,
-                                onClick = {
-                                    focusManager.clearFocus()
-                                    viewModel.executeSearch(song.name)
-                                },
-                                onInsert = { viewModel.setQuery(song.name) },
-                                song = song,
-                            )
-                        }
-
-                        item(key = "explicit_direct_search") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        focusManager.clearFocus()
-                                        viewModel.searchNow()
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Search,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Spacer(Modifier.width(16.dp))
-                                Text(
-                                    text = "Search for \"${state.query.trim()}\"",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-
-                        if (matchingRecent.isNotEmpty()) {
-                            itemsIndexed(matchingRecent.distinct(), key = { idx, recentText -> "recent_match_${recentText}_$idx" }) { _, recentText ->
-                                SuggestionRow(
-                                    fullText = recentText,
-                                    query = state.query,
-                                    isHistory = true,
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        viewModel.executeSearch(recentText)
-                                    },
-                                    onInsert = { viewModel.setQuery(recentText) },
-                                )
-                            }
-                        }
-
-                        itemsIndexed(nonRecentSuggestions, key = { idx, suggestion -> "sugg_${suggestion}_$idx" }) { _, suggestion ->
-                            SuggestionRow(
-                                fullText = suggestion,
-                                query = state.query,
-                                isHistory = false,
-                                onClick = {
-                                    focusManager.clearFocus()
-                                    viewModel.executeSearch(suggestion)
-                                },
-                                onInsert = { viewModel.setQuery(suggestion) },
-                            )
-                        }
-                    }
-                    }
-                }
-
                 // 2. Empty Query State: Show Recent Search History & Explore Tags
                 state.query.isBlank() -> {
                     LazyColumn(
@@ -549,9 +478,59 @@ fun SearchScreen(
                 }
 
                 // 3. Search Results State: Loading, Empty, Results
-                else -> {
+                else -> Column(Modifier.fillMaxSize()) {
+                    if (state.isShowingSuggestions) {
+                        val matchingRecent = remember(state.query, state.recentSearches) {
+                            val q = state.query.trim().lowercase()
+                            if (q.isEmpty()) emptyList()
+                            else state.recentSearches.filter { it.lowercase().contains(q) }.take(1)
+                        }
+                        val compactSuggestions = remember(
+                            state.query,
+                            state.suggestions,
+                            state.songSuggestions,
+                            matchingRecent,
+                        ) {
+                            val out = ArrayList<CompactSuggestion>(3)
+                            matchingRecent.firstOrNull()?.let { out += CompactSuggestion(it, true, null) }
+                            state.songSuggestions
+                                .filter { song -> out.none { it.text.equals(song.name, ignoreCase = true) } }
+                                .take(2)
+                                .forEach { song -> out += CompactSuggestion(song.name, false, song) }
+                            state.suggestions
+                                .asSequence()
+                                .filter { suggestion -> out.none { it.text.equals(suggestion, ignoreCase = true) } }
+                                .take((3 - out.size).coerceAtLeast(0))
+                                .forEach { suggestion -> out += CompactSuggestion(suggestion, false, null) }
+                            out.take(3)
+                        }
+                        if (compactSuggestions.isNotEmpty()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column {
+                                    compactSuggestions.forEach { suggestion ->
+                                        SuggestionRow(
+                                            fullText = suggestion.text,
+                                            query = state.query,
+                                            isHistory = suggestion.history,
+                                            onClick = {
+                                                focusManager.clearFocus()
+                                                viewModel.executeSearch(suggestion.text)
+                                            },
+                                            onInsert = { viewModel.setQuery(suggestion.text) },
+                                            song = suggestion.song,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Crossfade(
                         targetState = state.status,
+                        modifier = Modifier.weight(1f),
                         animationSpec = tween(ExpressiveMotion.Standard, easing = FastOutSlowInEasing),
                         label = "searchState",
                     ) { status ->
@@ -584,28 +563,29 @@ fun SearchScreen(
                                         key = { index, item -> "${item.entityId ?: item.url.ifBlank { "${item.name}_${item.artist.orEmpty()}" }}_$index" },
                                         contentType = { _, _ -> "search_result" },
                                     ) { _, item ->
-                                        val isItemPlaying = (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) && playbackState.isPlaying &&
+                                        val itemTab = item.effectiveTab(state.tab)
+                                        val isItemPlaying = (itemTab == SearchTab.TRACKS || itemTab == SearchTab.LOCAL || itemTab == SearchTab.PODCASTS) && playbackState.isPlaying &&
                                             playbackState.current?.title.equals(item.name, ignoreCase = true) &&
                                             (item.artist.isNullOrBlank() || playbackState.current?.artist.equals(item.artist, ignoreCase = true))
 
                                         val openItemMenu = {
-                                            menuPlayableTrack = if (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) {
-                                                item.toPlayableTrack(podcast = state.tab == SearchTab.PODCASTS)
+                                            menuPlayableTrack = if (itemTab == SearchTab.TRACKS || itemTab == SearchTab.LOCAL || itemTab == SearchTab.PODCASTS) {
+                                                item.toPlayableTrack(podcast = itemTab == SearchTab.PODCASTS)
                                             } else null
-                                            menuTarget = when (state.tab) {
+                                            menuTarget = when (itemTab) {
                                                 SearchTab.TRACKS, SearchTab.LOCAL, SearchTab.PODCASTS -> TrackMenuTarget.Track(item.name, item.artist.orEmpty(), item.url)
                                                 SearchTab.ARTISTS -> TrackMenuTarget.Artist(item.name, item.url)
                                                 SearchTab.ALBUMS -> TrackMenuTarget.Album(item.name, item.artist.orEmpty(), item.url)
-                                                SearchTab.PLAYLISTS, SearchTab.USERS -> null
+                                                SearchTab.PLAYLISTS, SearchTab.USERS, SearchTab.ALL -> null
                                             }
                                         }
 
                                         SearchResultRow(
                                             item = item,
-                                            tab = state.tab,
+                                            tab = itemTab,
                                             isPlaying = isItemPlaying,
                                             onClick = {
-                                                when (state.tab) {
+                                                when (itemTab) {
                                                     SearchTab.ARTISTS -> onOpenArtist(item.name, item.entityId)
                                                     SearchTab.ALBUMS -> onOpenAlbum(item.name, item.artist.orEmpty(), item.entityId)
                                                     SearchTab.PLAYLISTS -> item.entityId?.let(onOpenPlaylist)
@@ -656,6 +636,12 @@ fun SearchScreen(
         )
     }
 }
+
+private data class CompactSuggestion(
+    val text: String,
+    val history: Boolean,
+    val song: SearchResultItem?,
+)
 
 @Composable
 private fun SuggestionRow(
@@ -890,7 +876,7 @@ private fun SearchResultRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val fallback = when (tab) {
-            SearchTab.TRACKS -> if (isPlaying) Icons.Filled.GraphicEq else Icons.Filled.MusicNote
+            SearchTab.ALL, SearchTab.TRACKS -> if (isPlaying) Icons.Filled.GraphicEq else Icons.Filled.MusicNote
             SearchTab.LOCAL -> when {
                 isPlaying -> Icons.Filled.GraphicEq
                 item.entityId?.startsWith("offline_playlist:") == true -> Icons.AutoMirrored.Filled.QueueMusic
@@ -927,7 +913,7 @@ private fun SearchResultRow(
                 modifier = Modifier.scrollMarquee(),
             )
             val subtitle = when (tab) {
-                SearchTab.TRACKS -> listOfNotNull(item.artist, item.subtitle).joinToString(" \u2022 ")
+                SearchTab.ALL, SearchTab.TRACKS -> listOfNotNull(item.artist, item.subtitle).joinToString(" \u2022 ")
                 SearchTab.LOCAL -> listOfNotNull(item.artist, item.subtitle).distinct().joinToString(" \u2022 ")
                 SearchTab.PODCASTS -> listOfNotNull(item.artist, item.subtitle).distinct().joinToString(" \u2022 ")
                 SearchTab.ALBUMS -> item.subtitle ?: item.artist.orEmpty()
@@ -982,6 +968,7 @@ private fun SearchFilterPills(
     modifier: Modifier = Modifier,
 ) {
     val tabs = listOf(
+        SearchTab.ALL to R.string.search_tab_all,
         SearchTab.TRACKS to R.string.search_tab_tracks,
         SearchTab.LOCAL to R.string.search_tab_local,
         SearchTab.PODCASTS to R.string.search_tab_podcasts,

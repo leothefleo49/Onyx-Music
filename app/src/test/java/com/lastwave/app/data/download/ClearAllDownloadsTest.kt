@@ -117,6 +117,7 @@ class ClearAllDownloadsTest {
             moduleManager = mockk(relaxed = true),
             flacTranscoder = mockk(relaxed = true),
             losslessMusicApi = mockk(relaxed = true),
+            audiusApi = mockk(relaxed = true),
         )
     }
 

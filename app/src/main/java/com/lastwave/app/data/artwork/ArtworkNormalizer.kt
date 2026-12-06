@@ -44,7 +44,7 @@ object ArtworkNormalizer {
     // (e.g. remixes/edits matched to another song's art) automatically re-verify cleanly.
     val HIGH_RES_PROVIDERS: Set<String> = setOf(
         "spotify_v3", "apple_v3", ITUNES_ARTIST_MATCH_CACHE_PROVIDER,
-        "tidal_v3", "deezer_v3", "lastfm_v3", "youtube_music_v3",
+        "tidal_v3", "deezer_v3", "lastfm_v3", "youtube_music_v3", "user",
     )
 
     fun isYtMusicThumbnail(url: String?): Boolean =

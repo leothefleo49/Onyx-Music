@@ -182,6 +182,17 @@ class PlaylistViewModel @Inject constructor(
     }
 
     init {
+        // Re-entering Library paints the last reconciled list immediately;
+        // the normal load below still refreshes it quietly.
+        if (lastPublishedPlaylists.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    playlists = lastPublishedPlaylists,
+                    spotifyPlaylists = lastPublishedSpotifyPlaylists,
+                    isLoading = false,
+                )
+            }
+        }
         load()
         viewModelScope.launch {
             combine(
@@ -352,6 +363,7 @@ class PlaylistViewModel @Inject constructor(
                         detailPlaylist = updatedDetail,
                     )
                 }
+                publishLibrarySnapshot()
             }
         }
     }
@@ -540,6 +552,7 @@ class PlaylistViewModel @Inject constructor(
                     justSavedBannerVisible = justGeneratedId != null,
                 )
             }
+            publishLibrarySnapshot()
             if (justGeneratedId != null) {
                 all.firstOrNull { it.id == justGeneratedId }?.let { pl ->
                     try {
@@ -780,6 +793,7 @@ class PlaylistViewModel @Inject constructor(
                     detailPlaylist = protectedDetail,
                 )
             }
+            publishLibrarySnapshot()
         }
     }
 
@@ -1490,5 +1504,18 @@ class PlaylistViewModel @Inject constructor(
             artworkRepository.forceRefresh(name, artist)
             load()
         }
+    }
+
+    private fun publishLibrarySnapshot() {
+        val snapshot = _uiState.value
+        if (localLibraryLoaded && snapshot.playlists.isNotEmpty()) {
+            lastPublishedPlaylists = snapshot.playlists
+            lastPublishedSpotifyPlaylists = snapshot.spotifyPlaylists
+        }
+    }
+
+    private companion object {
+        @Volatile private var lastPublishedPlaylists: List<SavedPlaylist> = emptyList()
+        @Volatile private var lastPublishedSpotifyPlaylists: List<SpotifyUserPlaylist> = emptyList()
     }
 }

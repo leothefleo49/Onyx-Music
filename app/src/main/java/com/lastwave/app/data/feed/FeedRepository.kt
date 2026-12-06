@@ -826,20 +826,11 @@ class FeedRepository @Inject constructor(
                     FeedQuickTile(
                         title = com.lastwave.app.data.playlist.LIKED_SONGS_TITLE,
                         subtitle = "Your collection",
+                        artworkUrl = ytLikedSongs.firstOrNull()?.artworkUrl,
                         localPlaylistId = it,
                         isLiked = true,
                     ),
                 )
-            }
-            if (isYtConnected) {
-                add(FeedQuickTile(
-                    title = "Liked on YT",
-                    subtitle = "Your collection",
-                    artworkUrl = ytLikedSongs.firstOrNull()?.artworkUrl,
-                    playlistId = "yt_liked",
-                    collection = "yt_liked",
-                    isLiked = true,
-                ))
             }
             // 2. Discover
             val savedDiscover = homePlaylists.firstOrNull { it.title.equals("Discover", ignoreCase = true) }

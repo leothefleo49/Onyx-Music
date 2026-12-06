@@ -12,6 +12,29 @@ import org.junit.Test
 class SpotifyTrackMatcherTest {
 
     @Test
+    fun anywhereByElevationResidentsNormalizesAndScoresExactly() {
+        val query = SpotifyTrackNormalizer.normalizeQuery(
+            rawTitle = "ANYWHERE",
+            rawArtist = "Elevation Residents",
+        )
+        assertThat(query.normalizedTitle).isEqualTo("anywhere")
+        assertThat(SpotifyTrackNormalizer.normalizeComparable(query.primaryArtist))
+            .isEqualTo("elevation residents")
+
+        // A bad/unknown duration must not make an exact title+artist match fail.
+        val candidate = SpotifyCatalogCandidate(
+            id = "5IWuTBjoq4L8LlrnOAKHDS",
+            uri = "spotify:track:5IWuTBjoq4L8LlrnOAKHDS",
+            title = "ANYWHERE",
+            artists = listOf("Elevation Residents"),
+            durationMs = 45_000L,
+            isrc = null,
+        )
+        assertThat(SpotifyTrackNormalizer.scoreCandidate(query, 240_000L, candidate))
+            .isAtLeast(0.55f)
+    }
+
+    @Test
     fun normalizeQuery_stripsYouTubeNoiseAndChannelSuffixes() {
         val query = SpotifyTrackNormalizer.normalizeQuery(
             rawTitle = "Daft Punk - Get Lucky (Official Audio) [HD] (feat. Pharrell Williams)",
@@ -192,6 +215,32 @@ class SpotifyTrackMatcherTest {
         assertThat(isrcResult.entity.spotifyUri).isEqualTo("spotify:track:0VjIjW4GlUZAMYd2vXMi3b")
         assertThat(client.isrcCallCount).isEqualTo(1)
         assertThat(client.searchCallCount).isEqualTo(0)
+    }
+
+    @Test
+    fun resolveTrack_exactTitleAndArtistSurvivesBadDuration() = runTest {
+        val dao = InMemoryTrackMatchDao()
+        val client = FakeCatalogClient(
+            searchResults = listOf(
+                SpotifyCatalogCandidate(
+                    id = "5IWuTBjoq4L8LlrnOAKHDS",
+                    uri = "spotify:track:5IWuTBjoq4L8LlrnOAKHDS",
+                    title = "ANYWHERE",
+                    artists = listOf("Elevation Residents"),
+                    durationMs = 45_000L,
+                ),
+            ),
+        )
+        val matcher = SpotifyTrackMatcher(dao, client)
+        val track = PlayableTrack(
+            title = "ANYWHERE",
+            artist = "Elevation Residents",
+            durationMs = 240_000L,
+        )
+        val result = matcher.resolveTrack(track, nowMs = 1_000L)
+        assertThat(result).isInstanceOf(SpotifyMatchResult.Matched::class.java)
+        assertThat((result as SpotifyMatchResult.Matched).entity.spotifyUri)
+            .isEqualTo("spotify:track:5IWuTBjoq4L8LlrnOAKHDS")
     }
 
     @Test

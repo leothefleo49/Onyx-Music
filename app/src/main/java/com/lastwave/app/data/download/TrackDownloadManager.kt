@@ -117,6 +117,7 @@ class TrackDownloadManager @Inject constructor(
     internal val moduleManager: ModuleManager,
     internal val flacTranscoder: ModuleFlacTranscoder,
     internal val losslessMusicApi: LosslessMusicApi,
+    internal val audiusApi: com.lastwave.app.data.music.AudiusApi,
 ) {
     companion object {
         const val CHANNEL_ID = "lastwave_downloads"
@@ -1572,13 +1573,62 @@ class TrackDownloadManager @Inject constructor(
                                 candidateTracks.putIfAbsent(track.videoId, track)
                             }
                         }
-                        if (candidateTracks.isEmpty()) throw IOException("No YouTube match found for $finalTitle by $finalArtist")
-                        var pickedStream: com.lastwave.app.data.music.YouTubeAudioStream? = null
+                        // Last source before giving up: Audius serves a
+                        // complete 320 kbps MP3, and unlike YouTube it does not
+                        // need a video identity. Strict title + artist match
+                        // keeps this from downloading a different recording.
+                        val audiusTrack = if (candidateTracks.isEmpty()) {
+                            runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                                    audiusApi.findBest(finalTitle, lookupArtist, callerDurationMs)
+                                }
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        val audiusStream = audiusTrack?.let { track ->
+                            com.lastwave.app.data.music.YouTubeAudioStream(
+                                videoId = "audius:${track.id}",
+                                url = track.streamUrl,
+                                itag = null,
+                                mimeType = "audio/mpeg",
+                                codec = "mp3",
+                                bitrate = 320_000,
+                                sampleRateHz = 44_100,
+                                durationMs = track.durationMs,
+                                contentLength = null,
+                                isAdaptive = false,
+                                clientProfile = "AUDIUS",
+                                authScope = "anonymous",
+                                requestHeaders = emptyMap(),
+                                userAgent = DOWNLOAD_USER_AGENT,
+                            )
+                        }
+                        if (audiusStream != null) {
+                            android.util.Log.i(
+                                "TrackDownloadManager",
+                                "Using Audius fallback (${audiusTrack?.title} by ${audiusTrack?.artist}) for $finalTitle",
+                            )
+                            if (resolvedArtworkUrl == null) {
+                                resolvedArtworkUrl = audiusTrack?.artworkUrl
+                            }
+                            if (resolvedAlbum == null) {
+                                resolvedAlbum = audiusTrack?.album?.takeIf { it.isNotBlank() }
+                            }
+                            if (durationMs <= 0L) {
+                                durationMs = audiusTrack?.durationMs ?: 0L
+                            }
+                        }
+                        if (candidateTracks.isEmpty() && audiusStream == null) {
+                            throw IOException("No YouTube match found for $finalTitle by $finalArtist")
+                        }
+                        var pickedStream: com.lastwave.app.data.music.YouTubeAudioStream? = audiusStream
                         var chosenTrack: YouTubeMusicTrack? = null
                         var lastResolveError: Throwable? = null
                         // Parallel resolves queue on one local cipher until their budgets
                         // expire, and bursts of player requests invite the bot check.
                         // Only resolving is limited here; transfers still run in parallel.
+                        if (pickedStream == null) {
                         youtubeResolveGate.acquire()
                         try {
                             val ytFallbackStartMs = android.os.SystemClock.elapsedRealtime()
@@ -1616,6 +1666,7 @@ class TrackDownloadManager @Inject constructor(
                             }
                         } finally {
                             youtubeResolveGate.release()
+                        }
                         }
                         val resolvedStream = pickedStream
                             ?: throw (lastResolveError ?: IOException("No playable YouTube stream for $finalTitle by $finalArtist"))

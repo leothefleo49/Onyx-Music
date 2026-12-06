@@ -38,6 +38,12 @@ private const val MAX_ARTWORK_MEMORY_ENTRIES = 600
  *  matches §1.7's spec exactly. */
 private const val FORCE_REFRESH_COOLDOWN_MILLIS = 30_000L
 
+/** One selectable cover from a provider, shown in per-song settings. */
+data class ArtworkCandidate(
+    val provider: String,
+    val url: String,
+)
+
 /**
  * Faithful port of _resolveTrackArt(): memory cache -> disk (Room) cache ->
  * Last.fm track.getInfo -> iTunes. No provider chain beyond what the
@@ -56,6 +62,7 @@ class ArtworkRepository @Inject constructor(
     private val itunes: ITunesArtworkProvider,
     private val innerTube: com.lastwave.app.data.music.InnerTubeMusicApi,
     private val http: okhttp3.OkHttpClient,
+    private val trackOverridesRepository: com.lastwave.app.data.local.TrackOverridesRepository,
 ) {
     private val _resolved = MutableStateFlow<Map<String, String>>(emptyMap())
     val resolved: StateFlow<Map<String, String>> = _resolved.asStateFlow()
@@ -65,6 +72,24 @@ class ArtworkRepository @Inject constructor(
     private val savesSinceTrim = AtomicInteger(0)
 
     init {
+        scope.launch {
+            // Re-apply pinned covers after a cache trim/restart. The preference
+            // itself lives in TrackOverridesRepository, so it must win over any
+            // stale provider cache entry.
+            runCatching {
+                trackOverridesRepository.overrides.collect { overrides ->
+                    overrides.values.forEach { override ->
+                        val url = override.preferredArtworkUrl?.takeIf { it.isNotBlank() } ?: return@forEach
+                        if (override.title.isBlank() || override.artist.isBlank()) return@forEach
+                        val key = ArtworkNormalizer.cacheKey(override.title, override.artist)
+                        val cached = runCatching { cacheDao.get(key) }.getOrNull()
+                        if (cached?.provider != "user" || cached.url != url) {
+                            save(key, "user", url)
+                        }
+                    }
+                }
+            }
+        }
         scope.launch {
             try {
                 val now = System.currentTimeMillis()
@@ -537,12 +562,57 @@ class ArtworkRepository @Inject constructor(
         }
     }
 
+    /** Pins [url] as this track's cover. Passing null clears the pin. */
+    suspend fun setPreferred(name: String, artist: String, url: String?) = withContext(Dispatchers.IO) {
+        if (name.isBlank() || artist.isBlank()) return@withContext
+        val key = ArtworkNormalizer.cacheKey(name, artist)
+        if (url.isNullOrBlank()) {
+            runCatching { cacheDao.deleteByKey(key) }
+            _resolved.update { it - key }
+        } else {
+            save(key, "user", url)
+        }
+    }
+
+    /**
+     * Every distinct cover the providers return for this recording. The
+     * per-song dialog lets the listener pin one instead of letting a slower
+     * provider replace the cover mid-playback.
+     */
+    suspend fun artworkCandidates(name: String, artist: String): List<ArtworkCandidate> = withContext(Dispatchers.IO) {
+        if (name.isBlank()) return@withContext emptyList()
+        val key = ArtworkNormalizer.cacheKey(name, artist)
+        val out = LinkedHashMap<String, ArtworkCandidate>()
+        fun add(provider: String, url: String?) {
+            val clean = url?.takeIf { it.isNotBlank() } ?: return
+            if (!ArtworkNormalizer.isRealImage(clean)) return
+            if (out.values.any { it.url == clean }) return
+            out[clean] = ArtworkCandidate(provider, clean)
+        }
+        add("Current", _resolved.value[key] ?: runCatching { cacheDao.get(key)?.url }.getOrNull())
+        val (qName, qArtist) = ArtworkNormalizer.searchTerms(name, artist)
+        coroutineScope {
+            val jobs = listOf(
+                "Apple Music" to async { safeFetch("Apple Music (choice)", qName, qArtist) { itunes.fetchArtworkUrl(qName, qArtist) } },
+                "Tidal" to async { safeFetch("Tidal (choice)", qName, qArtist) { fetchTidal(qName, qArtist) } },
+                "Deezer" to async { safeFetch("Deezer (choice)", qName, qArtist) { fetchDeezer(qName, qArtist) } },
+                "Spotify" to async { safeFetch("Spotify (choice)", name, artist) { fetchSpotify(name, artist) } },
+                "YouTube Music" to async { safeFetch("YouTube Music (choice)", qName, qArtist) { fetchYouTubeMusic(qName, qArtist) } },
+                "Last.fm" to async { safeFetch("Last.fm (choice)", qName, qArtist) { lastFm.fetchArtworkUrl(qName, qArtist) } },
+            )
+            jobs.forEach { (provider, job) -> add(provider, job.await()) }
+        }
+        out.values.toList()
+    }
+
     /** Port of the "Refresh Cover Art" menu action: bypasses the memory +
      *  disk cache entirely and re-fetches from network, with a 30s per-
      *  track cooldown to prevent hammering both providers on repeat taps. */
     suspend fun forceRefresh(name: String, artist: String) {
         if (ArtworkNormalizer.isNonTrackArtist(artist)) return
         val key = ArtworkNormalizer.cacheKey(name, artist)
+        // A cover the listener explicitly chose is never replaced by a refresh.
+        if (runCatching { cacheDao.get(key)?.provider }.getOrNull() == "user") return
         val now = System.currentTimeMillis()
         val allowed = forceRefreshMutex.withLock {
             val last = lastForceRefresh[key] ?: 0L

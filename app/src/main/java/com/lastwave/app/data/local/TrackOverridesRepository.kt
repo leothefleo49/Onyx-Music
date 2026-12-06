@@ -37,12 +37,14 @@ data class TrackOverride(
     val canvasDisabled: Boolean = false,
     val animationsDisabled: Boolean = false,
     val defaultPlayMode: DefaultPlayerMode = DefaultPlayerMode.FOLLOW_GLOBAL,
+    val preferredArtworkUrl: String? = null,
 ) {
     val isActive: Boolean
         get() = videoDisabled ||
             canvasDisabled ||
             animationsDisabled ||
-            defaultPlayMode != DefaultPlayerMode.FOLLOW_GLOBAL
+            defaultPlayMode != DefaultPlayerMode.FOLLOW_GLOBAL ||
+            !preferredArtworkUrl.isNullOrBlank()
 }
 
 /** Whole-album overrides applied to every track belonging to the album. */

@@ -9,7 +9,9 @@ import com.lastwave.app.data.generate.isLocalAudioPath
 import com.lastwave.app.data.search.SearchHistoryRepository
 import com.lastwave.app.data.search.SearchRepository
 import com.lastwave.app.data.search.SearchResultItem
+import com.lastwave.app.data.search.SearchResultType
 import com.lastwave.app.data.search.SearchTab
+import com.lastwave.app.data.search.effectiveTab
 import com.lastwave.app.playback.MediaType
 import com.lastwave.app.playback.MusicPlayer
 import com.lastwave.app.playback.PlayableTrack
@@ -29,7 +31,7 @@ enum class SearchStatus { IDLE, LOADING, EMPTY, RESULTS }
 @Immutable
 data class SearchUiState(
     val query: String = "",
-    val tab: SearchTab = SearchTab.TRACKS,
+    val tab: SearchTab = SearchTab.ALL,
     val status: SearchStatus = SearchStatus.IDLE,
     val results: List<SearchResultItem> = emptyList(),
     val suggestions: List<String> = emptyList(),
@@ -99,9 +101,10 @@ class SearchViewModel @Inject constructor(
             }
         }
 
-        // Full search results debounce (350ms)
+        // Full search results debounce: short enough that results feel live
+        // while the compact autocomplete strip is still visible.
         debounceJob = viewModelScope.launch {
-            delay(350)
+            delay(180)
             triggerSearch(query, saveToHistory = false)
         }
     }
@@ -167,7 +170,7 @@ class SearchViewModel @Inject constructor(
 
     fun playResult(item: SearchResultItem) {
         searchQueueJob?.cancel()
-        val tab = _uiState.value.tab
+        val tab = item.effectiveTab(_uiState.value.tab)
         when (tab) {
             SearchTab.TRACKS -> {
                 val selected = item.toPlayableTrack()
@@ -232,6 +235,7 @@ class SearchViewModel @Inject constructor(
                 musicPlayer.playPodcastQueue(listOf(selected), startIndex = 0, sourceLabel = "Search")
             }
             SearchTab.PLAYLISTS, SearchTab.USERS -> Unit
+            SearchTab.ALL -> Unit
         }
     }
 
@@ -251,11 +255,18 @@ class SearchViewModel @Inject constructor(
                 it.copy(
                     status = if (results.isEmpty()) SearchStatus.EMPTY else SearchStatus.RESULTS,
                     results = results,
-                    songSuggestions = if (tab == SearchTab.TRACKS) results.take(5) else emptyList(),
+                    songSuggestions = if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
+                        results.filter { item -> item.resultType == null || item.resultType == SearchResultType.TRACK }.take(2)
+                    } else {
+                        emptyList()
+                    },
                 )
             }
-            if (tab == SearchTab.TRACKS) {
-                musicPlayer.warmLikelyPlays(results.map { it.toPlayableTrack() })
+            if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
+                musicPlayer.warmLikelyPlays(
+                    results.filter { item -> item.resultType == null || item.resultType == SearchResultType.TRACK }
+                        .map { it.toPlayableTrack() },
+                )
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -285,14 +296,23 @@ class SearchViewModel @Inject constructor(
 /** Taps, menus and warm-ups keep the same recording rather than resolving its title again. */
 internal fun SearchResultItem.toPlayableTrack(podcast: Boolean = false): PlayableTrack {
     val isLocal = isLocalAudioPath(url)
+    val directRemote = streamUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
     return PlayableTrack(
         title = name,
         artist = artist.orEmpty().ifBlank { if (podcast) "Podcast" else "" },
         album = if (podcast) null else subtitle,
         artworkUrl = artworkUrl,
         videoId = videoId,
-        playbackUrl = if (isLocal) url else null,
-        playbackMimeType = if (isLocal) LocalAudioFormats.mimeFor(url) else null,
+        playbackUrl = when {
+            isLocal -> url
+            directRemote != null -> directRemote
+            else -> null
+        },
+        playbackMimeType = when {
+            isLocal -> LocalAudioFormats.mimeFor(url)
+            directRemote != null -> "audio/mpeg"
+            else -> null
+        },
         durationMs = durationMs,
         trackNumber = trackNumber,
         mediaType = if (podcast) MediaType.PODCAST_EPISODE else MediaType.SONG,

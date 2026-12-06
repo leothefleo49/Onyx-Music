@@ -541,12 +541,27 @@ class SpotifyTrackMatcher @Inject constructor(
             return persistLocalOnly(trackKey, track, isrc, 0f, "No Spotify catalog match found", nowMs)
         }
 
+        val exactMatch = candidates.firstOrNull { candidate ->
+            val cand = SpotifyTrackNormalizer.normalizeQuery(
+                rawTitle = candidate.title,
+                rawArtist = candidate.artists.joinToString(", "),
+            )
+            val titleExact = cand.normalizedTitle == normalized.normalizedTitle &&
+                normalized.normalizedTitle.isNotBlank()
+            val artistExact = cand.allArtists.any { candArtist ->
+                val nc = SpotifyTrackNormalizer.normalizeComparable(candArtist)
+                nc.isNotBlank() && normalized.allArtists.any {
+                    SpotifyTrackNormalizer.normalizeComparable(it) == nc
+                }
+            }
+            titleExact && artistExact
+        }
         val scored = candidates.map { candidate ->
             candidate to SpotifyTrackNormalizer.scoreCandidate(normalized, track.durationMs, candidate)
         }.maxByOrNull { it.second }
 
-        val bestCandidate = scored?.first
-        val bestScore = scored?.second ?: 0f
+        val bestCandidate = exactMatch ?: scored?.first
+        val bestScore = if (exactMatch != null) 1f else scored?.second ?: 0f
 
         return if (bestCandidate != null && bestScore >= minConfidence) {
             val entity = SpotifyTrackMatchEntity(
@@ -726,7 +741,18 @@ class HttpSpotifyCatalogClient @Inject constructor(
 
         // Broad query fallback handles punctuation/script differences.
         val broadQuery = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ")
-        executeSearch(token, broadQuery, limit = 5)
+        val broad = executeSearch(token, broadQuery, limit = 5)
+        if (broad.isNotEmpty()) return@withContext broad
+
+        // Title-only: the uploader/artist credit can differ from Spotify's
+        // (e.g. "Elevation Residents" on an official YouTube upload while
+        // Spotify lists a slightly different artist credit). Match on the
+        // exact song title and let the scorer verify the artist.
+        if (cleanArtist.isNotBlank() && cleanTitle.isNotBlank()) {
+            val titleOnly = executeSearch(token, cleanTitle, limit = 10)
+            if (titleOnly.isNotEmpty()) return@withContext titleOnly
+        }
+        emptyList()
     }
 
     override suspend fun fetchTrackById(trackId: String): SpotifyCatalogCandidate? =

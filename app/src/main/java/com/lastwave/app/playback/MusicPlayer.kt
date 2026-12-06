@@ -7988,6 +7988,28 @@ class MusicPlayer @Inject constructor(
         miscSnapshot: MiscSettings,
         requestedQuality: Int,
     ): ResolvedStream = coroutineScope {
+        // Audius and similar providers hand the player a complete remote
+        // audio file. Play it directly instead of trying to rematch it to
+        // YouTube (which has no identity for this track).
+        track.playbackUrl?.takeIf {
+            (it.startsWith("http://") || it.startsWith("https://")) &&
+                requestedQuality != LosslessMusicApi.QUALITY_DATA_SAVER
+        }?.let { directUrl ->
+            val mime = track.playbackMimeType
+                ?.takeIf { it.startsWith("audio/", ignoreCase = true) }
+                ?: "audio/mpeg"
+            return@coroutineScope ResolvedStream(
+                url = directUrl,
+                mimeType = mime,
+                bitrateKbps = if (mime.contains("mpeg", ignoreCase = true)) 320 else null,
+                audioCodec = if (mime.contains("mpeg", ignoreCase = true)) "MP3" else null,
+                cacheKey = "remote:$directUrl",
+                isLossless = false,
+                samplingRateKHz = 44.1,
+                durationMs = track.durationMs,
+                expiresAtEpochMs = System.currentTimeMillis() + 2 * 60 * 60 * 1000L,
+            )
+        }
         if (allowLocalDownloads) {
             resolveLocalDownloadedAudioStream(track, deepScan = false)?.let { return@coroutineScope it }
         }
@@ -12237,7 +12259,10 @@ internal fun com.lastwave.app.playback.resolve.StreamCache.toPlayerStream(): Mus
 }
 
 internal fun PlayableTrack.mediaIdKey(): String = when {
-    !playbackUrl.isNullOrBlank() -> "local:${playbackUrl}"
+    !playbackUrl.isNullOrBlank() -> {
+        val url = playbackUrl
+        if (url.startsWith("http://") || url.startsWith("https://")) "remote:$url" else "local:$url"
+    }
     !videoId.isNullOrBlank() -> videoId
     else -> "query:${artist.lowercase()}|${title.lowercase()}"
 }

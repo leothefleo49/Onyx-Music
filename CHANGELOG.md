@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.6.0] - 2026-12-06
+
+### Search is now results-first and personalised
+* **No default filter** (`SearchScreen`, `SearchRepository`, `SearchViewModel`): search opens on **All** and returns songs, local matches, artists, albums and playlists together. Choosing a filter still narrows the list exactly as before.
+* **Suggestions no longer take over the page** (`SearchScreen`): at most three compact suggestions sit above live results. Results start after a much shorter 180 ms debounce and stay visible while typing.
+* **Spotify-style ranking** (`SearchRepository`): exact title/artist hits stay on top, while songs by artists you actually play, recently played tracks and results matching your previous searches move up.
+* **Search field caret fix** (`SearchScreen`): focusing a long query places the caret at the end so backspacing is immediate; once focused, tapping or dragging still moves to any earlier position.
+
+### Stable artwork with a per-song pin
+* **Pinned artwork** (`TrackOverrideDialog`, `TrackOverridesRepository`, `ArtworkRepository`): per-song settings now show alternate covers from Apple Music, Tidal, Deezer, Spotify, YouTube Music and Last.fm. Choose one and Onyx keeps it instead of letting a later provider response switch the cover.
+* **Provider pin is persistent** (`ArtworkRepository`, `ArtworkCacheDao`): the chosen image is stored as the user's cover, survives restarts and is never replaced by "Refresh Cover Art".
+
+### Spotify playlist adds find the right track
+* **ANYWHERE fixed** (`SpotifyTrackMatcher`, `SpotifyPlaylistWriter`): exact title+artist matches now win even when the YouTube duration is wrong, title-only search is used when artist credits differ, and Spotify's own web-player Pathfinder search is the final fallback before reporting "couldn't match".
+
+### Faster Library and Stats
+* **Instant Library snapshots** (`PlaylistViewModel`): returning to the Library paints the last reconciled list immediately while Room and the live services refresh quietly behind it.
+* **Stats first paint no longer waits for the network** (`ListeningStatsViewModel`): local play history renders first; taste tags and download fallbacks load afterward without blocking the screen.
+
+### Quick access and new audio sources
+* **One Liked Songs tile** (`FeedRepository`): Quick access no longer shows a separate "Liked on YT" collection; YouTube likes are already merged into Liked Songs.
+* **Audius source** (`AudiusApi`, `SearchRepository`, `MusicPlayer`, `TrackDownloadManager`): Audius results appear in search with direct 320 kbps MP3 streams. Tracks with no YouTube match can now download from Audius, and direct remote streams play without being forcibly rematched to YouTube.
+
+### Verification
+* Added `SearchResultTypeTest` and ANYWHERE/Elevation Residents coverage to `SpotifyTrackMatcherTest`.
+
 ## [1.5.9] - 2026-12-06
 
 ### Playback starts where you tapped, every time

@@ -2,6 +2,7 @@ package com.lastwave.app.data.spotify
 
 import android.net.Uri
 import android.util.Log
+import com.lastwave.app.data.canvas.SpotifyCanvas
 import com.lastwave.app.data.playlist.PlaylistRecencyStore
 import com.lastwave.app.data.playlist.SpotifyPlaylistImporter
 import com.lastwave.app.data.spotify.mirror.SpotifyMatchResult
@@ -42,6 +43,7 @@ class SpotifyPlaylistWriter @Inject constructor(
     okHttpClient: OkHttpClient,
     private val spotifyAuthRepository: SpotifyAuthRepository,
     private val spotifyTrackMatcher: SpotifyTrackMatcher,
+    private val spotifyCanvas: SpotifyCanvas,
     private val spotifyPlaylistImporter: SpotifyPlaylistImporter,
     private val playlistRecencyStore: PlaylistRecencyStore,
 ) {
@@ -78,6 +80,7 @@ class SpotifyPlaylistWriter @Inject constructor(
         val clientToken = spotifyAuthRepository.getClientToken()
 
         val trackUri = resolveSpotifyTrackUri(track, forceRefresh = true)
+            ?: resolveSpotifyTrackUriViaWebPlayer(track, token, clientToken)
             ?: return@withContext AddResult(false, errorMessage = "Couldn't match '${track.title}' on Spotify")
 
         val playlistUri = "spotify:playlist:$cleanPlaylistId"
@@ -117,7 +120,7 @@ class SpotifyPlaylistWriter @Inject constructor(
     suspend fun resolveSpotifyTrackUri(track: PlayableTrack, forceRefresh: Boolean = false): String? = withContext(Dispatchers.IO) {
         SpotifyTrackNormalizer.extractSpotifyUri(track)?.let { return@withContext it }
         try {
-            when (val match = spotifyTrackMatcher.resolveTrack(track, forceRefresh = forceRefresh, minConfidence = 0.55f)) {
+            when (val match = spotifyTrackMatcher.resolveTrack(track, forceRefresh = forceRefresh, minConfidence = 0.50f)) {
                 is SpotifyMatchResult.Matched -> {
                     SpotifyTrackNormalizer.extractSpotifyUri(match.entity.spotifyUri)
                 }
@@ -129,6 +132,31 @@ class SpotifyPlaylistWriter @Inject constructor(
             Log.w(TAG, "Failed resolving Spotify URI for '${track.title}': ${e.message}")
             null
         }
+    }
+
+    /**
+     * Spotify's Web API catalog search is region/token sensitive and can miss
+     * a track that the signed-in web player still finds. Try the player's own
+     * Pathfinder search as a second resolver before reporting "couldn't match".
+     */
+    private suspend fun resolveSpotifyTrackUriViaWebPlayer(
+        track: PlayableTrack,
+        personalToken: String,
+        clientToken: String?,
+    ): String? = withContext(Dispatchers.IO) {
+        if (clientToken.isNullOrBlank()) return@withContext null
+        val match = runCatching {
+            spotifyCanvas.searchTrack(
+                personalToken = personalToken,
+                clientToken = clientToken,
+                title = track.title,
+                artist = track.artist,
+                durationMs = track.durationMs,
+            )
+        }.getOrNull() ?: return@withContext null
+        val uri = match.uri?.takeIf { it.startsWith("spotify:track:") }
+            ?: match.resolvedId?.takeIf { it.isNotBlank() }?.let { "spotify:track:$it" }
+        uri
     }
 
     /**

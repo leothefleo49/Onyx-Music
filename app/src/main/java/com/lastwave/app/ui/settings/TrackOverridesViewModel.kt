@@ -2,6 +2,8 @@ package com.lastwave.app.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lastwave.app.data.artwork.ArtworkCandidate
+import com.lastwave.app.data.artwork.ArtworkRepository
 import com.lastwave.app.data.local.AlbumOverride
 import com.lastwave.app.data.local.DefaultPlayerMode
 import com.lastwave.app.data.local.TrackOverride
@@ -27,11 +29,14 @@ data class TrackOverridesUiState(
 @HiltViewModel
 class TrackOverridesViewModel @Inject constructor(
     private val repository: TrackOverridesRepository,
+    private val artworkRepository: ArtworkRepository,
 ) : ViewModel() {
 
     private val query = MutableStateFlow("")
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast.asStateFlow()
+    private val _artworkCandidates = MutableStateFlow<List<ArtworkCandidate>>(emptyList())
+    val artworkCandidates: StateFlow<List<ArtworkCandidate>> = _artworkCandidates.asStateFlow()
 
     val state: StateFlow<TrackOverridesUiState> = combine(
         repository.overrides,
@@ -73,14 +78,35 @@ class TrackOverridesViewModel @Inject constructor(
 
     fun save(override: TrackOverride) {
         viewModelScope.launch {
+            val previous = state.value.all.firstOrNull { it.id == override.id }
             repository.setOverride(override)
+            if (!override.preferredArtworkUrl.isNullOrBlank()) {
+                artworkRepository.setPreferred(override.title, override.artist, override.preferredArtworkUrl)
+            } else if (!previous?.preferredArtworkUrl.isNullOrBlank()) {
+                artworkRepository.setPreferred(override.title, override.artist, null)
+            }
             _toast.value = if (override.isActive) "Saved for \"${override.title}\"" else "Reset to defaults"
         }
     }
 
+    fun loadArtworkCandidates(title: String, artist: String) {
+        if (title.isBlank() || artist.isBlank()) return
+        viewModelScope.launch {
+            _artworkCandidates.value = artworkRepository.artworkCandidates(title, artist)
+        }
+    }
+
+    fun clearArtworkCandidates() {
+        _artworkCandidates.value = emptyList()
+    }
+
     fun remove(id: String) {
         viewModelScope.launch {
+            val existing = state.value.all.firstOrNull { it.id == id }
             repository.removeOverride(id)
+            if (existing != null && !existing.preferredArtworkUrl.isNullOrBlank()) {
+                artworkRepository.setPreferred(existing.title, existing.artist, null)
+            }
             _toast.value = "Override removed"
         }
     }
@@ -109,6 +135,7 @@ class TrackOverridesViewModel @Inject constructor(
             if (override.videoDisabled) add("video off")
             if (override.canvasDisabled) add("canvas off")
             if (override.animationsDisabled) add("reduced motion")
+            if (!override.preferredArtworkUrl.isNullOrBlank()) add("custom cover")
         }.joinToString(", ").ifBlank { "defaults" }
 
         fun albumSettingLabel(override: AlbumOverride): String = buildList {
