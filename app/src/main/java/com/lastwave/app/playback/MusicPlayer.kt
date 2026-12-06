@@ -6573,8 +6573,10 @@ class MusicPlayer @Inject constructor(
             return
         }
 
-        effectiveDuration(player.duration, player, _state.value.durationMs)
-        val trueDurMs = player.duration
+        // Use the metadata fallback, not raw player.duration: right after a
+        // transition ExoPlayer often has no duration yet, and treating that as
+        // "ended" advanced to the queue's next track after half a second.
+        val trueDurMs = effectiveDuration(player.duration, player, _state.value.durationMs)
         val pos = runCatching { player.currentPosition }.getOrDefault(0L)
 
         // If the current track is near the start (just transitioned / resolving),
