@@ -502,8 +502,9 @@ class SearchRepository @Inject constructor(
      */
     private suspend fun personalize(items: List<SearchResultItem>, query: String): List<SearchResultItem> {
         if (items.size < 2) return items
-        val stats = runCatching { songPlayStatsDao.recentlyPlayed(120) }.getOrDefault(emptyList())
-        val history = searchHistoryRepository.history.value.take(12)
+        val snapshot = personalizationSnapshot()
+        val stats = snapshot.first
+        val history = snapshot.second
         if (stats.isEmpty() && history.isEmpty()) return items
 
         val statByKey = stats.associateBy { "${it.title.trim().lowercase()}|${it.artist.trim().lowercase()}" }
@@ -547,6 +548,23 @@ class SearchRepository @Inject constructor(
             }
             .sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
             .map { items[it.second] }
+    }
+
+    private data class CachedPersonalization(
+        val atMs: Long,
+        val stats: List<com.lastwave.app.data.local.db.SongPlayStatsEntity>,
+        val history: List<String>,
+    )
+
+    @Volatile private var personalizationCache: CachedPersonalization? = null
+
+    private suspend fun personalizationSnapshot(): Pair<List<com.lastwave.app.data.local.db.SongPlayStatsEntity>, List<String>> {
+        val now = System.currentTimeMillis()
+        personalizationCache?.takeIf { now - it.atMs < 10_000L }?.let { return it.stats to it.history }
+        val stats = runCatching { songPlayStatsDao.recentlyPlayed(120) }.getOrDefault(emptyList())
+        val history = searchHistoryRepository.history.value.take(12)
+        personalizationCache = CachedPersonalization(now, stats, history)
+        return stats to history
     }
 
     private suspend fun searchLocal(query: String): List<SearchResultItem> {
