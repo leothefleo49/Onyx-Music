@@ -120,7 +120,7 @@ class SpotifyPlaylistWriter @Inject constructor(
     suspend fun resolveSpotifyTrackUri(track: PlayableTrack, forceRefresh: Boolean = false): String? = withContext(Dispatchers.IO) {
         SpotifyTrackNormalizer.extractSpotifyUri(track)?.let { return@withContext it }
         try {
-            when (val match = spotifyTrackMatcher.resolveTrack(track, forceRefresh = forceRefresh, minConfidence = 0.50f)) {
+            when (val match = spotifyTrackMatcher.resolveTrack(track, forceRefresh = forceRefresh, minConfidence = 0.55f)) {
                 is SpotifyMatchResult.Matched -> {
                     SpotifyTrackNormalizer.extractSpotifyUri(match.entity.spotifyUri)
                 }
