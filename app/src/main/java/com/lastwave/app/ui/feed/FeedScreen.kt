@@ -1106,11 +1106,11 @@ fun FeedScreen(
                                             )
                                             FeedMediaRow(
                                                 content = {
-                                                    items(
+                                                    itemsIndexed(
                                                         previewQueues,
-                                                        key = { "pq_${it.id}" },
-                                                        contentType = { "preview_queue" },
-                                                    ) { pq ->
+                                                        key = { index, pq -> "pq_${pq.id}_$index" },
+                                                        contentType = { _, _ -> "preview_queue" },
+                                                    ) { _, pq ->
                                                         FeedMediaCard(
                                                             title = pq.title,
                                                             subtitle = "${pq.tracks.size} songs",

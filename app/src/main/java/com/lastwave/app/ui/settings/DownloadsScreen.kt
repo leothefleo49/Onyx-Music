@@ -154,6 +154,8 @@ fun DownloadsScreen(
     val primaryArtistOnly by viewModel.primaryArtistOnly.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val activeDownloads = activeDownloadsMap.values.filter { !it.isFinished && it.error == null }
+    val failedDownloads = activeDownloadsMap.values.filter { it.error != null }
+        .sortedBy { it.title.lowercase() }
 
     val haptic = LocalHapticFeedback.current
     val musicPlayer = LocalMusicPlayer.current
@@ -554,6 +556,7 @@ fun DownloadsScreen(
                                 DownloadedSongsList(
                                     tracks = filteredTracks,
                                     activeDownloads = activeDownloads,
+                                    failedDownloads = failedDownloads,
                                     playbackState = playbackState,
                                     totalSizeText = totalSizeText,
                                     downloadFolder = downloadFolder,
@@ -567,6 +570,8 @@ fun DownloadsScreen(
                                     onSelectAlbum = { alb, art -> navigateTo(DownloadSubView.AlbumDetail(alb, art)) },
                                     onDeleteTrack = { trackToDelete = it },
                                     onCancelDownload = { viewModel.cancelDownload(it) },
+                                    onRetryDownload = { viewModel.retryDownload(it) },
+                                    onDismissFailedDownload = { viewModel.dismissFailedDownload(it) },
                                     onOpenFileManager = { viewModel.openInFileManager() },
                                     onChangeFolder = { showFolderDialog = true },
                                 )

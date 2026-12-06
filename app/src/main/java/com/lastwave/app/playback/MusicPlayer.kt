@@ -432,6 +432,8 @@ class MusicPlayer @Inject constructor(
      */
     private var lastAutoAdvanceKey: String? = null
     private var lastAutoAdvanceAtMs = 0L
+    /** Debounces re-seeks after the exclusive (MMAP) output was stolen. */
+    private var lastInternalDirectReanchorAtMs = 0L
     /**
      * Rendering watchdog (silent-advance safety net): ExoPlayer position at
      * the last ticker sample, buffer at the last sample, and when the
@@ -2127,6 +2129,9 @@ class MusicPlayer @Inject constructor(
                     // Both decks: after an overlap swap the standby is the one
                     // playing. applyDacRoutingFor lets only the live deck claim it.
                     internalDirect = internalDirectOutput,
+                    onInternalDirectLost = { positionUs ->
+                        onMain { reanchorAfterInternalDirectLoss(positionUs) }
+                    },
                     loudness = LoudnessStage(loudnessPrefs.settings, loudnessAlbumKey),
                 ).also { createdSink ->
                     createdSink.hapticsAnalyzer = musicHapticsController.createAnalyzer().also(hapticTaps::add)
@@ -3548,32 +3553,31 @@ class MusicPlayer @Inject constructor(
         }
         playRequest = applicationScope.launch(Dispatchers.IO) {
             try {
-                val resolved = if (selectedTrack.playbackUrl == null) {
-                    resolveTrackAudioStreamWithRetry(
-                        track = selectedTrack,
-                        videoId = selectedTrack.videoId,
-                        allowLossless = selectedTrack.mediaIdKey() !in losslessBypassMediaIds,
-                    )
-                } else {
-                    null
-                }
+                // Always resolve through the local-first path, even when the
+                // track arrived from Downloads with a playbackUrl. A stale
+                // MediaStore URI used to be handed straight to ExoPlayer, fail
+                // a few seconds later, and then fall back to YouTube — the
+                // "downloaded song isn't instant" bug. Resolving here checks
+                // the file/row off-main and falls back before the player opens.
+                val resolved = resolveTrackAudioStreamWithRetry(
+                    track = selectedTrack,
+                    videoId = selectedTrack.videoId,
+                    allowLossless = selectedTrack.mediaIdKey() !in losslessBypassMediaIds,
+                )
                 currentCoroutineContext().ensureActive()
                 if (generation != playRequestGeneration.get()) return@launch
                 withContext(Dispatchers.Main.immediate) {
                     if (generation != playRequestGeneration.get()) return@withContext
                     val isShuffle = startShuffled
-                    resolved?.let {
-                        registerPreparedStream(it)
-                        stagePendingQuality(selectedTrack.mediaIdKey(), it)
-                        publishResolvedQuality(it, expectedMediaId = selectedTrack.mediaIdKey())
-                        applyDacRoutingFor(dacRateFor(it))
-                        logStreamEvent("player-prepare", it, retry = 0)
-                        cacheCurrentTrackStream(it)
+                    if (resolved != null) {
+                        registerPreparedStream(resolved)
+                        stagePendingQuality(selectedTrack.mediaIdKey(), resolved)
+                        publishResolvedQuality(resolved, expectedMediaId = selectedTrack.mediaIdKey())
+                        applyDacRoutingFor(dacRateFor(resolved))
+                        logStreamEvent("player-prepare", resolved, retry = 0)
+                        cacheCurrentTrackStream(resolved)
                     }
-                    if (selectedTrack.playbackUrl != null) {
-                        applicationScope.launch(Dispatchers.IO) { publishLocalTrackQuality(selectedTrack) }
-                    }
-                    val learnedVideoId = resolved?.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
+                    val learnedVideoId = resolved.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
                     val playbackTrack = if (learnedVideoId != null &&
                         (selectedTrack.videoId.isNullOrBlank() || selectedTrack.videoId == resolved.rematchedFromVideoId)
                     ) {
@@ -6530,6 +6534,42 @@ class MusicPlayer @Inject constructor(
 
 
     /**
+     * The exclusive (MMAP) output was stolen mid-song. The sink has already
+     * rebuilt the normal mixer path, but ExoPlayer's audio clock can still be
+     * anchored at that sink's new/zero origin. That shows up as a counter that
+     * jumps back and, once the queue reaches each tail, an advance a few
+     * seconds before the real end. Seeking to the last rendered media time
+     * re-anchors the AudioTrack clock and keeps the remaining tail intact.
+     */
+    @MainThread
+    internal fun reanchorAfterInternalDirectLoss(positionUs: Long) {
+        if (isCasting || !playerDelegate.isInitialized()) return
+        if (positionUs == androidx.media3.exoplayer.audio.AudioSink.CURRENT_POSITION_NOT_SET) return
+        val targetMs = (positionUs / 1_000L).coerceAtLeast(0L)
+        if (targetMs < 2_000L) return
+        val index = player.currentMediaItemIndex
+        if (index == C.INDEX_UNSET || index !in 0 until player.mediaItemCount) return
+        if (player.getMediaItemAt(index).localConfiguration?.uri?.scheme == "lastwave") return
+        val liveMs = runCatching { player.currentPosition }.getOrDefault(0L)
+        if (kotlin.math.abs(liveMs - targetMs) < 1_500L) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastInternalDirectReanchorAtMs < 2_000L) return
+        lastInternalDirectReanchorAtMs = now
+        android.util.Log.i(
+            "MusicPlayer",
+            "Re-anchoring playback after exclusive output loss at ${targetMs}ms (was ${liveMs}ms)",
+        )
+        lastSeekTargetMs = targetMs
+        lastSeekAtElapsedMs = now
+        runCatching {
+            player.seekTo(index, targetMs)
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
+            if (player.playWhenReady) player.play()
+        }
+        resetRenderWatchdog()
+    }
+
+    /**
      * Natural-end auto-advance safety net. Called from
      * [Player.Listener.onPlaybackStateChanged] when ExoPlayer parks in
      * STATE_ENDED, and from the progress ticker when playback stalls at the
@@ -6576,7 +6616,16 @@ class MusicPlayer @Inject constructor(
         // Use the metadata fallback, not raw player.duration: right after a
         // transition ExoPlayer often has no duration yet, and treating that as
         // "ended" advanced to the queue's next track after half a second.
-        val trueDurMs = effectiveDuration(player.duration, player, _state.value.durationMs)
+        val playerDurMs = effectiveDuration(player.duration, player, _state.value.durationMs)
+        val metadataDurMs = listOfNotNull(
+            currentMediaItem?.toPlayableTrack()?.durationMs?.takeIf { it > 0L },
+            _state.value.current?.durationMs?.takeIf { it > 0L },
+            _state.value.current?.let { findKnownDuration(it) }?.takeIf { it > 0L },
+        ).maxOrNull() ?: 0L
+        // A truncated stream can report its own (short) container duration, so
+        // the player duration alone misses a tail that was cut. Trust the
+        // longer catalog/metadata duration as the expected end.
+        val trueDurMs = maxOf(playerDurMs, metadataDurMs)
         val pos = runCatching { player.currentPosition }.getOrDefault(0L)
 
         // If the current track is near the start (just transitioned / resolving),
@@ -6586,21 +6635,29 @@ class MusicPlayer @Inject constructor(
         val hasKnownDuration = trueDurMs > 0L
         val nearEnd = hasKnownDuration && pos >= trueDurMs - END_OF_TRACK_STALL_THRESHOLD_MS
         // ExoPlayer can report ENDED when a stream is cut short (network/range
-        // truncation). A known duration with the playhead far from it is a
-        // premature end, not a finished song: re-resolve the same track once
-        // instead of jumping to the next one.
-        if (player.playbackState == Player.STATE_ENDED && hasKnownDuration && !nearEnd && mediaId != null) {
+        // truncation) or when a stolen exclusive output shifted the audio
+        // clock. A known duration with the playhead short of it is a
+        // premature end, not a finished song: replay the tail from a fresh
+        // stream instead of jumping to the next one. A local file is skipped
+        // on the retry: if the file itself is short, streaming can still
+        // deliver the missing tail.
+        val premature = player.playbackState == Player.STATE_ENDED &&
+            hasKnownDuration &&
+            pos < trueDurMs - PREMATURE_END_TOLERANCE_MS
+        if (premature && mediaId != null) {
             val prematureKey = "$mediaId|$currentIndex"
             val attempts = (prematureEndRecoveries[prematureKey] ?: 0) + 1
-            if (attempts <= 1) {
+            if (attempts <= MAX_PREMATURE_END_RECOVERIES) {
                 prematureEndRecoveries[prematureKey] = attempts
                 android.util.Log.w(
                     "MusicPlayer",
-                    "Premature ENDED for '${_state.value.current?.title}' at ${pos}ms of ${trueDurMs}ms; re-resolving same track",
+                    "Premature ENDED for '${_state.value.current?.title}' at ${pos}ms of " +
+                        "${trueDurMs}ms (player=${playerDurMs}ms metadata=${metadataDurMs}ms, " +
+                        "attempt $attempts); replaying the tail",
                 )
                 com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
                     action = "premature_end",
-                    detail = "pos=${pos}ms dur=${trueDurMs}ms",
+                    detail = "pos=${pos}ms dur=${trueDurMs}ms player=${playerDurMs}ms metadata=${metadataDurMs}ms",
                     result = "resolving_same_track",
                 )
                 resetRenderWatchdog()
@@ -6608,6 +6665,7 @@ class MusicPlayer @Inject constructor(
                     index = currentIndex,
                     startPositionMs = pos.coerceAtLeast(0L),
                     forceReResolve = true,
+                    allowLocalDownloads = currentUriScheme != "file" && currentUriScheme != "content",
                 )
                 return
             }
@@ -7420,7 +7478,8 @@ class MusicPlayer @Inject constructor(
         )?.let { return it }
 
         val pathLower = (uri.path ?: targetUrl).lowercase()
-        val hasFastMetadata = !badge.isNullOrBlank() && knownDurationMs != null && knownDurationMs > 0L
+        val hasFastMetadata = knownDurationMs != null && knownDurationMs > 0L &&
+            (!badge.isNullOrBlank() || !fallbackMime.isNullOrBlank())
         val fastMime = fallbackMime?.takeIf(String::isNotBlank)
             ?: com.lastwave.app.data.generate.LocalAudioFormats.mimeFor(pathLower)
         val initialInspection = if (hasFastMetadata) {
@@ -7536,6 +7595,40 @@ class MusicPlayer @Inject constructor(
         )
     }
 
+    private fun localCandidateSizeBytes(targetUrl: String): Long? = runCatching {
+        when {
+            targetUrl.startsWith("content://") ->
+                appContext.contentResolver.openFileDescriptor(Uri.parse(targetUrl), "r")
+                    ?.use { it.statSize }
+                    ?.takeIf { it >= 0L }
+            targetUrl.startsWith("file://") ->
+                File(Uri.parse(targetUrl).path.orEmpty()).takeIf { it.isFile }?.length()
+            targetUrl.startsWith("/") ->
+                File(targetUrl).takeIf { it.isFile }?.length()
+            else -> null
+        }
+    }.getOrNull()
+
+    /** Container duration of a local audio file, or 0 when unreadable. */
+    private fun localAudioDurationMs(targetUrl: String): Long = runCatching {
+        val retriever = android.media.MediaMetadataRetriever()
+        try {
+            when {
+                targetUrl.startsWith("content://") ->
+                    retriever.setDataSource(appContext, Uri.parse(targetUrl))
+                targetUrl.startsWith("file://") ->
+                    retriever.setDataSource(Uri.parse(targetUrl).path.orEmpty())
+                else -> retriever.setDataSource(targetUrl)
+            }
+            retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L)
+                ?: 0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }.getOrDefault(0L)
+
     private suspend fun resolveLocalDownloadedAudioStream(
         track: PlayableTrack,
         deepScan: Boolean = true,
@@ -7597,6 +7690,37 @@ class MusicPlayer @Inject constructor(
             downloaded.filePath.takeIf(String::isNotBlank)?.let { if (!candidates.contains(it)) candidates.add(it) }
 
             for (candidate in candidates) {
+                // A file shorter than the row we wrote is a truncated download
+                // (interrupted copy, storage repair, external edit). Never let
+                // it play: it would stop the song seconds early and then the
+                // queue would advance. Skip to the next candidate or stream it.
+                if (downloaded.fileSizeBytes > 0L) {
+                    val actualBytes = localCandidateSizeBytes(candidate)
+                    if (actualBytes != null && actualBytes > 0L &&
+                        actualBytes < downloaded.fileSizeBytes - 64L * 1024L
+                    ) {
+                        android.util.Log.w(
+                            "MusicPlayer",
+                            "Skipping truncated download for '${downloaded.title}': " +
+                                "$actualBytes of ${downloaded.fileSizeBytes} bytes",
+                        )
+                        continue
+                    }
+                }
+                // A payload can be byte-complete and still carry a short
+                // container. Compare the real encoded duration with the row
+                // before trusting it for offline playback.
+                if (downloaded.durationMs > 5_000L) {
+                    val measuredMs = localAudioDurationMs(candidate)
+                    if (measuredMs > 0L && downloaded.durationMs - measuredMs > 2_500L) {
+                        android.util.Log.w(
+                            "MusicPlayer",
+                            "Skipping short download for '${downloaded.title}': " +
+                                "$measuredMs of ${downloaded.durationMs} ms",
+                        )
+                        continue
+                    }
+                }
                 val resolved = checkAndBuildLocalStream(
                     targetUrl = candidate,
                     displayTitle = downloaded.title,
@@ -10834,6 +10958,7 @@ class MusicPlayer @Inject constructor(
         allowLossless: Boolean,
         losslessBudget: LosslessBudget = LosslessBudget.Interactive,
         claimPlayback: Boolean = true,
+        allowLocalDownloads: Boolean = true,
     ): ResolvedStream {
         runCatching { streamResolutionWakeLock?.acquire(60_000L) }
         try {
@@ -10846,6 +10971,7 @@ class MusicPlayer @Inject constructor(
                         allowLossless = allowLossless,
                         losslessBudget = losslessBudget,
                         claimPlayback = claimPlayback,
+                        allowLocalDownloads = allowLocalDownloads,
                     )
                 } catch (error: Throwable) {
                     if (error is CancellationException &&
@@ -11760,6 +11886,10 @@ class MusicPlayer @Inject constructor(
         /** Tail window where a pinned READY+playWhenReady state counts as a
          *  missed natural advance and triggers the lossless-first watchdog. */
         const val END_OF_TRACK_STALL_THRESHOLD_MS = 750L
+    /** A tail this far short of the expected duration is a premature end. */
+    const val PREMATURE_END_TOLERANCE_MS = 1_500L
+    /** Replays of the same tail before the track is accepted as finished. */
+    const val MAX_PREMATURE_END_RECOVERIES = 2
         /** Grace before a tail-parked window (pos pinned at the duration
          *  with playWhenReady, no ENDED) is force-advanced. Well above
          *  gapless handoffs (ms) and resolve hiccups, far below "stuck

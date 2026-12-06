@@ -494,6 +494,10 @@ class InternalDirectOutput @Inject constructor(
      */
     fun write(buffer: ByteBuffer, presentationTimeUs: Long, media3Encoding: Int, channels: Int): Boolean {
         if (!buffer.hasRemaining()) return true
+        // A stolen/disconnected exclusive endpoint accepts bytes into the ring
+        // but never renders them. Report failure immediately so the sink can
+        // reconfigure the mixer path instead of silently dropping audio.
+        if (!isAlive()) return false
         val enc = encodingOf(media3Encoding) ?: return false
         track?.let { direct ->
             val anchor = if (startNeedsInit) direct.playedFrames() else 0L
@@ -525,10 +529,19 @@ class InternalDirectOutput @Inject constructor(
         return !buffer.hasRemaining()
     }
 
-    fun play() {
+    /**
+     * Starts the direct output. Returns false when the endpoint was lost
+     * (route change, stolen EXCLUSIVE stream) so the caller can fall back to
+     * the mixer path on the spot instead of waiting for the render watchdog.
+     */
+    fun play(): Boolean {
         playing = true
-        track?.play()
-        stream?.start()
+        track?.let {
+            it.play()
+            return it.isAlive()
+        }
+        val target = stream ?: return false
+        return target.start() && isAlive()
     }
 
     fun pause() {

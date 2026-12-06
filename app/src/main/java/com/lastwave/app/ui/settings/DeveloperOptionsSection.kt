@@ -85,14 +85,23 @@ internal fun DeveloperOptionsContent() {
         contract = ActivityResultContracts.CreateDocument("application/zip"),
     ) { destUri ->
         val src = lastExportedFile
-        if (destUri != null && src != null && src.exists()) {
+        if (destUri != null && src != null && src.exists() && src.length() > 0L) {
             scope.launch(Dispatchers.IO) {
+                val expected = src.length()
+                var copied = 0L
                 val ok = runCatching {
-                    context.contentResolver.openOutputStream(destUri)?.use { out ->
-                        FileInputStream(src).use { it.copyTo(out) }
-                    }
-                    true
+                    context.contentResolver.openOutputStream(destUri, "wt")?.use { out ->
+                        FileInputStream(src).use { input ->
+                            copied = input.copyTo(out)
+                        }
+                    } ?: return@runCatching false
+                    copied == expected
                 }.getOrDefault(false)
+                if (!ok) {
+                    // Never leave the Documents provider's empty placeholder
+                    // behind after a failed copy.
+                    runCatching { context.contentResolver.delete(destUri, null, null) }
+                }
                 withContext(Dispatchers.Main) {
                     Toast.makeText(
                         context,
@@ -101,6 +110,9 @@ internal fun DeveloperOptionsContent() {
                     ).show()
                 }
             }
+        } else if (destUri != null) {
+            runCatching { context.contentResolver.delete(destUri, null, null) }
+            Toast.makeText(context, "Debug bundle is missing; export it again", Toast.LENGTH_LONG).show()
         }
     }
 

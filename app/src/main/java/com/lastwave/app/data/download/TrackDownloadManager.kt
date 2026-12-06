@@ -30,6 +30,7 @@ import com.lastwave.app.data.lossless.LosslessAudioStream
 import com.lastwave.app.data.lossless.LosslessMusicApi
 import android.media.AudioManager
 import android.media.MediaCodecList
+import android.media.MediaMetadataRetriever
 import com.lastwave.app.data.plugin.ModuleManager
 import com.lastwave.app.data.plugin.ModuleOfflineLicense
 import com.lastwave.app.data.plugin.ModulePlaybackResolver
@@ -70,6 +71,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
@@ -154,6 +157,13 @@ class TrackDownloadManager @Inject constructor(
         internal const val RECONNECT_POLL_INTERVAL_MS = 500L
         internal const val RECONNECT_RETRY_BASE_DELAY_MS = 1_000L
         internal const val RECONNECT_RETRY_MAX_DELAY_MS = 30_000L
+        internal const val QUEUE_PREFS_NAME = "download_queue_prefs"
+        internal const val KEY_PENDING_DOWNLOADS = "pending_downloads"
+        internal const val KEY_FAILED_DOWNLOADS = "failed_downloads"
+        internal const val MAX_PENDING_AGE_MS = 7L * 24L * 60L * 60L * 1000L
+        internal const val MAX_FAILED_DOWNLOADS = 20
+        /** A queued request must not sit behind wedged workers forever. */
+        internal const val MAX_DOWNLOAD_QUEUE_WAIT_MS = 30L * 60_000L
         internal const val DOWNLOAD_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
         internal val CONTENT_RANGE_PATTERN = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
@@ -266,6 +276,18 @@ class TrackDownloadManager @Inject constructor(
     internal val _downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val downloads: StateFlow<Map<String, DownloadProgress>> = _downloads.asStateFlow()
 
+    // Persisted request bookkeeping. Every mutation is tiny (a few JSON rows),
+    // so this is kept synchronous behind its own lock: a kill between "user
+    // tapped download" and "worker started" must not lose the request.
+    private val queuePrefs by lazy {
+        context.getSharedPreferences(QUEUE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val queueJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val queueLock = Any()
+
     @Volatile
     internal var hiddenHistoryCache: HiddenHistory? = null
     internal val hiddenRefsLock = Any()
@@ -304,6 +326,146 @@ class TrackDownloadManager @Inject constructor(
 
     fun makeDownloadKey(title: String, artist: String): String =
         "${artist.trim().lowercase()}_${title.trim().lowercase()}"
+
+    /** Encoded duration reported by the container, or 0 when it cannot be read. */
+    internal fun measureAudioDurationMs(file: File): Long = runCatching {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L)
+                ?: 0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }.getOrDefault(0L)
+
+    /**
+     * Re-queues downloads that were lost to a process kill and restores the
+     * last failure list so the Downloads screen can offer Retry instead of
+     * silently swallowing the request.
+     */
+    fun resumePendingDownloads() {
+        val (pending, failed) = synchronized(queueLock) {
+            val cutoff = System.currentTimeMillis() - MAX_PENDING_AGE_MS
+            val pending = readPendingLocked().filter { it.enqueuedAtMs >= cutoff }
+            writePendingLocked(pending)
+            pending to readFailedLocked()
+        }
+        if (failed.isNotEmpty()) {
+            _downloads.update { current ->
+                current + failed.associate { item ->
+                    item.request.key to DownloadProgress(
+                        key = item.request.key,
+                        title = item.request.title,
+                        artist = item.request.artist,
+                        error = item.error,
+                    )
+                }
+            }
+        }
+        if (pending.isEmpty()) return
+        applicationScope.launch(Dispatchers.IO) {
+            // Give storage reconciliation/network setup a moment to finish.
+            delay(1_500L)
+            pending.forEach { request ->
+                downloadTrack(
+                    title = request.title,
+                    artist = request.artist,
+                    album = request.album,
+                    artworkUrl = request.artworkUrl,
+                    year = request.year,
+                    videoId = request.videoId,
+                    durationMs = request.durationMs,
+                )
+            }
+        }
+    }
+
+    private fun readPendingLocked(): MutableList<PendingDownloadRequest> = runCatching {
+        queuePrefs.getString(KEY_PENDING_DOWNLOADS, null)
+            ?.let { queueJson.decodeFromString<List<PendingDownloadRequest>>(it) }
+            ?.toMutableList()
+    }.getOrNull() ?: mutableListOf()
+
+    private fun writePendingLocked(requests: List<PendingDownloadRequest>) {
+        runCatching {
+            queuePrefs.edit()
+                .putString(KEY_PENDING_DOWNLOADS, queueJson.encodeToString(requests))
+                .apply()
+        }
+    }
+
+    private fun readFailedLocked(): MutableList<FailedDownloadRequest> = runCatching {
+        queuePrefs.getString(KEY_FAILED_DOWNLOADS, null)
+            ?.let { queueJson.decodeFromString<List<FailedDownloadRequest>>(it) }
+            ?.toMutableList()
+    }.getOrNull() ?: mutableListOf()
+
+    private fun writeFailedLocked(failed: List<FailedDownloadRequest>) {
+        runCatching {
+            queuePrefs.edit()
+                .putString(KEY_FAILED_DOWNLOADS, queueJson.encodeToString(failed))
+                .apply()
+        }
+    }
+
+    private fun rememberPendingLocked(request: PendingDownloadRequest) {
+        val pending = readPendingLocked().apply {
+            removeAll { it.key == request.key }
+            add(request)
+        }
+        writePendingLocked(pending)
+        writeFailedLocked(readFailedLocked().filterNot { it.request.key == request.key })
+    }
+
+    internal fun forgetPendingDownload(key: String) {
+        synchronized(queueLock) {
+            writePendingLocked(readPendingLocked().filterNot { it.key == key })
+        }
+    }
+
+    internal fun recordFailedDownload(key: String, title: String, artist: String, error: String) {
+        synchronized(queueLock) {
+            val pending = readPendingLocked()
+            val request = pending.firstOrNull { it.key == key }
+                ?: PendingDownloadRequest(key = key, title = title, artist = artist)
+            writePendingLocked(pending.filterNot { it.key == key })
+            val failed = readFailedLocked().filterNot { it.request.key == key } +
+                FailedDownloadRequest(
+                    request = request,
+                    error = error.take(300),
+                )
+            writeFailedLocked(failed.takeLast(MAX_FAILED_DOWNLOADS))
+        }
+    }
+
+    /** Called from the Downloads screen Retry action. */
+    fun retryFailedDownload(key: String): Boolean {
+        val request = synchronized(queueLock) {
+            readFailedLocked().firstOrNull { it.request.key == key }?.request
+        } ?: return false
+        dismissFailedDownload(key)
+        downloadTrack(
+            title = request.title,
+            artist = request.artist,
+            album = request.album,
+            artworkUrl = request.artworkUrl,
+            year = request.year,
+            videoId = request.videoId,
+            durationMs = request.durationMs,
+        )
+        return true
+    }
+
+    fun dismissFailedDownload(key: String) {
+        synchronized(queueLock) {
+            writeFailedLocked(readFailedLocked().filterNot { it.request.key == key })
+            writePendingLocked(readPendingLocked().filterNot { it.key == key })
+        }
+        _downloads.update { it - key }
+    }
 
     /** Active download subfolder under Music/ (sanitized single segment). */
     internal suspend fun currentDownloadDirName(): String {
@@ -456,6 +618,8 @@ class TrackDownloadManager @Inject constructor(
         reconnectGenerations.remove(key)?.incrementAndGet()
         val job = activeJobs.remove(key)
         job?.cancel()
+        forgetPendingDownload(key)
+        dismissFailedDownload(key)
 
         // Clean up partial media entry/file
         activeUris.remove(key)?.let { uri ->
@@ -500,8 +664,40 @@ class TrackDownloadManager @Inject constructor(
         // worker cannot start, or publish its handle, after the wipe has snapshotted.
         synchronized(admissionLock) {
             if (downloadsWiping) return
-            if (!activeKeys.add(key)) return
+            if (!activeKeys.add(key)) {
+                // The previous worker may have just reported its error and be
+                // inside finally{} while the user already tapped Retry.
+                val running = activeJobs[key]?.isActive == true
+                if (running) return
+                activeKeys.remove(key)
+                activeJobs.remove(key)
+                if (!activeKeys.add(key)) return
+            }
             reconnectGenerations[key] = AtomicLong()
+            synchronized(queueLock) {
+                rememberPendingLocked(
+                    PendingDownloadRequest(
+                        key = key,
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        artworkUrl = artworkUrl,
+                        year = year,
+                        videoId = videoId,
+                        durationMs = durationMs,
+                    ),
+                )
+            }
+            // Visible immediately, even while it is waiting for one of the
+            // bounded download slots. Previously queued jobs had no UI row.
+            updateProgress(
+                DownloadProgress(
+                    key = key,
+                    title = title,
+                    artist = artist,
+                    isWaitingForConnection = true,
+                ),
+            )
             val job = applicationScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 runDownloadJob(key, title, artist, album, artworkUrl, year, videoId, durationMs)
             }
@@ -526,7 +722,20 @@ class TrackDownloadManager @Inject constructor(
             // acquire() is cancellable; a cancel while queued must still
             // release the key so the slot never strands.
             try {
-                downloadSlots.acquire()
+                val acquired = kotlinx.coroutines.withTimeoutOrNull(MAX_DOWNLOAD_QUEUE_WAIT_MS) {
+                    downloadSlots.acquire()
+                    true
+                } ?: false
+                if (!acquired) {
+                    forgetDownloadKey(key)
+                    recordFailedDownload(
+                        key,
+                        title,
+                        artist,
+                        "Timed out waiting for another download; tap Retry",
+                    )
+                    return
+                }
             } catch (cancelled: CancellationException) {
                 forgetDownloadKey(key)
                 return
@@ -1499,6 +1708,20 @@ class TrackDownloadManager @Inject constructor(
                             "flac" -> "audio/flac"
                             else -> mimeType
                         }
+                        // A completed transfer can still be a container whose
+                        // audio payload stops seconds before the catalog
+                        // runtime. Reject it here so the retry loop picks a
+                        // different rendition instead of storing a song that
+                        // will always cut its tail off.
+                        if (durationMs > 5_000L) {
+                            val measuredMs = measureAudioDurationMs(rawFile)
+                            if (measuredMs > 0L && durationMs - measuredMs > 2_500L) {
+                                throw IOException(
+                                    "Downloaded audio ends ${(durationMs - measuredMs) / 1_000L}s early " +
+                                        "(${measuredMs}ms of ${durationMs}ms)",
+                                )
+                            }
+                        }
                         downloadSucceeded = true
                     } catch (cancellation: CancellationException) {
                         throw cancellation
@@ -1537,6 +1760,7 @@ class TrackDownloadManager @Inject constructor(
                                 error = "Skipped: $shortReason",
                             ),
                         )
+                        recordFailedDownload(key, finalTitle, finalArtist, "Skipped: $shortReason")
                         runCatching {
                             showErrorNotification(notifId, key, title, artist, "Skipped: $shortReason")
                         }
@@ -1898,6 +2122,7 @@ class TrackDownloadManager @Inject constructor(
                     )
                 }
 
+                forgetPendingDownload(key)
                 updateProgress(
                     DownloadProgress(
                         key = key,
@@ -1949,6 +2174,12 @@ class TrackDownloadManager @Inject constructor(
                         error = "Not enough memory — close other apps and download one song at a time",
                     ),
                 )
+                recordFailedDownload(
+                    key,
+                    title,
+                    artist,
+                    "Not enough memory — close other apps and download one song at a time",
+                )
                 runCatching {
                     showErrorNotification(notifId, key, title, artist, "Not enough memory — retry one song at a time")
                 }
@@ -1962,6 +2193,12 @@ class TrackDownloadManager @Inject constructor(
                         artist = artist,
                         error = error.localizedMessage ?: error.message ?: "Download failed",
                     ),
+                )
+                recordFailedDownload(
+                    key,
+                    title,
+                    artist,
+                    error.localizedMessage ?: error.message ?: "Download failed",
                 )
                 runCatching {
                     showErrorNotification(notifId, key, title, artist, error.localizedMessage ?: "Failed")

@@ -14,9 +14,13 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -34,6 +38,9 @@ import kotlinx.serialization.json.put
 object DebugBundleExporter {
 
     private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
+    // Serialising exports prevents two fast taps writing the same archive at
+    // once (which can leave a 0-byte or corrupt file).
+    private val exportMutex = Mutex()
 
     data class ExportedBundle(
         val file: File,
@@ -43,64 +50,90 @@ object DebugBundleExporter {
         val bugCount: Int,
     )
 
-    suspend fun exportBundle(context: Context): ExportedBundle = withContext(Dispatchers.IO) {
+    suspend fun exportBundle(context: Context): ExportedBundle = exportMutex.withLock {
+        withContext(Dispatchers.IO) {
         FlightRecorder.flush()
         AppLog.flush()
 
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
         val sharedDir = File(context.cacheDir, "shared").apply { mkdirs() }
-        // Clean old debug bundles so cache never grows unbounded
+        // Clean old debug bundles so cache never grows unbounded. Never touch
+        // the archive being built right now.
         sharedDir.listFiles { f -> f.isFile && f.name.startsWith("onyx-debug-bundle-") }
+            ?.filter { it.name.endsWith(".zip") }
             ?.sortedByDescending { it.lastModified() }
             ?.drop(3)
             ?.forEach { runCatching { it.delete() } }
+        sharedDir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }
+            ?.filter { System.currentTimeMillis() - it.lastModified() > 10L * 60_000L }
+            ?.forEach { runCatching { it.delete() } }
 
         val outFile = File(sharedDir, "onyx-debug-bundle-$stamp.zip")
+        val tempFile = File(sharedDir, "${outFile.name}.tmp")
         val memEvents = FlightRecorder.snapshotAllMemoryEvents()
         val logcatText = captureProcessLogcat()
         val liveBugs = AutoBugDetector.bugs.value
         val scannedBugs = AutoBugDetector.scanLogText(logcatText)
         val combinedBugs = (liveBugs + scannedBugs).distinctBy { "${it.code}:${it.detail.take(80)}" }
 
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile))).use { zos ->
-            // 1. Auto-Bug Detector Report
-            writeTextEntry(zos, "00_AUTO_BUG_REPORT.txt", AutoBugDetector.formatBugReport(combinedBugs))
+        try {
+            FileOutputStream(tempFile).use { fileOut ->
+                ZipOutputStream(BufferedOutputStream(fileOut)).use { zos ->
+                    // 1. Auto-Bug Detector Report
+                    writeTextEntry(zos, "00_AUTO_BUG_REPORT.txt", AutoBugDetector.formatBugReport(combinedBugs))
 
-            // 2. System, Permissions & Playback Snapshot
-            writeTextEntry(zos, "01_SYSTEM_SNAPSHOT.json", buildSystemSnapshot(context, memEvents.size, combinedBugs.size))
+                    // 2. System, Permissions & Playback Snapshot
+                    writeTextEntry(zos, "01_SYSTEM_SNAPSHOT.json", buildSystemSnapshot(context, memEvents.size, combinedBugs.size))
 
-            // 3. Human-readable chronological Flight Timeline
-            writeTextEntry(zos, "02_FLIGHT_TIMELINE_READABLE.txt", FlightRecorder.formatReadableTimeline(memEvents))
+                    // 3. Human-readable chronological Flight Timeline
+                    writeTextEntry(zos, "02_FLIGHT_TIMELINE_READABLE.txt", FlightRecorder.formatReadableTimeline(memEvents))
 
-            // 4. Full persisted + memory JSONL Flight Events
-            val persistedFlight = FlightRecorder.persistedFlightFiles()
-            if (persistedFlight.isNotEmpty()) {
-                persistedFlight.forEach { file ->
-                    writeRedactedFileEntry(zos, "03_FLIGHT_LOGS/${file.name}", file)
+                    // 4. Full persisted + memory JSONL Flight Events
+                    val persistedFlight = FlightRecorder.persistedFlightFiles()
+                    if (persistedFlight.isNotEmpty()) {
+                        persistedFlight.forEach { file ->
+                            writeRedactedFileEntry(zos, "03_FLIGHT_LOGS/${file.name}", file)
+                        }
+                    } else {
+                        val jsonl = memEvents.joinToString("\n") { Json.encodeToString(it) }
+                        writeTextEntry(zos, "03_FLIGHT_LOGS/flight-memory.jsonl", jsonl)
+                    }
+
+                    // 5. Playback Diagnostics + Startup Trail
+                    val playbackSnap = runCatching { PlaybackDiagnostics.snapshot().joinToString("\n") }.getOrElse { "unavailable" }
+                    writeTextEntry(zos, "04_PLAYBACK_DIAGNOSTICS.txt", DiagnosticsRedactor.redact(playbackSnap))
+                    val startupSnap = runCatching { StartupTrail.readTail(context, maxLines = 200) }.getOrElse { "unavailable" }
+                    writeTextEntry(zos, "04_STARTUP_TRAIL.txt", DiagnosticsRedactor.redact(startupSnap))
+
+                    // 6. Operational Disk Logs
+                    val logsDir = File(context.filesDir, "diagnostics/logs")
+                    logsDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(6)
+                        ?.forEach { f -> writeRedactedFileEntry(zos, "05_APP_LOGS/${f.name}", f) }
+
+                    // 7. Crash & ANR Records
+                    val crashesDir = File(context.filesDir, "diagnostics/crashes")
+                    crashesDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(12)
+                        ?.forEach { f -> writeRedactedFileEntry(zos, "06_CRASHES/${f.name}", f) }
+
+                    // 8. Process-only Redacted Logcat
+                    writeTextEntry(zos, "07_LOGCAT_PROCESS.txt", logcatText)
+                    zos.finish()
+                    zos.flush()
+                    // fsync before close: a 0-byte file after a process kill is
+                    // exactly what this export exists to prevent.
+                    fileOut.fd.sync()
                 }
-            } else {
-                val jsonl = memEvents.joinToString("\n") { Json.encodeToString(it) }
-                writeTextEntry(zos, "03_FLIGHT_LOGS/flight-memory.jsonl", jsonl)
             }
-
-            // 5. Playback Diagnostics + Startup Trail
-            val playbackSnap = runCatching { PlaybackDiagnostics.snapshot().joinToString("\n") }.getOrElse { "unavailable" }
-            writeTextEntry(zos, "04_PLAYBACK_DIAGNOSTICS.txt", DiagnosticsRedactor.redact(playbackSnap))
-            val startupSnap = runCatching { StartupTrail.readTail(context, maxLines = 200) }.getOrElse { "unavailable" }
-            writeTextEntry(zos, "04_STARTUP_TRAIL.txt", DiagnosticsRedactor.redact(startupSnap))
-
-            // 6. Operational Disk Logs
-            val logsDir = File(context.filesDir, "diagnostics/logs")
-            logsDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(6)
-                ?.forEach { f -> writeRedactedFileEntry(zos, "05_APP_LOGS/${f.name}", f) }
-
-            // 7. Crash & ANR Records
-            val crashesDir = File(context.filesDir, "diagnostics/crashes")
-            crashesDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(12)
-                ?.forEach { f -> writeRedactedFileEntry(zos, "06_CRASHES/${f.name}", f) }
-
-            // 8. Process-only Redacted Logcat
-            writeTextEntry(zos, "07_LOGCAT_PROCESS.txt", logcatText)
+            // A ZIP that did not get at least a header and one entry is never
+            // handed to the user as a "success".
+            check(tempFile.length() > 0L) { "Debug bundle was empty" }
+            val entryCount = ZipFile(tempFile).use { zip -> zip.size() }
+            check(entryCount > 0) { "Debug bundle had no entries" }
+            if (outFile.exists()) outFile.delete()
+            check(tempFile.renameTo(outFile)) { "Could not finalize debug bundle" }
+        } catch (error: Throwable) {
+            runCatching { tempFile.delete() }
+            throw error
         }
 
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", outFile)
@@ -111,6 +144,7 @@ object DebugBundleExporter {
             eventCount = memEvents.size,
             bugCount = combinedBugs.size,
         )
+        }
     }
 
     private fun buildSystemSnapshot(context: Context, eventCount: Int, bugCount: Int): String {
@@ -143,9 +177,21 @@ object DebugBundleExporter {
         val process = ProcessBuilder("logcat", "-d", "-v", "threadtime", "--pid=$pid", "-t", "1500")
             .redirectErrorStream(true)
             .start()
-        val raw = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        process.waitFor()
-        DiagnosticsRedactor.redact(raw)
+        val output = StringBuilder()
+        val reader = Thread {
+            runCatching {
+                val raw = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                synchronized(output) { output.append(raw) }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        if (!process.waitFor(10, TimeUnit.SECONDS)) {
+            runCatching { process.destroyForcibly() }
+        }
+        reader.join(3_000L)
+        DiagnosticsRedactor.redact(synchronized(output) { output.toString() })
     }.getOrElse { err ->
         "Logcat capture unavailable: ${err.message}"
     }

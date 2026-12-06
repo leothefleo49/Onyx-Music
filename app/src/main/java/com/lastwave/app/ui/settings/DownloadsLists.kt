@@ -125,6 +125,7 @@ import java.util.Locale
 internal fun DownloadedSongsList(
     tracks: List<DownloadedTrackEntity>,
     activeDownloads: List<DownloadProgress>,
+    failedDownloads: List<DownloadProgress>,
     playbackState: com.lastwave.app.playback.PlaybackChromeState,
     totalSizeText: String,
     downloadFolder: String,
@@ -138,6 +139,8 @@ internal fun DownloadedSongsList(
     onSelectAlbum: (String, String) -> Unit,
     onDeleteTrack: (DownloadedTrackEntity) -> Unit,
     onCancelDownload: (String) -> Unit,
+    onRetryDownload: (String) -> Unit,
+    onDismissFailedDownload: (String) -> Unit,
     onOpenFileManager: () -> Unit,
     onChangeFolder: () -> Unit,
 ) {
@@ -153,6 +156,29 @@ internal fun DownloadedSongsList(
         verticalArrangement = Arrangement.spacedBy(3.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
+        // Downloads that exhausted their retries. Keep them visible: a song
+        // that did not download must never disappear without explanation.
+        if (failedDownloads.isNotEmpty()) {
+            item {
+                Text(
+                    "Needs Attention (${failedDownloads.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 6.dp),
+                )
+            }
+
+            items(failedDownloads, key = { "failed_${it.key}" }) { download ->
+                FailedDownloadCard(
+                    download = download,
+                    onRetry = { onRetryDownload(download.key) },
+                    onDismiss = { onDismissFailedDownload(download.key) },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+
         // Active ongoing downloads
         if (activeDownloads.isNotEmpty()) {
             item {

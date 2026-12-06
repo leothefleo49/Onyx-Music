@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.5.8] - 2026-12-05
+
+### Playback never gets stuck on a dead exclusive output
+* **Fixed the silent "refuses to play" state** (`DirectOutputStream.cpp`, `InternalDirectOutput`, `NativeProcessingAudioSink`): when a bit-perfect AAudio/MMAP stream was stolen mid-song, `requestStart()` returned `ErrorDisconnected`/`ErrorInvalidState` but the stream still reported itself alive. The player kept feeding a dead endpoint, the playhead froze, and ExoPlayer retried/replaced the item, which is what caused the back-and-forth and total silence. A failed start now marks the endpoint dead, the sink rebuilds on the normal mixer path immediately, and the failed direct path cools down for 45 seconds (10 minutes after a second failure) instead of poisoning every following track.
+* **Restored the real playhead after a fallback** (`MusicPlayer.reanchorAfterInternalDirectLoss`): the last rendered exclusive position is reported to the player, which re-seeks there when the mixer takes over. This stops the counter jumping back to 0:00 and prevents the audio clock offset that made queue songs end a second or two early.
+* **Fixed the repeat tail cut** (`MusicPlayer.handleNaturalTrackEnd`): premature ends are now detected against the longer catalog/metadata duration as well as the player duration, replay the missing tail from a fresh (non-local) stream, and allow two recovery passes. A file that is genuinely short no longer causes the queue to cut the final seconds of every following song.
+
+### Downloaded songs start locally, immediately
+* **Downloads are verified before playback** (`MusicPlayer.resolveLocalDownloadedAudioStream`, `MusicPlayer.startResolvedQueuePlayback`): a stale MediaStore URI or truncated file is detected off-main and replaced with another local copy or a stream before ExoPlayer opens it, instead of failing after a multi-second delay. Rows whose on-disk file is shorter than the completed download are skipped as truncated.
+
+### Downloads actually finish, survive restarts, and can be retried
+* **Persistent download queue** (`TrackDownloadManager`, `TrackDownloadQueue`, `LastWaveApplication`): every request is written to disk before it starts. A process kill, OEM background sweep or reboot no longer silently loses "queued" downloads; the next launch resumes them.
+* **Failed downloads are visible and retryable** (`DownloadsScreen`, `DownloadsLists`, `DownloadsCards`, `DownloadsViewModel`): failures now stay in a "Needs Attention" section with the real reason and a Retry button instead of disappearing.
+* **Queue waits are bounded** (`TrackDownloadManager`): a request can no longer sit forever behind wedged workers; a timeout releases the slot, marks the song failed, and offers Retry.
+* **Bulk playlist downloads keep track identity** (`PlaylistViewModel`): the existing YouTube videoId and duration are passed through instead of searching by title alone, which is what made otherwise playable songs skip during a playlist/album download.
+
+### Diagnostics export can never be empty
+* **Atomic debug ZIP export** (`DebugBundleExporter`, `DeveloperOptionsSection`): exports are serialized, written to a temporary archive, fsynced, ZIP-validated, then atomically renamed; the Save flow verifies the copied byte count and removes a failed Documents-provider placeholder. A double tap or process kill can no longer leave a 0-byte `onyx-debug-bundle-*.zip` behind.
+
+### Crash polish
+* **Fixed duplicate Compose keys in Preview Queues** (`FeedScreen`): repeated queue ids no longer crash the Feed with `Key ... was already used`.
+
 ## [1.4.11] - 2026-12-04
 
 ### 🎛️ Queue & Now Playing Polish

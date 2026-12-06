@@ -434,6 +434,26 @@ class DownloadsViewModel @Inject constructor(
         }
     }
 
+    fun retryDownload(key: String) {
+        try {
+            if (!downloadManager.retryFailedDownload(key)) {
+                android.util.Log.w("DownloadsViewModel", "No queued request to retry for $key")
+            }
+        } catch (error: Exception) {
+            android.util.Log.e("DownloadsViewModel", "Failed to retry download", error)
+        } catch (error: LinkageError) {
+            android.util.Log.e("DownloadsViewModel", "Download retry unsupported", error)
+        }
+    }
+
+    fun dismissFailedDownload(key: String) {
+        try {
+            downloadManager.dismissFailedDownload(key)
+        } catch (error: Exception) {
+            android.util.Log.e("DownloadsViewModel", "Failed to dismiss download error", error)
+        }
+    }
+
     fun cancelAllDownloads() {
         try {
             downloadManager.cancelAllDownloads()

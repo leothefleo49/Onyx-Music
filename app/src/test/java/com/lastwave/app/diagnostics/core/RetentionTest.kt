@@ -83,8 +83,11 @@ class RetentionTest {
     }
 
     @Test
-    fun `keeps the ten most recent crashes and no more`() {
-        repeat(14) { write("crash-2026-10-01T00-00-${"%02d".format(it)}-000_pid-1.txt") }
+    fun `keeps the configured number of recent crashes and no more`() {
+        // KEEP_CRASHES was raised to 200; the fixture must exceed it instead
+        // of hard-coding a count that only worked with the old limit.
+        val total = Retention.KEEP_CRASHES + 4
+        repeat(total) { write("crash-2026-10-01T00-00-${"%03d".format(it)}-000_pid-1.txt") }
 
         Retention.prune(temp.root, "crash-", keep = Retention.KEEP_CRASHES)
 

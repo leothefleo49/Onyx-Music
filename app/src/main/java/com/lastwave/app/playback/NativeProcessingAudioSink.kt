@@ -64,6 +64,8 @@ class NativeProcessingAudioSink(
     private val exclusiveUsb: ExclusiveUsbOutput? = null,
     /** Fork: AAudio exclusive (MMAP) output on the phone's own outputs. */
     private val internalDirect: InternalDirectOutput? = null,
+    /** Called with the last rendered media position when that endpoint dies. */
+    private val onInternalDirectLost: ((positionUs: Long) -> Unit)? = null,
     /** Loudness normalization; only touches the processed (non-bit-perfect) output. */
     private val loudness: LoudnessStage? = null,
     /** The provider both delegates were built with. */
@@ -140,6 +142,9 @@ class NativeProcessingAudioSink(
     @Volatile private var internalActive = false
     @Volatile private var internalStartFailed = false
     @Volatile private var internalEnded = false
+    /** Cool-down after an exclusive endpoint died mid-song. */
+    @Volatile private var internalDirectBlockedUntilMs = 0L
+    private var internalDirectLossCount = 0
     /** soxr output waiting for room in the exclusive ring (resampled mode). */
     private var pendingInternalFloat: ByteBuffer? = null
     private var pendingInternalPtsUs = 0L
@@ -570,7 +575,13 @@ class NativeProcessingAudioSink(
             return
         }
         if (internalActive) {
-            internalDirect?.play()
+            val output = internalDirect
+            val renderedUs = output?.getCurrentPositionUs() ?: AudioSink.CURRENT_POSITION_NOT_SET
+            if (output == null || !output.play() || !output.isAlive()) {
+                Log.w(TAG, "Internal direct endpoint lost; rebuilding the mixer output")
+                markInternalDirectEndpointLost(renderedUs, "play failed")
+                leaveInternalDirect(configureAndroid = hasConfigured && configuredFormat != null)
+            }
             return
         }
         if (!processingActive) {
@@ -1236,6 +1247,29 @@ class NativeProcessingAudioSink(
      */
     fun retryInternalDirect() {
         internalStartFailed = false
+        internalDirectBlockedUntilMs = 0L
+        internalDirectLossCount = 0
+    }
+
+    /**
+     * One exclusive-output failure must not poison the rest of the queue:
+     * cool the direct path down, tell the player where audio actually was so
+     * it can re-seek, and let this and following tracks rebuild on the mixer.
+     */
+    private fun markInternalDirectEndpointLost(renderedUs: Long, reason: String) {
+        internalStartFailed = true
+        internalDirectLossCount++
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cooldownMs = if (internalDirectLossCount >= 2) 10L * 60_000L else 45_000L
+        internalDirectBlockedUntilMs = now + cooldownMs
+        Log.w(
+            TAG,
+            "Internal direct lost ($reason, streak=$internalDirectLossCount); " +
+                "mixer fallback for ${cooldownMs / 1000}s at ${renderedUs / 1000}ms",
+        )
+        if (renderedUs != AudioSink.CURRENT_POSITION_NOT_SET && renderedUs > 0L) {
+            runCatching { onInternalDirectLost?.invoke(renderedUs) }
+        }
     }
 
     /**
@@ -1256,6 +1290,8 @@ class NativeProcessingAudioSink(
         internalWanted = wanted
         if (wanted && !wasWanted) {
             internalStartFailed = false
+            internalDirectBlockedUntilMs = 0L
+            internalDirectLossCount = 0
         } else if (!wanted && internalActive) {
             leaveInternalDirect(configureAndroid = hasConfigured && configuredFormat != null)
         } else if (!wanted && wasWanted && internalDirect?.hasOpenStream() == true) {
@@ -1267,6 +1303,7 @@ class NativeProcessingAudioSink(
     private fun tryConfigureInternalDirect(format: Format): Boolean {
         val output = internalDirect ?: return false
         if (!internalWanted || internalStartFailed || usbExclusive) return false
+        if (android.os.SystemClock.elapsedRealtime() < internalDirectBlockedUntilMs) return false
         if (format.sampleMimeType != MimeTypes.AUDIO_RAW ||
             format.sampleRate <= 0 ||
             format.channelCount !in 1..2 ||
@@ -1313,7 +1350,16 @@ class NativeProcessingAudioSink(
         activeDelegate = fallbackDelegate
         syncDelegateVolume()
         notifyPlatformEffectsRequired(false)
-        if (playing) output.play()
+        if (playing && (!output.play() || !output.isAlive())) {
+            // The endpoint can be stolen between open() and start() (Bluetooth
+            // route change, another exclusive client). Do not report success:
+            // let configure() fall through to the mixer path immediately.
+            Log.w(TAG, "Internal direct stream vanished before playback; using the mixer path")
+            internalActive = false
+            markInternalDirectEndpointLost(AudioSink.CURRENT_POSITION_NOT_SET, "configure start failed")
+            runCatching { output.reset() }
+            return false
+        }
         Log.i(
             TAG,
             "INTERNAL DIRECT OUTPUT src=${format.sampleRate}Hz enc=${format.pcmEncoding} " +
@@ -1366,8 +1412,9 @@ class NativeProcessingAudioSink(
     private fun handleInternalDirectBuffer(buffer: ByteBuffer, presentationTimeUs: Long): Boolean {
         val output = internalDirect
         if (output == null || !output.isAlive()) {
+            val renderedUs = output?.getCurrentPositionUs() ?: AudioSink.CURRENT_POSITION_NOT_SET
             Log.w(TAG, "Internal direct stream lost (route change?); back to the mixer path")
-            internalStartFailed = true
+            markInternalDirectEndpointLost(renderedUs, "buffer write after disconnect")
             leaveInternalDirect(configureAndroid = true)
             return false
         }

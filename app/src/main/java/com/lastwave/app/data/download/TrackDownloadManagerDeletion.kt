@@ -362,6 +362,7 @@ internal suspend fun TrackDownloadManager.ensureDownloadStillAllowed() {
 
     /** Queued worker cancelled before it acquired a download slot. */
 internal fun TrackDownloadManager.forgetDownloadKey(key: String) {
+        forgetPendingDownload(key)
         activeKeys.remove(key)
         activeJobs.remove(key)
         reconnectGenerations.remove(key)

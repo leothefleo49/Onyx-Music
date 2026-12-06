@@ -290,7 +290,19 @@ bool DirectOutputStream::start() noexcept {
     if (started_.load(std::memory_order_acquire)) return true;
     const auto result = stream_->requestStart();
     if (result != oboe::Result::OK) {
-        __android_log_print(ANDROID_LOG_WARN, kTag, "start failed: %s", oboe::convertToText(result));
+        // A route change or another client can steal an EXCLUSIVE stream.
+        // requestStart() then returns ErrorDisconnected/ErrorInvalidState
+        // without ever firing onErrorAfterClose. Keep reporting "alive" here
+        // and Kotlin keeps feeding a dead endpoint forever (no audio, while
+        // ExoPlayer burns through the track). Mark it dead so the sink falls
+        // back to the mixer and rebuilds an AudioTrack on the next buffer.
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            kTag,
+            "start failed: %s; abandoning exclusive stream",
+            oboe::convertToText(result));
+        alive_.store(false, std::memory_order_release);
+        started_.store(false, std::memory_order_release);
         return false;
     }
     started_.store(true, std::memory_order_release);

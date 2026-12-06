@@ -1291,7 +1291,17 @@ class PlaylistViewModel @Inject constructor(
                     skipped++
                     continue
                 }
-                trackDownloadManager.downloadTrack(track.name, track.artist, track.album, track.artworkUrl)
+                trackDownloadManager.downloadTrack(
+                    title = track.name,
+                    artist = track.artist,
+                    album = track.album,
+                    artworkUrl = track.artworkUrl,
+                    // Keep the identity the playlist already knows. Bulk
+                    // downloads used to search by title alone, so a song whose
+                    // YouTube result was ambiguous silently failed.
+                    videoId = track.youtubeVideoIdOrNull(),
+                    durationMs = track.durationMs,
+                )
                 queued++
             }
             _uiState.update {

@@ -368,6 +368,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
     index: Int,
     startPositionMs: Long = 0L,
     forceReResolve: Boolean = false,
+    allowLocalDownloads: Boolean = true,
 ) {
         if (index !in 0 until player.mediaItemCount) {
             playPendingQueueItem(index, _state.value)
@@ -412,7 +413,9 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
         }
         val hasNonPlaceholderUri = mediaItem.localConfiguration?.uri?.scheme?.let { it != "lastwave" } == true
         val isAlreadyResolved = if (isLocal) {
-            hasNonPlaceholderUri
+            // A truncated local file must be replaced by a streamed copy when
+            // the queue decides the tail was cut. Plain seeks still reuse it.
+            hasNonPlaceholderUri && !(forceReResolve && !allowLocalDownloads)
         } else {
             !forceReResolve && hasNonPlaceholderUri && !profileMismatch && (prepared != null && !prepared.isExpired())
         }
@@ -493,6 +496,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                     track = track,
                     videoId = track.videoId,
                     allowLossless = expectedMediaId !in losslessBypassMediaIds,
+                    allowLocalDownloads = allowLocalDownloads,
                 )
                 currentCoroutineContext().ensureActive()
                 withContext(Dispatchers.Main.immediate) {

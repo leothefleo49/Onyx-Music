@@ -151,6 +151,10 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             runCatching { trackDownloadManager.get().restoreDownloadsAfterReinstall() }
             runCatching { trackDownloadManager.get().syncDownloadsFromStorage() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Download sync startup failed", it) }
+            // Requests interrupted by a process kill are resumed here; the
+            // manager keeps its own persisted queue so nothing is silently lost.
+            runCatching { trackDownloadManager.get().resumePendingDownloads() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Download queue resume failed", it) }
             runCatching { universalHistorySyncManager.get().startAutoSync() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Universal history auto-sync disabled", it) }
         }
