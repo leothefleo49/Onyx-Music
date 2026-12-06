@@ -341,11 +341,12 @@ internal fun MusicPlayer.takeOverPlayback(
     index: Int,
     expectedMediaId: String,
     startPositionMs: Long = 0L,
+    forceRestart: Boolean = false,
 ) {
         val alreadyAudible = player.currentMediaItemIndex == index &&
             player.currentMediaItem?.mediaId == expectedMediaId &&
             (player.isPlaying || player.currentPosition > 1_500L)
-        if (!alreadyAudible) {
+        if (!alreadyAudible || forceRestart) {
             val safeStart = startPositionMs.coerceAtLeast(0L)
             if (safeStart > 0L) {
                 lastSeekTargetMs = safeStart
@@ -369,10 +370,18 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
     startPositionMs: Long = 0L,
     forceReResolve: Boolean = false,
     allowLocalDownloads: Boolean = true,
+    manualNavigation: Boolean = false,
 ) {
         if (index !in 0 until player.mediaItemCount) {
             playPendingQueueItem(index, _state.value)
             return
+        }
+        if (manualNavigation) {
+            // A user explicitly chose this row. Never let an earlier transient
+            // failure mark it permanently unplayable, and never auto-skip away
+            // from it on failure: hold it with a retry error instead.
+            val targetId = player.getMediaItemAt(index).mediaId
+            unavailableMediaIds.remove(targetId)
         }
         cancelCrossfade()
         ensureForegroundService()
@@ -433,7 +442,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
             }
             PlaybackStartupLog.cacheLookupStart()
             PlaybackStartupLog.cacheLookupEnd(hit = true)
-            takeOverPlayback(index, mediaItem.mediaId, startPositionMs)
+            takeOverPlayback(index, mediaItem.mediaId, startPositionMs, forceRestart = manualNavigation)
             val playing = prepared
             scheduleStartupFollowUp { preloadNextQueueItem(index) }
             if (playing != null && !playing.isLossless && playing.audioCodec != "DOLBY ATMOS") {
@@ -528,7 +537,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                     learnQueueVideoId(index, track, learnedVideoId, resolved.rematchedFromVideoId)
                     val updatedItem = identifiedTrack.toMediaItem(resolved)
                     replaceMediaItemPreservingShuffle(index, updatedItem)
-                    takeOverPlayback(index, updatedItem.mediaId, targetStartPos)
+                    takeOverPlayback(index, updatedItem.mediaId, targetStartPos, forceRestart = manualNavigation)
                     enrichUpcomingQueue(index)
                     if (!resolved.isLossless && resolved.audioCodec != "DOLBY ATMOS") {
                         scheduleQualityUpgrade(
@@ -597,7 +606,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                             learnQueueVideoId(index, track, fallbackVideoId, ytFallback.rematchedFromVideoId)
                             val fallbackItem = identifiedFallback.toMediaItem(ytFallback)
                             replaceMediaItemPreservingShuffle(index, fallbackItem)
-                            takeOverPlayback(index, fallbackItem.mediaId, targetStartPos)
+                            takeOverPlayback(index, fallbackItem.mediaId, targetStartPos, forceRestart = manualNavigation)
                             enrichUpcomingQueue(index)
                             scheduleDeferredRecommendations()
                             preloadNextQueueItem(index)
@@ -647,7 +656,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                                 error = error.message ?: "Unable to resolve audio",
                             )
                         }
-                        scheduleUnavailableMediaSkip(index, expectedMediaId, generation, error, allowAutoSkip = true, exhausted = true)
+                        scheduleUnavailableMediaSkip(index, expectedMediaId, generation, error, allowAutoSkip = !manualNavigation, exhausted = true)
                     }
                 }
             } finally {

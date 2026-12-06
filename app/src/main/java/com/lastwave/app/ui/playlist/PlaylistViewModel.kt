@@ -116,6 +116,12 @@ class PlaylistViewModel @Inject constructor(
 
     // Authoritative unfiltered local Room list so YT/Spotify updates never lose local dedupe context.
     @Volatile private var rawLocalPlaylists: List<SavedPlaylist> = emptyList()
+    /**
+     * Room playlists have been read at least once. Remote collectors must not
+     * publish a remote-only merge before this is true: that was the "half my
+     * library for a few seconds" flash on cold start.
+     */
+    @Volatile private var localLibraryLoaded = false
     @Volatile private var lastLiveSyncAtMs = 0L
 
     /** Songs saved for offline, for Library's Downloads card (lightweight SQL COUNT, zero lyrics blob load). */
@@ -206,6 +212,7 @@ class PlaylistViewModel @Inject constructor(
             ) { livePlaylists, likedCount, _, _ ->
                 livePlaylists to likedCount
             }.collect { (livePlaylists, likedCount) ->
+                if (!localLibraryLoaded) return@collect
                 if (_uiState.value.isSpotifySyncEnabled && (livePlaylists.isNotEmpty() || likedCount > 0)) {
                     val likedSummary = SpotifyUserPlaylist(
                         id = "liked",
@@ -309,6 +316,7 @@ class PlaylistViewModel @Inject constructor(
         }
         viewModelScope.launch {
             ytMusicLibraryManager.playlists.collect { remote ->
+                if (!localLibraryLoaded) return@collect
                 val current = _uiState.value
                 val readVersions = trackMoveVersions.toMap()
                 val localSource = rawLocalPlaylists.ifEmpty { current.playlists.filterNot { it.isYouTubeOnly } }
@@ -440,9 +448,13 @@ class PlaylistViewModel @Inject constructor(
             )
             val fullList = listOf(likedSummary) + raw
             val cur = _uiState.value
+            // Do not publish a Spotify/remote-only merge before Room has
+            // answered: the library flashed a partial list on cold start.
+            val canMergeWithLocal = localLibraryLoaded
+            val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
             val (deduped, badges, enrichedSp) = withContext(kotlinx.coroutines.Dispatchers.Default) {
                 reconcileAllLibrarySources(
-                    local = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } },
+                    local = localSource,
                     remote = ytMusicLibraryManager.playlists.value,
                     liveSpotify = fullList,
                     isSpotifySyncEnabled = cur.isSpotifySyncEnabled,
@@ -453,7 +465,7 @@ class PlaylistViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     spotifyPlaylists = enrichedSp,
-                    playlists = deduped,
+                    playlists = if (canMergeWithLocal) deduped else it.playlists,
                     linkedServicesBySpotifyId = badges,
                     isSpotifyLoading = false,
                     toastMessage = if (raw.isEmpty() && likedCount == null) {
@@ -488,6 +500,7 @@ class PlaylistViewModel @Inject constructor(
                 emptyList()
             }
             rawLocalPlaylists = local
+            localLibraryLoaded = true
             val remote = runCatching { ytMusicLibraryManager.playlists.value }.getOrDefault(emptyList())
             val curState = _uiState.value
             val (all, badges, enrichedSp) = runOffMainIfHeavy(
@@ -724,6 +737,7 @@ class PlaylistViewModel @Inject constructor(
     }
 
     private fun recomputeLibraryOffMain() {
+        if (!localLibraryLoaded) return
         recomputeJob?.cancel()
         recomputeJob = viewModelScope.launch {
             kotlinx.coroutines.delay(50L)
@@ -1335,6 +1349,38 @@ class PlaylistViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     toastMessage = if (cancelled > 0) "Cancelled $cancelled downloads" else "No active downloads in playlist",
+                )
+            }
+        }
+    }
+
+    /** Toggles the playlist Download action off: cancel in-flight work and remove saved copies. */
+    fun removePlaylistDownloads(playlistId: Long) {
+        viewModelScope.launch {
+            val playlist = _uiState.value.playlists.firstOrNull { it.id == playlistId }
+                ?: _uiState.value.detailPlaylist?.takeIf { it.id == playlistId }
+                ?: runCatching { playlistRepository.getById(playlistId) }.getOrNull()
+            val tracks = playlist?.tracks.orEmpty()
+            if (tracks.isEmpty()) {
+                _uiState.update { it.copy(toastMessage = "No songs to remove") }
+                return@launch
+            }
+            var removed = 0
+            for (track in tracks) {
+                currentCoroutineContext().ensureActive()
+                if (trackDownloadManager.isDownloading(track.name, track.artist)) {
+                    trackDownloadManager.cancelDownload(track.name, track.artist)
+                    removed++
+                } else if (runCatching {
+                        trackDownloadManager.removeDownloadedTrack(track.name, track.artist)
+                    }.getOrDefault(false)
+                ) {
+                    removed++
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    toastMessage = if (removed > 0) "Removed $removed downloads" else "No downloads in this playlist",
                 )
             }
         }

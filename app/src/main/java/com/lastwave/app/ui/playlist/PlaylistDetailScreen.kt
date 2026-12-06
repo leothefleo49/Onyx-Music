@@ -282,6 +282,8 @@ fun PlaylistDetailScreen(
 
     var coverEditorOpen by remember { mutableStateOf(false) }
     var shuffleRequested by remember(playlistId) { mutableStateOf(false) }
+    var downloadToggleOn by remember(playlistId) { mutableStateOf(false) }
+    var showRemoveDownloadsConfirm by remember(playlistId) { mutableStateOf(false) }
     var coverSelection by remember(playlistId) { mutableStateOf<List<String>>(emptyList()) }
     var coverPickerPending by remember { mutableStateOf(false) }
     val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -559,15 +561,30 @@ fun PlaylistDetailScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                         }
-                        // Download the whole playlist without digging into the menu.
+                        // Download is a pure toggle: first tap queues the
+                        // playlist, second tap asks before removing the copies.
                         FilledTonalIconButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                viewModel.downloadPlaylist(playlistId)
+                                if (downloadToggleOn) {
+                                    showRemoveDownloadsConfirm = true
+                                } else {
+                                    viewModel.downloadPlaylist(playlistId)
+                                    downloadToggleOn = true
+                                }
                             },
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                containerColor = if (downloadToggleOn) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                contentColor = if (downloadToggleOn) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
                             ),
                             modifier = Modifier.size(46.dp),
                         ) {
@@ -1317,6 +1334,24 @@ fun PlaylistDetailScreen(
                 )
             }
         }
+    }
+
+    if (showRemoveDownloadsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRemoveDownloadsConfirm = false },
+            title = { Text("Remove downloads?") },
+            text = { Text("This removes the downloaded copies of every song in this playlist from this device. The playlist itself stays.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRemoveDownloadsConfirm = false
+                    downloadToggleOn = false
+                    viewModel.removePlaylistDownloads(playlistId)
+                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveDownloadsConfirm = false }) { Text("Cancel") }
+            },
+        )
     }
 
     // Cover Editor Dialog

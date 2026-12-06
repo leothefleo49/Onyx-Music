@@ -125,6 +125,27 @@ class TextMatchTest {
     }
 
     @Test
+    fun parenthesizedWithCreditIsPackagingNotADifferentSong() {
+        val wanted = "family ties (with Kendrick Lamar)"
+        val artist = "Baby Keem, Kendrick Lamar"
+        assertEquals("family ties", TextMatch.baseTitle(wanted).trim())
+        assertTrue(TextMatch.isSafeTitleMatch("Baby Keem, Kendrick Lamar - family ties", wanted, artist))
+        assertTrue(
+            TextMatch.isCatalogCandidate(
+                candidate = YouTubeMusicTrack(
+                    videoId = "fam",
+                    title = "family ties",
+                    artist = "Baby Keem",
+                    durationSeconds = 252,
+                ),
+                title = wanted,
+                artist = artist,
+                expectedDurationMs = 252_000L,
+            ),
+        )
+    }
+
+    @Test
     fun originalBeatsAlternateCutsWithSameArtistAndAlbum() {
         val art = "https://lh3.googleusercontent.com/x=w120"
         val original = YouTubeMusicTrack("orig", "Headlights (feat. KIDDO)", "Alok & Alan Walker", "Headlights", art, 161)

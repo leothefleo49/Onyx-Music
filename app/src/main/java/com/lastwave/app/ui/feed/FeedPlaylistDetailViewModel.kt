@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lastwave.app.data.feed.FeedRepository
 import com.lastwave.app.data.generate.GeneratedTrack
+import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.music.InnerTubeMusicApi
 import com.lastwave.app.data.music.YouTubeMusicTrack
 import com.lastwave.app.data.music.YouTubePlaylistResult
@@ -21,6 +22,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -31,9 +33,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 
 sealed interface FeedPlaylistDetailUiState {
     data object Loading : FeedPlaylistDetailUiState
@@ -106,6 +110,16 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                 isLoadingMore = false,
                 loadError = null,
             )
+            viewModelScope.launch {
+                val savedLocally = hasLocalCopy(cachedResolved)
+                _uiState.update { state ->
+                    if (currentPlaylistId == playlistId) {
+                        (state as? FeedPlaylistDetailUiState.Success)?.copy(savedToLibrary = savedLocally) ?: state
+                    } else {
+                        state
+                    }
+                }
+            }
             return
         }
         _uiState.value = previous?.copy(isLoadingMore = true, loadError = null) ?: FeedPlaylistDetailUiState.Loading
@@ -395,6 +409,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     }
                     _uiState.value = FeedPlaylistDetailUiState.Success(
                         finalPlaylist,
+                        savedToLibrary = hasLocalCopy(finalPlaylist),
                         isLoadingMore = false,
                         loadError = if (result.isComplete) null else "Some tracks couldn't load. Retry.",
                     )
@@ -414,6 +429,19 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             }
         }
     }
+
+    private suspend fun hasLocalCopy(playlist: YouTubePlaylistResult): Boolean =
+        withContext(Dispatchers.IO) {
+            val wantedIds = playlist.tracks.mapNotNull { it.videoId.takeIf(String::isNotBlank) }.toSet()
+            playlistRepository.getAll().any { local ->
+                local.title.equals(playlist.title, ignoreCase = true) &&
+                    (
+                        (wantedIds.isNotEmpty() &&
+                            local.tracks.mapNotNull { it.youtubeVideoIdOrNull() }.any { it in wantedIds }) ||
+                            local.tracks.size == playlist.tracks.size
+                        )
+            }
+        }
 
     fun saveToLibrary() {
         val current = _uiState.value as? FeedPlaylistDetailUiState.Success ?: return
@@ -444,7 +472,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         }
     }
 
-    fun playTracks(tracks: List<YouTubeMusicTrack>, startIndex: Int = 0) {
+    fun playTracks(tracks: List<YouTubeMusicTrack>, startIndex: Int = 0, startShuffled: Boolean = false) {
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist ?: return
         if (tracks.isEmpty()) return
         markPlaylistPlayed(playlist)
@@ -452,7 +480,52 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             tracks = tracks.map { it.toPlayableTrack() },
             startIndex = startIndex.coerceIn(0, tracks.lastIndex),
             sourceLabel = playlist.title.ifBlank { "Feed mix" },
+            startShuffled = startShuffled,
         )
+    }
+
+    /** Turns the library bookmark off; the shared confirm dialog owns the warning. */
+    fun unsaveFromLibrary() {
+        val current = _uiState.value as? FeedPlaylistDetailUiState.Success ?: return
+        if (!current.savedToLibrary || current.isSaving) return
+        val playlistId = currentPlaylistId
+        _uiState.value = current.copy(isSaving = true, saveError = null)
+        viewModelScope.launch {
+            try {
+                val local = playlistRepository.getAll().firstOrNull { local ->
+                    local.title.equals(current.playlist.title, ignoreCase = true) &&
+                        local.tracks.mapNotNull { it.youtubeVideoIdOrNull() }.toSet() ==
+                        current.playlist.tracks.mapNotNull { it.videoId.takeIf(String::isNotBlank) }.toSet()
+                } ?: playlistRepository.getAll().firstOrNull {
+                    it.title.equals(current.playlist.title, ignoreCase = true)
+                }
+                val removed = local != null && runCatching { playlistRepository.delete(local.id) }.isSuccess
+                if (currentPlaylistId == playlistId) {
+                    _uiState.value = current.copy(
+                        isSaving = false,
+                        savedToLibrary = !removed,
+                        saveError = if (removed) null else "Couldn't remove playlist. Try again.",
+                    )
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                if (currentPlaylistId == playlistId) {
+                    _uiState.value = current.copy(isSaving = false, saveError = "Couldn't remove playlist. Try again.")
+                }
+            }
+        }
+    }
+
+    /** Deletes the downloaded copy of every track in this playlist. */
+    fun removeDownloads(tracks: List<YouTubeMusicTrack>): Int {
+        if (tracks.isEmpty()) return 0
+        viewModelScope.launch(Dispatchers.IO) {
+            tracks.forEach { track ->
+                runCatching { downloadManager.removeDownloadedTrack(track.title, track.artist) }
+            }
+        }
+        return tracks.size
     }
 
     fun shuffleTracks(tracks: List<YouTubeMusicTrack>) {

@@ -908,16 +908,7 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
             }
             .filter(::isCompatibleAudioCandidate)
             .filter { it.meetsBitrateLimit(maxBitrateBps) }
-            .sortedWith(
-                // DRC shares itag 251/140 with the full master, often at a higher
-                // bitrate, so bitrate alone kept picking the quiet variant.
-                compareBy<YouTubeAudioStream> { it.isDrc }
-                    .thenBy { it.isAdaptive }
-                    // Opus (webm) before AAC: at YouTube's ~130-160 kbps it is the
-                    // better codec, and listed bitrates differ by only a few kbps.
-                    .thenByDescending { it.mimeType?.contains("webm", ignoreCase = true) == true }
-                    .thenByDescending { it.bitrate },
-            )
+            .sortedWith(audioStreamPreference)
         noteAttempt("client=${client.name} compatibleCandidates=${candidates.size} cipherAllowed=$allowCipherFormats")
         // Probe full playback ranges before choosing a format. Tiny probes can
         // succeed even when the media request itself will receive HTTP 403.
@@ -1071,6 +1062,25 @@ internal fun InnerTubeMusicApi.isCompatibleAudioCandidate(stream: YouTubeAudioSt
             else -> false
         }
     }
+
+/**
+ * Audio rendition preference shared by every client path.
+ *
+ * DRC shares itag 251/140 with the full master, often at a higher bitrate,
+ * so bitrate alone picked the quiet variant. After that, prefer the highest
+ * real rendition: YouTube serves high-bitrate AAC (Premium) alongside 160
+ * kbps Opus, and an unconditional webm-first rule capped playback at 160.
+ * At the same rate Opus wins.
+ */
+internal val audioStreamPreference: Comparator<YouTubeAudioStream> =
+    compareBy<YouTubeAudioStream> { it.isDrc }
+        // Bitrate first: a progressive 128 kbps rendition must not beat a
+        // 320-384 kbps adaptive rendition just because it is progressive.
+        .thenByDescending { it.bitrate }
+        // Same rate: Opus is the better codec at YouTube's typical rates.
+        .thenByDescending { it.mimeType?.contains("webm", ignoreCase = true) == true }
+        // Last tie-break keeps the historical adaptive/progressive order stable.
+        .thenBy { it.isAdaptive }
 
 internal fun InnerTubeMusicApi.logStreamEvent(
         stage: String,

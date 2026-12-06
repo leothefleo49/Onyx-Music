@@ -2354,6 +2354,7 @@ class MusicPlayer @Inject constructor(
                             if (isSpatialAudioCodec(detectedCodec)) {
                                 updated = updated.copy(audioCodec = detectedCodec, isLossless = false)
                             } else if (!isSpatialAudioCodec(updated.audioCodec) && detectedCodec != null) {
+                                val currentCodec = updated.audioCodec?.uppercase(java.util.Locale.ROOT).orEmpty()
                                 val currentIsExplicit = isExplicitQuality(updated.audioCodec, updated.bitDepth, updated.samplingRateKHz)
                                 val detectedBadge = when {
                                     detectedCodec == "FLAC" && rateHz > 0 && sourceDepth != null -> {
@@ -2363,21 +2364,36 @@ class MusicPlayer @Inject constructor(
                                         ((sourceDepth ?: 0) > 16 || rateHz > 48_000) -> "HI-RES FLAC"
                                     else -> detectedCodec
                                 }
+                                // The decoder MIME is the truth for lossy audio.
+                                // A stale pill ("MP3 60 kbps") left over from the
+                                // previous track must never survive a decoder that
+                                // now says OPUS/AAC: it also blocked honest
+                                // bitrate upgrades from showing at all.
                                 val finalCodec = if (detectedCodec == "FLAC") {
                                     if (detectedBadge == "FLAC" && currentIsExplicit && updated.audioCodec?.contains("/") == true) {
                                         updated.audioCodec
                                     } else {
                                         detectedBadge
                                     }
-                                } else if (currentIsExplicit && updated.audioCodec != "FLAC" && updated.audioCodec != "HI-RES FLAC" && updated.audioCodec != "LOSSLESS") {
-                                    updated.audioCodec
                                 } else {
                                     detectedBadge
                                 }
+                                val codecMatchesDecoder = currentCodec == detectedCodec ||
+                                    (detectedCodec == "AAC" && currentCodec.startsWith("AAC"))
+                                // format.bitrate is the decoder's measured rate. Prefer
+                                // it; only reuse the resolved stream's rate when the
+                                // pill described this same codec. A nominal fallback
+                                // keeps a real codec from displaying with no rate.
+                                val lossyBitrate = bitrate
+                                    ?: updated.bitrateKbps.takeIf { codecMatchesDecoder }
+                                    ?: when (detectedCodec) {
+                                        "OPUS" -> 160
+                                        else -> null
+                                    }
                                 updated = updated.copy(
                                     audioCodec = finalCodec,
                                     bitDepth = manifestDepth ?: updated.bitDepth ?: sourceDepth,
-                                    bitrateKbps = if (detectedCodec == "FLAC") (updated.bitrateKbps ?: bitrate) else (updated.bitrateKbps ?: bitrate ?: if (detectedCodec == "OPUS") 160 else null),
+                                    bitrateKbps = if (detectedCodec == "FLAC") (updated.bitrateKbps ?: bitrate) else lossyBitrate,
                                     isLossless = detectedCodec == "FLAC",
                                 )
                             }
@@ -4728,7 +4744,7 @@ class MusicPlayer @Inject constructor(
         }
         resetPlayhead(0L, snapshot.queue.getOrNull(index)?.mediaIdKey())
         if (index in 0 until player.mediaItemCount) {
-            resolveAndPlayQueueItem(index)
+            resolveAndPlayQueueItem(index, manualNavigation = true)
         } else {
             playPendingQueueItem(index, _state.value)
         }
@@ -4836,9 +4852,7 @@ class MusicPlayer @Inject constructor(
             while (shuffleOrderPrev != null &&
                 shuffleGuard++ < player.mediaItemCount &&
                 (shuffleOrderPrev == fromIndex ||
-                    shuffleOrderPrev == pendingState.currentIndex ||
-                    (shuffleOrderPrev in 0 until player.mediaItemCount &&
-                        player.getMediaItemAt(shuffleOrderPrev).mediaId in unavailableMediaIds))
+                    shuffleOrderPrev == pendingState.currentIndex)
             ) {
                 shuffleOrderPrev = timeline.getPreviousWindowIndex(shuffleOrderPrev, Player.REPEAT_MODE_OFF, true)
                     .takeIf { it != C.INDEX_UNSET }
@@ -4863,9 +4877,8 @@ class MusicPlayer @Inject constructor(
             guard++ < player.mediaItemCount &&
             (candidatePrev == fromIndex ||
              candidatePrev == pendingState.currentIndex ||
-             (candidatePrev in 0 until player.mediaItemCount &&
-                 (player.getMediaItemAt(candidatePrev).mediaId in unavailableMediaIds ||
-                     (skipUserQueued && player.getMediaItemAt(candidatePrev).mediaId in userQueuedKeys))))
+             (skipUserQueued && candidatePrev in 0 until player.mediaItemCount &&
+                 player.getMediaItemAt(candidatePrev).mediaId in userQueuedKeys))
         ) {
             if (repeatOne) break
             candidatePrev = timeline.getPreviousWindowIndex(candidatePrev, player.repeatMode, player.shuffleModeEnabled).takeIf { it != C.INDEX_UNSET }
@@ -4883,7 +4896,7 @@ class MusicPlayer @Inject constructor(
             return
         }
         index.takeIf { it != C.INDEX_UNSET }?.let {
-            if (it in 0 until player.mediaItemCount) resolveAndPlayQueueItem(it)
+            if (it in 0 until player.mediaItemCount) resolveAndPlayQueueItem(it, manualNavigation = true)
             else playPendingQueueItem(it, pendingState)
         }
     }
@@ -4913,8 +4926,7 @@ class MusicPlayer @Inject constructor(
         while (candidateNext != null &&
             guard++ < player.mediaItemCount &&
             (candidateNext == fromIndex ||
-             candidateNext == pendingState.currentIndex ||
-             (candidateNext in 0 until player.mediaItemCount && player.getMediaItemAt(candidateNext).mediaId in unavailableMediaIds))
+             candidateNext == pendingState.currentIndex)
         ) {
             if (repeatOne) break
             candidateNext = timeline.getNextWindowIndex(candidateNext, player.repeatMode, player.shuffleModeEnabled).takeIf { it != C.INDEX_UNSET }
@@ -4931,7 +4943,7 @@ class MusicPlayer @Inject constructor(
             engineNext
         }
         index.takeIf { it != C.INDEX_UNSET }?.let {
-            if (it in 0 until player.mediaItemCount) resolveAndPlayQueueItem(it)
+            if (it in 0 until player.mediaItemCount) resolveAndPlayQueueItem(it, manualNavigation = true)
             else playPendingQueueItem(it, pendingState)
         }
     }
@@ -8903,6 +8915,12 @@ class MusicPlayer @Inject constructor(
             }
         }
         return entry.toPlayerStream().also { resolved ->
+            val playbackVideoId = resolved.youtubeCandidate?.videoId ?: entry.youtubeVideoId
+            if (track.title.isNotBlank() && playbackVideoId.isNotBlank()) {
+                // Remember the exact upload that just played so downloading the
+                // same row can reuse it instead of re-running a stricter search.
+                innerTube.rememberPlaybackIdentity(track.title, track.artist, playbackVideoId)
+            }
             val resolvedId = resolved.youtubeCandidate?.videoId
             val requestedId = requestedIdOverride
                 ?: track.videoId?.takeIf { it.isNotBlank() }

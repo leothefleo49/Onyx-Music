@@ -198,7 +198,7 @@ internal object TextMatch {
     /** Release-format suffixes ("Song - Single", "Song - EP") that never change the recording. */
     private val PACKAGING_WORDS = setOf("single", "ep", "album")
 
-    private val FEATURING_CLAUSE = Regex("(?i)[(\\[]\\s*(feat(?:uring)?|ft)\\.?\\s+.*?[)\\]]")
+    private val FEATURING_CLAUSE = Regex("(?i)[(\\[]\\s*(feat(?:uring)?|ft|with|w/)\\.?\\s+.*?[)\\]]")
     private val SOUNDTRACK_OR_OST_CLAUSE =
         Regex("(?i)[(\\[]\\s*(from\\s+[\"']?|ost\\b|original\\s+(?:motion\\s+picture\\s+)?soundtrack)[^)\\]]*[)\\]]")
     // Only strip harmless display/packaging clauses in baseTitle — NEVER strip remix/acoustic/live/piano/lofi!

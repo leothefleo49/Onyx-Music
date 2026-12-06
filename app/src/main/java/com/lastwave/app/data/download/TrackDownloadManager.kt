@@ -441,6 +441,16 @@ class TrackDownloadManager @Inject constructor(
         }
     }
 
+    /** Removes the offline copy (and row) for one track, if present. */
+    suspend fun removeDownloadedTrack(title: String, artist: String): Boolean = withContext(Dispatchers.IO) {
+        val key = makeDownloadKey(title, artist)
+        val entity = runCatching {
+            downloadedTrackDao.findByTrackKey(key)
+                ?: downloadedTrackDao.findByTitleAndArtist(title.trim(), artist.trim())
+        }.getOrNull() ?: return@withContext false
+        return@withContext deleteDownloadedTrack(entity) == DeleteDownloadResult.Deleted
+    }
+
     /** Called from the Downloads screen Retry action. */
     fun retryFailedDownload(key: String): Boolean {
         val request = synchronized(queueLock) {
@@ -1482,6 +1492,35 @@ class TrackDownloadManager @Inject constructor(
                         val isPlausibleTrack: (YouTubeMusicTrack) -> Boolean = { track ->
                             track.videoId.isNotBlank() && (track.videoId == videoId || TextMatch.isSafeTitleMatch(track.title, finalTitle, lookupArtist))
                         }
+                        // A row that just played already proved which upload is
+                        // the right recording. Reuse that identity before any
+                        // strict catalog search: the search can reject an upload
+                        // playback accepted (e.g. an official video whose title
+                        // carries a featured-artist clause).
+                        val recentlyPlayedId = innerTube.recentPlaybackVideoId(finalTitle, finalArtist)
+                            ?: runCatching {
+                                com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(
+                                    previewUrl = null,
+                                    trackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(finalTitle, finalArtist),
+                                )
+                            }.getOrNull()
+                        recentlyPlayedId?.takeIf { it.isNotBlank() }?.let { playedId ->
+                            candidateTracks.putIfAbsent(
+                                playedId,
+                                preloadedBestMatch?.takeIf { it.videoId == playedId }
+                                    ?: YouTubeMusicTrack(
+                                        videoId = playedId,
+                                        title = finalTitle,
+                                        artist = finalArtist,
+                                    ),
+                            )
+                            if (playedId != videoId) {
+                                android.util.Log.i(
+                                    "TrackDownloadManager",
+                                    "Reusing playback identity $playedId for $finalTitle by $finalArtist",
+                                )
+                            }
+                        }
                         videoId?.takeIf { it.isNotBlank() }?.let { candidateTracks[it] =
                             preloadedBestMatch?.takeIf { match -> match.videoId == it }
                                 ?: YouTubeMusicTrack(videoId = it, title = finalTitle, artist = finalArtist)
@@ -1495,6 +1534,35 @@ class TrackDownloadManager @Inject constructor(
                             innerTube.findDownloadCandidates(finalTitle, lookupArtist)
                         }.getOrDefault(emptyList()).filter(isPlausibleTrack).forEach { track ->
                             candidateTracks.putIfAbsent(track.videoId, track)
+                        }
+                        // YouTube (not just YouTube Music) search: official
+                        // uploads whose metadata the strict YTM catalog gate
+                        // rejects still make valid download sources. Require a
+                        // safe title match, or a verified artist plus a runtime
+                        // that is not a different recording.
+                        if (candidateTracks.size < 2) {
+                            runCatching {
+                                innerTube.searchVideos("$finalTitle $lookupArtist".trim(), limit = 12)
+                            }.getOrDefault(emptyList())
+                                .asSequence()
+                                .filter { track ->
+                                    track.videoId.isNotBlank() &&
+                                        track.videoId !in candidateTracks &&
+                                        (
+                                            TextMatch.isSafeTitleMatch(track.title, finalTitle, lookupArtist) ||
+                                                (
+                                                    lookupArtist.isNotBlank() &&
+                                                        TextMatch.isVerifiedArtistMatch(track.artist, lookupArtist, track.title) &&
+                                                        !TextMatch.isSevereDurationMismatch(
+                                                            expectedMs = callerDurationMs,
+                                                            candidateSec = track.durationSeconds,
+                                                            hasVerifiedArtistMatch = true,
+                                                        )
+                                                    )
+                                            )
+                                }
+                                .take(4)
+                                .forEach { track -> candidateTracks.putIfAbsent(track.videoId, track) }
                         }
                         // Last resort: legacy single strict match (kept for metadata only).
                         if (candidateTracks.isEmpty()) {

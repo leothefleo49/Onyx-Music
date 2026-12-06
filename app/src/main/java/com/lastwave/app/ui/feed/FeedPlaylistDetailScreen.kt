@@ -1,5 +1,6 @@
 package com.lastwave.app.ui.feed
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -43,6 +45,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -205,10 +208,11 @@ fun FeedPlaylistDetailScreen(
                 }
                 PlaylistContent(
                     playlist = current.playlist,
-                    onPlay = viewModel::playTracks,
-                    onShuffle = viewModel::shuffleTracks,
+                    onPlay = { tracks, index, shuffled -> viewModel.playTracks(tracks, index, shuffled) },
                     onSave = viewModel::saveToLibrary,
+                    onUnsave = viewModel::unsaveFromLibrary,
                     onDownloadAll = viewModel::downloadAll,
+                    onRemoveDownloads = viewModel::removeDownloads,
                     isSaving = current.isSaving,
                     savedToLibrary = current.savedToLibrary,
                     saveError = current.saveError,
@@ -252,16 +256,25 @@ private object OnlinePlaylistSortMemory {
 @Composable
 private fun PlaylistContent(
     playlist: YouTubePlaylistResult,
-    onPlay: (List<YouTubeMusicTrack>, Int) -> Unit,
-    onShuffle: (List<YouTubeMusicTrack>) -> Unit,
+    onPlay: (List<YouTubeMusicTrack>, Int, Boolean) -> Unit,
     onSave: () -> Unit,
+    onUnsave: () -> Unit,
     onDownloadAll: (List<YouTubeMusicTrack>) -> Int,
+    onRemoveDownloads: (List<YouTubeMusicTrack>) -> Int,
     isSaving: Boolean,
     savedToLibrary: Boolean,
     saveError: String?,
     topInset: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
+    val playbackState by musicPlayer.chromeState.collectAsStateWithLifecycle()
+    val isThisPlaylistActive = playbackState.sourceLabel == playlist.title
+    var shuffleRequested by remember(playlist.id) { mutableStateOf(false) }
+    val shuffleOn = if (isThisPlaylistActive) playbackState.shuffleEnabled else shuffleRequested
+    var downloadTriggered by remember(playlist.id) { mutableStateOf(false) }
+    var showRemoveDownloadsConfirm by remember(playlist.id) { mutableStateOf(false) }
+    var showUnsaveConfirm by remember(playlist.id) { mutableStateOf(false) }
     val savedSort = remember(playlist.id) { OnlinePlaylistSortMemory.load(context, playlist.id) }
     var sortMode by remember(playlist.id) { mutableStateOf(savedSort.first) }
     var sortAscending by remember(playlist.id) { mutableStateOf(savedSort.second) }
@@ -341,7 +354,6 @@ private fun PlaylistContent(
                     playlist.id.startsWith("spotify:") ||
                     playlist.id == "yt_liked" ||
                     playlist.id == "yt_recent"
-                var downloadTriggered by remember(playlist.id) { mutableStateOf(false) }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -353,32 +365,42 @@ private fun PlaylistContent(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         FilledTonalIconButton(
-                            onClick = { onShuffle(displayedTracks) },
+                            onClick = {
+                                if (isThisPlaylistActive) {
+                                    musicPlayer.toggleShuffle()
+                                } else {
+                                    shuffleRequested = !shuffleRequested
+                                }
+                            },
                             enabled = displayedTracks.isNotEmpty(),
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                containerColor = if (shuffleOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = if (shuffleOn) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
                             ),
                             modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 Icons.Filled.Shuffle,
                                 contentDescription = stringResource(R.string.feed_shuffle),
-                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(21.dp),
                             )
                         }
 
                         FilledTonalIconButton(
                             onClick = {
-                                val count = onDownloadAll(displayedTracks)
-                                if (count > 0) {
-                                    downloadTriggered = true
-                                    android.widget.Toast.makeText(
-                                        context,
-                                        "Downloading $count tracks",
-                                        android.widget.Toast.LENGTH_SHORT,
-                                    ).show()
+                                if (downloadTriggered) {
+                                    showRemoveDownloadsConfirm = true
+                                } else {
+                                    val count = onDownloadAll(displayedTracks)
+                                    if (count > 0) {
+                                        downloadTriggered = true
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Downloading $count tracks",
+                                            android.widget.Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
                                 }
                             },
                             enabled = displayedTracks.isNotEmpty(),
@@ -398,8 +420,10 @@ private fun PlaylistContent(
 
                         if (!isAlreadySynced) {
                             FilledTonalIconButton(
-                                onClick = onSave,
-                                enabled = !isSaving && !savedToLibrary && displayedTracks.isNotEmpty(),
+                                onClick = {
+                                    if (savedToLibrary) showUnsaveConfirm = true else onSave()
+                                },
+                                enabled = !isSaving && displayedTracks.isNotEmpty(),
                                 shape = CircleShape,
                                 colors = IconButtonDefaults.filledTonalIconButtonColors(
                                     containerColor = if (savedToLibrary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
@@ -442,7 +466,7 @@ private fun PlaylistContent(
                     }
 
                     Surface(
-                        onClick = { onPlay(displayedTracks, 0) },
+                        onClick = { onPlay(displayedTracks, 0, shuffleOn) },
                         enabled = displayedTracks.isNotEmpty(),
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary,
@@ -566,7 +590,7 @@ private fun PlaylistContent(
                 title = track.title,
                 subtitle = track.artistAndAlbum(),
                 position = groupPositionFor(index, displayedTracks.size),
-                onClick = { onPlay(displayedTracks, index) },
+                onClick = { onPlay(displayedTracks, index, shuffleOn) },
                 onLongClick = { menuTrack = track },
                 onSwipeToQueue = {
                     musicPlayer.addToQueue(track.toPlayableTrack())
@@ -639,11 +663,47 @@ private fun PlaylistContent(
                     artworkUrl = track.artworkUrl,
                     videoId = track.videoId.takeIf(String::isNotBlank),
                     sourceLabel = playlist.title.ifBlank { "Mix" },
-                    onPlay = { onPlay(displayedTracks, trayIndex) },
+                    onPlay = { onPlay(displayedTracks, trayIndex, shuffleOn) },
                 ),
                 onDismiss = { miniTrayIndex = null },
             )
         }
+    }
+
+    if (showRemoveDownloadsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRemoveDownloadsConfirm = false },
+            title = { Text("Remove downloads?") },
+            text = { Text("This removes the downloaded copies of every song in this playlist from this device. The playlist itself stays.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRemoveDownloadsConfirm = false
+                    val removed = onRemoveDownloads(displayedTracks)
+                    downloadTriggered = false
+                    Toast.makeText(context, "Removed $removed downloads", Toast.LENGTH_SHORT).show()
+                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveDownloadsConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showUnsaveConfirm) {
+        AlertDialog(
+            onDismissRequest = { showUnsaveConfirm = false },
+            title = { Text("Remove from library?") },
+            text = { Text("This removes the saved copy of this playlist from your Onyx library. Your streaming playlist is not changed.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showUnsaveConfirm = false
+                    onUnsave()
+                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnsaveConfirm = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

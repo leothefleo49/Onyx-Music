@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.5.9] - 2026-12-06
+
+### Playback starts where you tapped, every time
+* **Fixed songs starting 6-7 seconds in** (`MusicPlayer`, `MusicPlayerQueue`): an explicit row tap, queue tap, Previous/Next, Android Auto or widget skip now always seeks to the requested start position instead of preserving a loader-started position from a preloaded/reused player item.
+* **Previous/Next no longer skip past the track you asked for** (`MusicPlayer`): manual navigation no longer consults the transient "unavailable" blacklist or history-skip filters. If the chosen track genuinely fails, it stays selected with a retryable error instead of jumping to a different song.
+* **Manual navigation gets a fresh attempt** (`MusicPlayerQueue`): a user-selected row clears its previous failure marker and disables auto-advance for that attempt, so one bad network moment cannot permanently blacklist a song.
+
+### "family ties" and songs already playing now download
+* **Playback identity fallback** (`InnerTubeMusicApi`, `MusicPlayer`, `TrackDownloadManager`): playback now records the exact YouTube upload it resolved. Downloads try that proven identity first, including the persistent beat-match confirmation, instead of re-running a stricter search that can reject the same upload.
+* **YouTube-wide download fallback** (`TrackDownloadManager`): when the YouTube Music catalog gate finds nothing, the official YouTube search is tried with a safe title match or verified-artist + runtime check, so official videos with featured-artist clauses are still downloadable.
+* **Featured "with" clauses are packaging, not a different song** (`TextMatch`): `(with Kendrick Lamar)` is stripped the same way as `(feat. ...)` for matching, which fixes Family Ties and similar credits.
+
+### Real quality in the pill, and higher-quality sources
+* **The decoder MIME is now authoritative for lossy audio** (`MusicPlayer`): a stale `MP3 60 kbps` pill from the previous track can no longer overwrite an OPUS/AAC decoder, and the displayed bitrate now tracks the actual decoded stream.
+* **Highest real rendition wins** (`InnerTubeMusicApiStreamResolver`): the audio selector no longer prefers a 128 kbps progressive stream (or standard 160 kbps Opus) over a higher-bitrate adaptive AAC rendition. Equal-rate ties still prefer Opus.
+
+### Library cold start is complete on the first frame
+* **No more half-library flash** (`PlaylistViewModel`): YouTube Music and Spotify collectors can no longer publish a remote-only library before Room has finished reading local playlists. The initial Library update includes local playlists, Liked Songs and Downloads together.
+
+### Playlist action buttons are toggles
+* **Shuffle, Download and Bookmark toggle without starting playback** (`FeedPlaylistDetailScreen`, `PlaylistDetailScreen`, `FeedPlaylistDetailViewModel`, `PlaylistViewModel`): tapping Shuffle only sets the mode used by the next Play; Download turns on/off with a confirmation before removing copies; the library bookmark turns off through the existing warning dialog. Feed/imported playlists now recognize when they are already saved.
+
+### Verification
+* Added `AudioStreamPreferenceTest` and Family Ties title-credit coverage in `TextMatchTest`.
+
 ## [1.5.8] - 2026-12-05
 
 ### Playback never gets stuck on a dead exclusive output

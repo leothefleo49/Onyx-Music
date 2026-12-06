@@ -76,6 +76,13 @@ import javax.inject.Singleton
  * are therefore bootstrapped from music.youtube.com and cached instead of
  * permanently tying search to a stale build identifier.
  */
+internal data class RecentPlaybackIdentity(
+    val videoId: String,
+    val title: String,
+    val artist: String,
+    val recordedAtMs: Long,
+)
+
 @Singleton
 class InnerTubeMusicApi @Inject constructor(
     internal val http: OkHttpClient,
@@ -106,6 +113,12 @@ class InnerTubeMusicApi @Inject constructor(
     )
     internal val failedClientsUntil = ConcurrentHashMap<String, Long>()
     internal val lastResolvedStreams = ConcurrentHashMap<String, YouTubeAudioStream>()
+    /**
+     * Successful playback identities, newest last. Downloads consult this so
+     * a track that is already playing can always be downloaded even when the
+     * strict YouTube search would reject the upload that playback accepted.
+     */
+    private val recentPlaybackIdentities = ConcurrentHashMap<String, RecentPlaybackIdentity>()
     @Volatile internal var lastSuccessfulClientName: String? = null
     @Volatile internal var lastVideoClientName: String? = null
     @Volatile internal var cachedVideoCipherContext: PlaybackCipherContext? = null
@@ -204,6 +217,47 @@ class InnerTubeMusicApi @Inject constructor(
             streamCache.clear()
         }
     }
+
+    /** Records the exact upload playback just proved and resolved for a track. */
+    fun rememberPlaybackIdentity(title: String, artist: String, videoId: String) {
+        if (title.isBlank() || videoId.isBlank()) return
+        val key = playbackIdentityKey(title, artist)
+        if (recentPlaybackIdentities.size >= MAX_RECENT_PLAYBACK_IDENTITIES && !recentPlaybackIdentities.containsKey(key)) {
+            recentPlaybackIdentities.entries
+                .minByOrNull { it.value.recordedAtMs }
+                ?.let { recentPlaybackIdentities.remove(it.key, it.value) }
+        }
+        recentPlaybackIdentities[key] = RecentPlaybackIdentity(
+            videoId = videoId,
+            title = title.trim(),
+            artist = artist.trim(),
+            recordedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    /** The videoId playback resolved for this exact track, if it played recently. */
+    fun recentPlaybackVideoId(title: String, artist: String): String? {
+        if (title.isBlank()) return null
+        recentPlaybackIdentities[playbackIdentityKey(title, artist)]?.videoId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        // Artist punctuation/credits drift between catalog and queue sources.
+        // Accept only an unambiguous title+artist match from the same session.
+        val wantedTitle = TextMatch.normalize(TextMatch.baseTitle(title))
+        val wantedArtist = TextMatch.normalize(artist)
+        if (wantedTitle.isBlank() || wantedArtist.isBlank()) return null
+        return recentPlaybackIdentities.values.asSequence()
+            .filter { identity ->
+                TextMatch.normalize(TextMatch.baseTitle(identity.title)) == wantedTitle &&
+                    TextMatch.isVerifiedArtistMatch(identity.artist, artist, identity.title)
+            }
+            .maxByOrNull { it.recordedAtMs }
+            ?.videoId
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun playbackIdentityKey(title: String, artist: String): String =
+        "${TextMatch.normalize(title)}|${TextMatch.normalize(artist)}"
 
     /** Marks the exact extractor/client that produced a rejected URL, then
      * clears its state so the next attempt cannot pick the same stale result. */
@@ -3414,6 +3468,7 @@ class InnerTubeMusicApi @Inject constructor(
         const val MAX_STREAM_CACHE_ENTRIES = 64
         const val STREAM_TTL_MS = 4 * 60 * 60 * 1000L
         const val MAX_MATCH_CACHE_ENTRIES = 1024
+        const val MAX_RECENT_PLAYBACK_IDENTITIES = 64
         const val FALLBACK_TOKEN_SESSION = "lastwave_session"
         const val NEWPIPE_SOURCE = "NEWPIPE"
         const val ANONYMOUS_AUTH_SCOPE = "anonymous"
