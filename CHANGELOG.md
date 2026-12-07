@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.1.1] - 2026-12-06
+
+### Car → headphones handoff no longer skips the rest of a song
+* **External-output loss is not a track end** (`MusicPlayer`): when a car/Bluetooth device disconnects and Android falls back to the phone speaker, a transient `STATE_ENDED` can no longer auto-advance to the next song. The current song is held until playback resumes.
+* **Resume continues the same song and position** (`MusicPlayer`): the paused media id and playhead are captured when the output disappears. If the player reports `ENDED` after a handoff, resuming seeks back to that position instead of restarting at 0:00 or jumping to the next track.
+* **Handoff marker** (`MusicPlayer`, `AudioOutputRouteMonitor`): external → speaker fallback now records the noisy-pause marker, so the existing headphone/car auto-resume path works even when a zero-volume event races the Bluetooth disconnect.
+
 ## [1.6.1] - 2026-12-06
 
 ### Adding one song to many Spotify playlists

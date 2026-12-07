@@ -868,6 +868,10 @@ class MusicPlayer @Inject constructor(
     @Volatile private var lastPausedOutputRouteKey: String? = null
     /** Audio output route signature where audio last actively rendered (survives BT -> Speaker -> Headphones hops). */
     @Volatile private var lastRenderedOutputRouteKey: String? = null
+    /** Item + position captured when an output route was lost, so a later
+     *  headphone/car resume continues the same song instead of its successor. */
+    @Volatile private var lastPausedMediaId: String? = null
+    @Volatile private var lastPausedPositionMs = 0L
     /** Set when the active network changed (e.g. Cellular in car -> Home Wi-Fi) while playback was paused. */
     @Volatile private var networkChangedWhilePaused = false
     /** Tracks frozen STATE_BUFFERING / isLoading stalls where neither playhead nor buffer advances. */
@@ -1342,6 +1346,8 @@ class MusicPlayer @Inject constructor(
                 lastPausedOutputRouteKey = null
                 lastRenderedOutputRouteKey = currentAudioRouteKey()
                 networkChangedWhilePaused = false
+                lastPausedMediaId = null
+                lastPausedPositionMs = 0L
                 recordSessionPlayedTrack(_state.value.current)
                 resetRenderWatchdog()
             }
@@ -1366,6 +1372,12 @@ class MusicPlayer @Inject constructor(
                 if (lastPausedAtElapsedMs <= 0L) {
                     lastPausedAtElapsedMs = SystemClock.elapsedRealtime()
                     lastPausedOutputRouteKey = currentAudioRouteKey()
+                    if (playerDelegate.isInitialized() && player.playbackState != Player.STATE_ENDED) {
+                        lastPausedMediaId = player.currentMediaItem?.mediaId
+                        lastPausedPositionMs = runCatching { player.currentPosition }
+                            .getOrDefault(0L)
+                            .coerceAtLeast(0L)
+                    }
                 }
                 if (playWhenReadyChangeReason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
                     lastNoisyPauseAtElapsedMs = SystemClock.elapsedRealtime()
@@ -2572,6 +2584,17 @@ class MusicPlayer @Inject constructor(
                 if (prev != null && prev.deviceKey != output.deviceKey) {
                     onMain {
                         if (!playerDelegate.isInitialized() || isCasting) return@onMain
+                        // Car/headset disappeared and Android fell back to the
+                        // phone speaker. Mark this as a handoff pause so a
+                        // later headphone connection can resume the SAME song,
+                        // and so a transient STATE_ENDED cannot advance it.
+                        if (prev.routeKind != AudioRouteKind.SPEAKER &&
+                            output.routeKind == AudioRouteKind.SPEAKER &&
+                            lastPausedAtElapsedMs == 0L
+                        ) {
+                            lastNoisyPauseAtElapsedMs = SystemClock.elapsedRealtime()
+                            lastNoisyPauseDeviceKey = output.deviceKey
+                        }
                         applyDacRoutingFor(currentSourceRateHz())
                         updateSignalPath()
 
@@ -4025,6 +4048,14 @@ class MusicPlayer @Inject constructor(
         return "${out.routeKind.name}:${out.deviceKey}"
     }
 
+    /** True while audio that was rendering on a car/headset is falling back to the phone speaker. */
+    private fun externalOutputJustLost(): Boolean {
+        val out = outputRouteMonitor.activeOutput.value
+        if (out.routeKind != AudioRouteKind.SPEAKER) return false
+        val rendered = lastRenderedOutputRouteKey ?: return false
+        return !rendered.startsWith("${AudioRouteKind.SPEAKER.name}:")
+    }
+
     /**
      * Authoritative check for external MediaSession / Bluetooth AVRCP (e.g., Tesla):
      * returns true ONLY when audio output is genuinely advancing (not parked in IDLE,
@@ -4204,7 +4235,26 @@ class MusicPlayer @Inject constructor(
             }
         }
         if (player.playbackState == Player.STATE_ENDED) {
-            seekTo(0)
+            val currentId = player.currentMediaItem?.mediaId
+            val playerDur = runCatching { player.duration }.getOrDefault(0L)
+            val replayAt = lastPausedPositionMs.takeIf { position ->
+                position > 0L &&
+                    lastPausedMediaId == currentId &&
+                    (playerDur <= 0L || position < playerDur - 1_000L)
+            }
+            if (replayAt != null && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
+                val index = player.currentMediaItemIndex
+                android.util.Log.i(
+                    "MusicPlayer",
+                    "Resuming '$currentId' at ${replayAt}ms after an output handoff instead of restarting/advancing",
+                )
+                lastSeekTargetMs = replayAt
+                lastSeekAtElapsedMs = SystemClock.elapsedRealtime()
+                player.seekTo(index, replayAt)
+                resetPlayhead(replayAt, currentId)
+            } else {
+                seekTo(0)
+            }
             player.prepare()
         } else if (shouldReanchorSink && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
             // Re-anchor with a same-position seek so Android flushes any pre-Bluetooth AudioTrack
@@ -4279,6 +4329,12 @@ class MusicPlayer @Inject constructor(
             }
             lastPausedAtElapsedMs = SystemClock.elapsedRealtime()
             lastPausedOutputRouteKey = currentAudioRouteKey()
+            if (playerDelegate.isInitialized() && player.playbackState != Player.STATE_ENDED) {
+                lastPausedMediaId = player.currentMediaItem?.mediaId
+                lastPausedPositionMs = runCatching { player.currentPosition }
+                    .getOrDefault(0L)
+                    .coerceAtLeast(0L)
+            }
             _state.update { it.copy(isPlaying = false, isBuffering = false) }
             checkpointPodcastProgress()
             val pausedSnap = _state.value
@@ -6612,6 +6668,19 @@ class MusicPlayer @Inject constructor(
         // never auto-advance or skip past it.
         if (currentUriScheme == "lastwave") return
         if (mediaId != null && resolvingMediaIds.containsKey(mediaId)) return
+        // Car/Bluetooth -> phone speaker is not a natural end. Android can
+        // deliver STATE_ENDED while the output is disappearing; hold the song
+        // until the user (or a new headphone/car route) resumes it.
+        if (lastPausedAtElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() - lastPausedAtElapsedMs <= ROUTE_LOSS_END_HOLD_MS &&
+            externalOutputJustLost()
+        ) {
+            android.util.Log.i(
+                "MusicPlayer",
+                "Holding natural end for '${_state.value.current?.title}' while external audio output is gone",
+            )
+            return
+        }
 
         // REPEAT_ONE loops the same track: always replay the current item, never advance
         if (player.repeatMode == Player.REPEAT_MODE_ONE || _state.value.repeatMode == Player.REPEAT_MODE_ONE) {
@@ -11926,6 +11995,8 @@ class MusicPlayer @Inject constructor(
         /** Tail window where a pinned READY+playWhenReady state counts as a
          *  missed natural advance and triggers the lossless-first watchdog. */
         const val END_OF_TRACK_STALL_THRESHOLD_MS = 750L
+        /** A car/headset disconnect is not a natural track end for this long. */
+        const val ROUTE_LOSS_END_HOLD_MS = 60_000L
     /** A tail this far short of the expected duration is a premature end. */
     const val PREMATURE_END_TOLERANCE_MS = 1_500L
     /** Replays of the same tail before the track is accepted as finished. */
