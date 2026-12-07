@@ -65,28 +65,33 @@ import javax.inject.Singleton
 
 internal fun InnerTubeMusicApi.parseSongRenderers(root: JsonElement): List<YouTubeMusicTrack> {
         val songs = mutableListOf<YouTubeMusicTrack>()
-        val cardRenderers = mutableListOf<JsonObject>()
-        collectObjects(root, "musicCardShelfRenderer", cardRenderers)
-        songs.addAll(cardRenderers.mapNotNull(::parseCardShelfSong))
+        val collected = collectObjectsMulti(
+            root,
+            setOf(
+                "musicCardShelfRenderer",
+                "musicResponsiveListItemRenderer",
+                "playlistPanelVideoRenderer",
+                "playlistVideoRenderer",
+                "videoRenderer",
+                "compactVideoRenderer",
+            ),
+        )
+        songs.addAll(collected.getValue("musicCardShelfRenderer").mapNotNull(::parseCardShelfSong))
 
-        val renderers = mutableListOf<JsonObject>()
-        collectObjects(root, "musicResponsiveListItemRenderer", renderers)
-        songs.addAll(renderers.filterNot(::isSuggestionItem).mapNotNull(::parseSong))
+        songs.addAll(
+            collected.getValue("musicResponsiveListItemRenderer")
+                .filterNot(::isSuggestionItem)
+                .mapNotNull(::parseSong),
+        )
 
-
-        val queueRenderers = mutableListOf<JsonObject>()
-        collectObjects(root, "playlistPanelVideoRenderer", queueRenderers)
-        songs.addAll(queueRenderers.mapNotNull(::parsePlaylistPanelSong))
-
-        val ytVideos = mutableListOf<JsonObject>()
-        collectObjects(root, "playlistVideoRenderer", ytVideos)
-        songs.addAll(ytVideos.mapNotNull(::parsePlaylistVideoRenderer))
+        songs.addAll(collected.getValue("playlistPanelVideoRenderer").mapNotNull(::parsePlaylistPanelSong))
+        songs.addAll(collected.getValue("playlistVideoRenderer").mapNotNull(::parsePlaylistVideoRenderer))
 
         if (songs.isEmpty()) {
-            val generalVideos = mutableListOf<JsonObject>()
-            collectObjects(root, "videoRenderer", generalVideos)
-            collectObjects(root, "compactVideoRenderer", generalVideos)
-            songs.addAll(generalVideos.mapNotNull(::parseVideoRenderer))
+            songs.addAll(
+                (collected.getValue("videoRenderer") + collected.getValue("compactVideoRenderer"))
+                    .mapNotNull(::parseVideoRenderer),
+            )
         }
         return songs.distinctBy { it.videoId }.filter { it.videoId.isNotBlank() }
     }

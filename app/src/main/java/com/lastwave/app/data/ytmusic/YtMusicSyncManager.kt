@@ -532,8 +532,8 @@ class YtMusicSyncManager @Inject constructor(
     private companion object {
         const val TAG = "YtMusicSyncManager"
         const val DEBOUNCE_MS = 750L
-        const val INITIAL_DELAY_MS = 8_000L
-        const val PERIODIC_INTERVAL_MS = 5L * 60_000L
+        const val INITIAL_DELAY_MS = 15_000L
+        const val PERIODIC_INTERVAL_MS = 10L * 60_000L
         const val WRITE_PACE_MS = 350L
         const val NEGATIVE_MATCH_TTL_MS = 6 * 60 * 60_000L
         const val MATCH_CONCURRENCY = 3

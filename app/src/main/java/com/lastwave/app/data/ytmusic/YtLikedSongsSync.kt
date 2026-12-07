@@ -389,8 +389,12 @@ class YtLikedSongsSync @Inject constructor(
 
     private companion object {
         val JOURNAL_KEY = stringPreferencesKey("yt_liked_songs_journal_v1")
-        const val RESUME_PULL_COOLDOWN_MS = 5_000L
-        const val REMOTE_PULL_COOLDOWN_MS = 15_000L
-        const val FOREGROUND_PULL_MS = 30_000L
+        // Fetching Liked Music pages through the whole account every 15-30s was
+        // a continuous browse storm (1,300+ /browse calls in one session) and
+        // competed with playback. Likes are still written immediately; only the
+        // remote reconciliation is paced.
+        const val RESUME_PULL_COOLDOWN_MS = 30_000L
+        const val REMOTE_PULL_COOLDOWN_MS = 180_000L
+        const val FOREGROUND_PULL_MS = 300_000L
     }
 }

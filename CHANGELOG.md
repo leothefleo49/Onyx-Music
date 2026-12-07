@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.6.1.2] - 2026-12-06
+
+### Search is fast while you type
+* **Results appear on the first pause** (`SearchViewModel`, `SearchRepository`): a lightweight YouTube Music + on-device search paints songs after ~160 ms. The full multi-source search now waits until typing settles for 650 ms instead of firing every 180 ms.
+* **Cancelled searches really stop** (`SearchRepository`, `InnerTubeMusicApi`): provider failures still fall back quietly, but `CancellationException` is no longer swallowed. That bug let every old keystroke keep running and launch its own fallback requests (one session issued 847 YouTube search calls).
+* **Fewer background stream warm-ups** (`MusicPlayer`): search now warms only two visible songs after a longer dwell, so it no longer competes with playback resolution.
+* **Lower JSON memory** (`InnerTubeJsonExtensions`, `InnerTubeMusicApiParsers`): renderers are collected in one iterative pass instead of five recursive walks, and suggestion detection allocates no intermediate lists. The 512 MB heap crash in playlist parsing is gone.
+
+### Player and search no longer overlap
+* **Search focus is released on play** (`SearchScreen`, `PlayerHost`): tapping a result clears the field and hides the keyboard; opening the full player also clears focus and hides the IME.
+* **Keyboard can no longer pop back over the player** (`SearchScreen`, `PlayerHost`): the search screen now observes the full-player visibility state and never requests focus while the player sheet is open, including after an activity or inset recreation.
+* **Taps cannot reach the screen underneath** (`PlayerHost`): a full-size pointer shield sits below the player layer, so blank areas of the sheet can no longer activate the search pill or other rows behind it.
+
+### Catalog rows always find something to play
+* **Duplicate Spotify/Deezer rows removed** (`SearchRepository`): mixed search merged songs by provider ID, so the same song could appear twice - a playable YouTube row and a catalog row with no video ID. Tracks are now deduped by normalized title + artist, with the playable row winning.
+* **No more "No playable match found" on tap** (`SearchRepository`, `SearchViewModel`): a catalog row without a video ID is resolved before playback. If YouTube has no match, Audius is tried as a full-length stream fallback.
+* **Downloads get the same last resort** (`TrackDownloadManager`): when YouTube candidates exist but every rendition fails, the download now falls back to Audius instead of reporting the whole song as unrecognised.
+
+### Less background churn
+* **Liked Music and library sync paced** (`YtLikedSongsSync`, `YtMusicLibraryManager`, `YtMusicSyncManager`): a large account was paginating Liked Music every 15-30 seconds (1,300+ browse calls in one session). Writes remain immediate; remote reconciliation is now 3-10 minutes.
+* **Spotify reconciliation paced** (`SpotifyLikedSongsSync`): background polls moved from 2 to 5 minutes, with a 60-second resume cooldown, reducing HTTP 429 storms.
+* **High-heap guard** (`MusicPlayer`, `LyricsRepository`): under memory pressure the player reuses its queue snapshot and trims non-essential image/InnerTube caches instead of allocating a fresh queue on every event. Lyrics caches are smaller and bounded.
+
+### Update handoff is immediate and blocking
+* **Finalize no longer leaves a tappable dialog behind** (`AppUpdateManager`, `AppUpdateDialog`): pressing Finalize immediately replaces the update dialog with a non-dismissible "Opening Android installer" surface and disables the button.
+* **No repeated Finalize prompts during install** (`AppUpdateManager`): the pending-confirmation callback keeps the handoff surface instead of re-showing the update dialog under Android's prompt.
+* **The handoff clears when Android is done** (`AppUpdateManager`): success, cancel, and failure all release the surface; returning from a FileProvider installer also clears it instead of leaving it up for several extra seconds.
+
 ## [1.6.1.1] - 2026-12-06
 
 ### Car → headphones handoff no longer skips the rest of a song

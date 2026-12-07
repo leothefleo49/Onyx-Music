@@ -822,8 +822,10 @@ class YtMusicLibraryManager @Inject constructor(
 const val LIKED_MUSIC_ARTWORK =
     "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-songs-delhi-1200.png"
         const val PLAYLIST_CONTENT_VERSION = 2
-        const val REALTIME_REFRESH_MS = 120_000L
-        const val RESUME_REFRESH_COOLDOWN_MS = 20_000L
+        // Library browse is expensive on large accounts. Keep it fresh, but do
+        // not paginate the whole library every two minutes while music plays.
+        const val REALTIME_REFRESH_MS = 300_000L
+        const val RESUME_REFRESH_COOLDOWN_MS = 60_000L
         const val ARTWORK_RETRY_DELAY_MS = 5 * 60 * 1000L
         const val OWNED_PLAYLIST_CACHE_TTL_MS = 10 * 60 * 1000L
     }

@@ -33,8 +33,10 @@ private const val TAG = "SpotifyLiveSync"
 private const val PREFS_NAME = "onyx_spotify_liked_sync_v1"
 private const val KEY_ENTRIES = "liked_entries_json"
 private const val KEY_LAST_SYNC = "last_sync_ms"
-private const val FOREGROUND_POLL_MS = 120_000L
-private const val RESUME_SYNC_COOLDOWN_MS = 3_000L
+// Spotify's REST API 429s quickly when a large library is re-paginated.
+// Writes still happen immediately; background reconciliation is gentler.
+private const val FOREGROUND_POLL_MS = 300_000L
+private const val RESUME_SYNC_COOLDOWN_MS = 60_000L
 private const val STALE_LIKES_FALLBACK_MS = 5L * 60_000L
 private const val PARTIAL_LIKES_BACKOFF_MS = 10L * 60_000L
 private val SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX =

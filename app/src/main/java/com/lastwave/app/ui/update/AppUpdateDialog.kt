@@ -6,10 +6,13 @@ import android.content.Context
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -24,6 +27,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -39,6 +43,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -71,6 +76,13 @@ class AppUpdateDialogViewModel @Inject constructor(
 @Composable
 fun AppUpdateDialogHost(viewModel: AppUpdateDialogViewModel = hiltViewModel()) {
     val info by viewModel.info.collectAsStateWithLifecycle()
+    // Finalize has been pressed: Android is preparing or showing its own
+    // installer. Replace the tappable dialog with a blocking handoff surface
+    // so the same button cannot flash back or be pressed twice.
+    if (info.isInstallerHandoff) {
+        InstallerHandoffDialog(info)
+        return
+    }
     val shouldShow = info.showDialog && (info.isUpdateAvailable || info.hasPendingConfirmation || info.isStagedReady)
     if (!shouldShow) return
     val context = LocalContext.current
@@ -95,6 +107,60 @@ fun AppUpdateDialogHost(viewModel: AppUpdateDialogViewModel = hiltViewModel()) {
             manager.hideDialog()
         },
     )
+}
+
+@Composable
+private fun InstallerHandoffDialog(info: UpdateInfo) {
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        BackHandler(enabled = true) { /* Android's installer owns this step. */ }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.62f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp)
+                    .widthIn(max = 420.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(42.dp))
+                    Text(
+                        text = "Opening Android installer",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = info.installMessage
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "Confirm the update in Android. Onyx will continue automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "This screen is locked until Android finishes.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -309,7 +375,10 @@ private fun AppUpdateDialog(
                         info.isStagedReady -> "Finalize Update"
                         else -> "Download & Update"
                     }
-                    Button(onClick = onPrimaryAction, enabled = !info.isInstalling) {
+                    Button(
+                        onClick = onPrimaryAction,
+                        enabled = !info.isInstalling && !info.isInstallerHandoff,
+                    ) {
                         Text(primaryLabel)
                     }
                 }

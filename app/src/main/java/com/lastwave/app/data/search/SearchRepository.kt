@@ -135,6 +135,99 @@ class SearchRepository @Inject constructor(
         emptyList()
     }
 
+    /**
+     * The first, tiny search used while the user is still typing. It asks only
+     * YouTube Music (one request) and the on-device index, so results appear
+     * immediately instead of waiting for Spotify/Deezer/lyrics enrichment.
+     */
+    suspend fun searchFast(tab: SearchTab, query: String): List<SearchResultItem> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        if (tab != SearchTab.LOCAL) {
+            val cacheKey = "${tab.name}:${trimmed.lowercase()}"
+            synchronized(cacheLock) {
+                searchCache[cacheKey]?.let { return it }
+            }
+        }
+        return when (tab) {
+            SearchTab.ALL, SearchTab.TRACKS -> coroutineScope {
+                val ytDeferred = async {
+                    providerOrNull {
+                        innerTube.searchSongs(trimmed, limit = if (tab == SearchTab.ALL) 24 else 40)
+                    }.orEmpty()
+                }
+                val localDeferred = async {
+                    providerOrNull { searchLocal(trimmed) }.orEmpty()
+                }
+                val out = LinkedHashMap<String, SearchResultItem>()
+                fun add(item: SearchResultItem) {
+                    val key = "${item.resultType}:${TextMatch.normalize(item.name)}|" +
+                        TextMatch.normalize(item.artist.orEmpty())
+                    if (item.name.isNotBlank()) out.putIfAbsent(key, item)
+                }
+                ytDeferred.await().forEach { add(it.toSearchItem()) }
+                localDeferred.await()
+                    .asSequence()
+                    .filter { it.url.isNotBlank() }
+                    .take(12)
+                    .map { it.copy(resultType = SearchResultType.LOCAL) }
+                    .forEach(::add)
+                out.values.toList()
+            }
+            SearchTab.LOCAL -> providerOrNull { searchLocal(trimmed) }.orEmpty()
+                .map { it.copy(resultType = SearchResultType.LOCAL) }
+                .take(40)
+            else -> emptyList()
+        }
+    }
+
+    /**
+     * Catalog results from Spotify/Deezer/Apple have no YouTube identity.
+     * Resolve one before playback so tapping it does not fail with
+     * "No playable match found" when a perfectly good YouTube upload exists.
+     */
+    suspend fun resolvePlayable(item: SearchResultItem): SearchResultItem {
+        if (!item.videoId.isNullOrBlank() || !item.streamUrl.isNullOrBlank() || item.url.isNotBlank()) return item
+        if (item.name.isBlank()) return item
+        val match = providerOrNull {
+            innerTube.findBestMatchOrNull(
+                title = item.name,
+                artist = item.artist.orEmpty(),
+                prefetchStreams = true,
+                expectedDurationMs = item.durationMs,
+            )
+        }
+        if (match != null) {
+            return item.copy(
+                videoId = match.videoId,
+                entityId = match.videoId,
+                artworkUrl = item.artworkUrl ?: match.artworkUrl,
+                subtitle = item.subtitle ?: match.album,
+                durationMs = item.durationMs ?: match.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                resultType = SearchResultType.TRACK,
+            )
+        }
+        // No YouTube identity: Audius serves a complete stream and needs no
+        // video match. Better than surfacing "No playable match found".
+        val audius = providerOrNull {
+            withTimeoutOrNull(4_000L) {
+                audiusApi.findBest(item.name, item.artist.orEmpty(), item.durationMs)
+            }
+        }
+        return if (audius != null) {
+            item.copy(
+                entityId = "audius:${audius.id}",
+                streamUrl = audius.streamUrl,
+                artworkUrl = item.artworkUrl ?: audius.artworkUrl,
+                subtitle = item.subtitle ?: audius.album ?: "Audius",
+                durationMs = item.durationMs ?: audius.durationMs,
+                resultType = SearchResultType.TRACK,
+            )
+        } else {
+            item
+        }
+    }
+
     suspend fun search(tab: SearchTab, query: String): List<SearchResultItem> {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return emptyList()
@@ -152,28 +245,18 @@ class SearchRepository @Inject constructor(
                 val eagerLyrics = queryWords.size >= 3 || trimmed.length >= 16
 
                 val ytDeferred = async {
-                    runCatching {
-                        innerTube.searchSongs(trimmed, limit = 40).map { track ->
-                            SearchResultItem(
-                                name = track.title,
-                                artist = track.artist,
-                                artworkUrl = track.artworkUrl,
-                                subtitle = track.album,
-                                videoId = track.videoId,
-                                entityId = track.videoId,
-                                durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
-                            )
-                        }
-                    }.getOrDefault(emptyList())
+                    providerOrNull { innerTube.searchSongs(trimmed, limit = 40) }
+                        .orEmpty()
+                        .map { it.toSearchItem() }
                 }
                 val spotifyDeferred = async {
-                    runCatching { multiSourceSearch.searchSpotifyTracks(trimmed, limit = 20) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchSpotifyTracks(trimmed, limit = 20) }.orEmpty()
                 }
                 val deezerDeferred = async {
-                    runCatching { multiSourceSearch.searchDeezerTracks(trimmed, limit = 20) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchDeezerTracks(trimmed, limit = 20) }.orEmpty()
                 }
                 val audiusDeferred = async {
-                    runCatching {
+                    providerOrNull {
                         withTimeoutOrNull(1_800L) { audiusApi.search(trimmed, "", limit = 8) }
                             .orEmpty()
                             .map { track ->
@@ -187,10 +270,10 @@ class SearchRepository @Inject constructor(
                                     streamUrl = track.streamUrl,
                                 )
                             }
-                    }.getOrDefault(emptyList())
+                    }.orEmpty()
                 }
                 val localDeferred = async {
-                    runCatching { searchLocal(trimmed) }.getOrDefault(emptyList())
+                    providerOrNull { searchLocal(trimmed) }.orEmpty()
                         .filter { it.url.isNotBlank() }
                         .take(24)
                 }
@@ -303,8 +386,9 @@ class SearchRepository @Inject constructor(
             SearchTab.LOCAL -> searchLocal(trimmed)
             SearchTab.ARTISTS -> coroutineScope {
                 val ytDeferred = async {
-                    runCatching {
-                        innerTube.searchArtists(trimmed, limit = 30).map { artist ->
+                    providerOrNull { innerTube.searchArtists(trimmed, limit = 30) }
+                        .orEmpty()
+                        .map { artist ->
                             SearchResultItem(
                                 name = artist.name,
                                 artworkUrl = artist.artworkUrl,
@@ -312,13 +396,12 @@ class SearchRepository @Inject constructor(
                                 entityId = artist.browseId,
                             )
                         }
-                    }.getOrDefault(emptyList())
                 }
                 val spotifyDeferred = async {
-                    runCatching { multiSourceSearch.searchSpotifyArtists(trimmed, limit = 15) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchSpotifyArtists(trimmed, limit = 15) }.orEmpty()
                 }
                 val deezerDeferred = async {
-                    runCatching { multiSourceSearch.searchDeezerArtists(trimmed, limit = 15) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchDeezerArtists(trimmed, limit = 15) }.orEmpty()
                 }
                 MultiSourceCatalogSearch.interleaveDistinct(
                     lists = listOf(ytDeferred.await(), spotifyDeferred.await(), deezerDeferred.await()),
@@ -328,7 +411,7 @@ class SearchRepository @Inject constructor(
             }
             SearchTab.ALBUMS -> coroutineScope {
                 val ytDeferred = async {
-                    runCatching {
+                    providerOrNull {
                         val albums = innerTube.searchAlbums(trimmed, limit = 30)
                         val finalAlbums = if (albums.isEmpty() && !trimmed.lowercase().contains("album")) {
                             innerTube.searchAlbums("$trimmed album", limit = 30)
@@ -342,16 +425,16 @@ class SearchRepository @Inject constructor(
                                 entityId = album.browseId,
                             )
                         }
-                    }.getOrDefault(emptyList())
+                    }.orEmpty()
                 }
                 val spotifyDeferred = async {
-                    runCatching { multiSourceSearch.searchSpotifyAlbums(trimmed, limit = 15) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchSpotifyAlbums(trimmed, limit = 15) }.orEmpty()
                 }
                 val deezerDeferred = async {
-                    runCatching { multiSourceSearch.searchDeezerAlbums(trimmed, limit = 20) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchDeezerAlbums(trimmed, limit = 20) }.orEmpty()
                 }
                 val itunesDeferred = async {
-                    runCatching { multiSourceSearch.searchItunesAlbums(trimmed, limit = 15) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchItunesAlbums(trimmed, limit = 15) }.orEmpty()
                 }
                 MultiSourceCatalogSearch.interleaveDistinct(
                     lists = listOf(ytDeferred.await(), spotifyDeferred.await(), deezerDeferred.await(), itunesDeferred.await()),
@@ -361,8 +444,9 @@ class SearchRepository @Inject constructor(
             }
             SearchTab.PLAYLISTS -> coroutineScope {
                 val ytDeferred = async {
-                    runCatching {
-                        innerTube.searchPlaylists(trimmed, limit = 50).map { playlist ->
+                    providerOrNull { innerTube.searchPlaylists(trimmed, limit = 50) }
+                        .orEmpty()
+                        .map { playlist ->
                             val sub = listOfNotNull(
                                 "YouTube Music",
                                 playlist.author?.takeIf(String::isNotBlank),
@@ -376,13 +460,12 @@ class SearchRepository @Inject constructor(
                                 entityId = playlist.id,
                             )
                         }
-                    }.getOrDefault(emptyList())
                 }
                 val spotifyDeferred = async {
-                    runCatching { multiSourceSearch.searchSpotifyPlaylists(trimmed, limit = 25) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchSpotifyPlaylists(trimmed, limit = 25) }.orEmpty()
                 }
                 val deezerDeferred = async {
-                    runCatching { multiSourceSearch.searchDeezerPlaylists(trimmed, limit = 25) }.getOrDefault(emptyList())
+                    providerOrNull { multiSourceSearch.searchDeezerPlaylists(trimmed, limit = 25) }.orEmpty()
                 }
 
                 val merged = MultiSourceCatalogSearch.interleaveDistinct(
@@ -438,18 +521,38 @@ class SearchRepository @Inject constructor(
         return results
     }
 
+    private fun YouTubeMusicTrack.toSearchItem(): SearchResultItem = SearchResultItem(
+        name = title,
+        artist = artist,
+        artworkUrl = artworkUrl,
+        subtitle = album,
+        videoId = videoId,
+        entityId = videoId,
+        durationMs = durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+        resultType = SearchResultType.TRACK,
+    )
+
+    /** A failed provider returns nothing; cancellation always propagates. */
+    private suspend fun <T> providerOrNull(block: suspend () -> T): T? = try {
+        block()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        null
+    }
+
     /**
      * Default mixed search: songs, local files, artists, albums and playlists
      * all answer the same query. Results are filtered only by relevance, not
      * by a tab the user never chose.
      */
     private suspend fun searchAll(query: String): List<SearchResultItem> = coroutineScope {
-        val tracksDeferred = async { runCatching { search(SearchTab.TRACKS, query) }.getOrDefault(emptyList()) }
-        val localDeferred = async { runCatching { search(SearchTab.LOCAL, query) }.getOrDefault(emptyList()) }
-        val artistsDeferred = async { runCatching { search(SearchTab.ARTISTS, query) }.getOrDefault(emptyList()) }
-        val albumsDeferred = async { runCatching { search(SearchTab.ALBUMS, query) }.getOrDefault(emptyList()) }
-        val playlistsDeferred = async { runCatching { search(SearchTab.PLAYLISTS, query) }.getOrDefault(emptyList()) }
-        val podcastsDeferred = async { runCatching { search(SearchTab.PODCASTS, query) }.getOrDefault(emptyList()) }
+        val tracksDeferred = async { providerOrNull { search(SearchTab.TRACKS, query) }.orEmpty() }
+        val localDeferred = async { providerOrNull { search(SearchTab.LOCAL, query) }.orEmpty() }
+        val artistsDeferred = async { providerOrNull { search(SearchTab.ARTISTS, query) }.orEmpty() }
+        val albumsDeferred = async { providerOrNull { search(SearchTab.ALBUMS, query) }.orEmpty() }
+        val playlistsDeferred = async { providerOrNull { search(SearchTab.PLAYLISTS, query) }.orEmpty() }
+        val podcastsDeferred = async { providerOrNull { search(SearchTab.PODCASTS, query) }.orEmpty() }
 
         val tracks = personalize(tracksDeferred.await(), query)
         val local = localDeferred.await()
@@ -460,11 +563,20 @@ class SearchRepository @Inject constructor(
 
         val out = ArrayList<SearchResultItem>(72)
         val seen = HashSet<String>()
+        // Spotify/Deezer rows have no videoId, so keying by entityId let the
+        // same song appear twice: a playable YouTube row and an unplayable
+        // catalog row. Tapping the latter produced "No playable match found".
+        // Tracks are merged by normalized title+artist so the YouTube row wins.
+        val seenSongKeys = HashSet<String>()
         fun keyOf(item: SearchResultItem) =
             "${item.resultType}:${item.entityId ?: item.videoId ?: "${item.name.lowercase()}|${item.artist.orEmpty().lowercase()}"}"
 
         fun add(item: SearchResultItem?): Boolean {
             if (item == null) return false
+            if (item.resultType == SearchResultType.TRACK) {
+                val songKey = "${TextMatch.normalize(item.name)}|${TextMatch.normalize(item.artist.orEmpty())}"
+                if (songKey != "|" && !seenSongKeys.add(songKey)) return false
+            }
             if (!seen.add(keyOf(item))) return false
             out += item
             return true
@@ -807,16 +919,16 @@ class SearchRepository @Inject constructor(
         includeYoutubeFallback: Boolean,
     ): List<SearchResultItem> = coroutineScope {
         val geniusDef = async {
-            runCatching { geniusLyricsApi.searchByLyricSnippetDetailed(query, limit = 8) }.getOrDefault(emptyList())
+            providerOrNull { geniusLyricsApi.searchByLyricSnippetDetailed(query, limit = 8) }.orEmpty()
         }
         val mxmDef = async {
-            runCatching { musixmatchLyricsApi.searchByLyrics(query, limit = 8) }.getOrDefault(emptyList())
+            providerOrNull { musixmatchLyricsApi.searchByLyrics(query, limit = 8) }.orEmpty()
         }
         val localDef = async {
-            runCatching { searchDownloadedLyrics(query) }.getOrDefault(emptyList())
+            providerOrNull { searchDownloadedLyrics(query) }.orEmpty()
         }
         val ytLyricsDef = if (includeYoutubeFallback) {
-            async { runCatching { searchYoutubeByLyrics(query) }.getOrDefault(emptyList()) }
+            async { providerOrNull { searchYoutubeByLyrics(query) }.orEmpty() }
         } else null
 
         val geniusHits = geniusDef.await()

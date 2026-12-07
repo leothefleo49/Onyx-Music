@@ -69,6 +69,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -153,6 +154,9 @@ fun SearchScreen(
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.cancelInFlight() }
+    }
     var queryField by remember { mutableStateOf(TextFieldValue(state.query)) }
     var searchFieldFocused by remember { mutableStateOf(false) }
     LaunchedEffect(state.query) {
@@ -185,9 +189,18 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
-        keyboardController?.show()
+    val fullPlayerVisible = com.lastwave.app.ui.player.LocalFullPlayerVisible.current
+    LaunchedEffect(fullPlayerVisible) {
+        if (fullPlayerVisible) {
+            // Do not steal focus back while the player sheet is covering
+            // search. This was the keyboard popping up over the player after
+            // every configuration/insets change.
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        } else {
+            focusRequester.requestFocus()
+            keyboardController?.show()
+        }
     }
 
     Surface(
@@ -585,6 +598,11 @@ fun SearchScreen(
                                             tab = itemTab,
                                             isPlaying = isItemPlaying,
                                             onClick = {
+                                                // Leaving the field focused kept the IME and
+                                                // caret alive behind the full player, so taps
+                                                // could still land on the search pill.
+                                                focusManager.clearFocus()
+                                                keyboardController?.hide()
                                                 when (itemTab) {
                                                     SearchTab.ARTISTS -> onOpenArtist(item.name, item.entityId)
                                                     SearchTab.ALBUMS -> onOpenAlbum(item.name, item.artist.orEmpty(), item.entityId)

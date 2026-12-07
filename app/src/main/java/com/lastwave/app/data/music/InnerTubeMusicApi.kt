@@ -1558,10 +1558,21 @@ class InnerTubeMusicApi @Inject constructor(
             )
             return parseSongRenderers(root)
         }
-        var filtered = runCatching { runSearch("EgWKAQIIAWoKEAkQBRAKEAMQBA==") }.getOrDefault(emptyList())
+        // A cancelled search must stop dead. Wrapping these suspending calls in
+        // runCatching used to swallow CancellationException, so every keystroke
+        // left its old search running and each one launched the next fallback
+        // request (hundreds of /search posts per typing session).
+        suspend fun searchOrEmpty(params: String?): List<YouTubeMusicTrack> = try {
+            runSearch(params)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        var filtered = searchOrEmpty("EgWKAQIIAWoKEAkQBRAKEAMQBA==")
         // Unfiltered POST only when the filtered search came back empty (rare miss).
         var results = if (filtered.isEmpty()) {
-            runCatching { runSearch(null) }.getOrDefault(emptyList())
+            searchOrEmpty(null)
         } else {
             filtered
         }
@@ -1571,9 +1582,9 @@ class InnerTubeMusicApi @Inject constructor(
             if (isValidVisitorData(freshVisitor)) {
                 config = WebConfig(FALLBACK_WEB_KEY, FALLBACK_WEB_VERSION, freshVisitor)
                 webConfig = config
-                filtered = runCatching { runSearch("EgWKAQIIAWoKEAkQBRAKEAMQBA==") }.getOrDefault(emptyList())
+                filtered = searchOrEmpty("EgWKAQIIAWoKEAkQBRAKEAMQBA==")
                 results = if (filtered.isEmpty()) {
-                    runCatching { runSearch(null) }.getOrDefault(emptyList())
+                    searchOrEmpty(null)
                 } else {
                     filtered
                 }
@@ -1584,7 +1595,7 @@ class InnerTubeMusicApi @Inject constructor(
         } else {
             // Fallback: in regions or on networks where YouTube Music (WEB_REMIX) is blocked/restricted,
             // query YouTube's standard web endpoint using the WEB client.
-            runCatching {
+            try {
                 val body = buildJsonObject {
                     put("context", context("WEB", "2.20261011.05.00", null))
                     put("query", query.trim())
@@ -1600,7 +1611,11 @@ class InnerTubeMusicApi @Inject constructor(
                     callTimeoutMs = SEARCH_REQUEST_TIMEOUT_MS,
                 )
                 parseSongRenderers(root)
-            }.getOrDefault(emptyList())
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                emptyList()
+            }
         }
 
         val trimmedQuery = query.trim().lowercase()

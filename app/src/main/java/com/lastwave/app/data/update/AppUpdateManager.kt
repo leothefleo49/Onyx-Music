@@ -68,6 +68,12 @@ data class UpdateInfo(
     /** Download / install progress; -1 = idle. */
     val installProgress: Float = -1f,
     val isInstalling: Boolean = false,
+    /**
+     * The user has pressed Finalize and Android's installer is being prepared
+     * or is on screen. Onyx shows a blocking handoff surface instead of
+     * leaving the tappable update dialog behind the system prompt.
+     */
+    val isInstallerHandoff: Boolean = false,
     val installMessage: String? = null,
     /** Background automatic updates — enabled by default unless manually disabled. */
     val autoInstallUpdates: Boolean = true,
@@ -125,8 +131,35 @@ class AppUpdateManager @Inject constructor(
     @Volatile private var stagedVersion: String? = null
     @Volatile private var manualSessionAwaitingCallback = false
     @Volatile private var dialogDismissedByUser = false
+    @Volatile private var installerHandoffStartedAtMs = 0L
     private var deferredCommitWatcher: Job? = null
     private var manualFallbackJob: Job? = null
+
+    /**
+     * Closes the tappable update dialog the instant Finalize is pressed. From
+     * this point until Android returns a result, the UI shows a non-dismissible
+     * handoff surface, so the same button cannot be pressed again while the
+     * PackageInstaller session is being written.
+     */
+    private fun beginInstallerHandoff(message: String = "Opening Android installer…") {
+        installerHandoffStartedAtMs = SystemClock.elapsedRealtime()
+        runCatching { cancelUpdateNotification(context) }
+        _updateInfo.update {
+            it.copy(
+                isInstallerHandoff = true,
+                isInstalling = true,
+                hasPendingConfirmation = false,
+                showDialog = false,
+                installProgress = 0f,
+                installMessage = message,
+            )
+        }
+    }
+
+    private fun endInstallerHandoff() {
+        installerHandoffStartedAtMs = 0L
+        _updateInfo.update { it.copy(isInstallerHandoff = false) }
+    }
 
     private val _updateInfo = MutableStateFlow(
         UpdateInfo(
@@ -265,6 +298,23 @@ class AppUpdateManager @Inject constructor(
         restoreStagedApkMetadataIfPresent()
         OnyxAutoUpdateJobService.syncSchedule(context)
         refreshInstallCapabilities()
+
+        // Returning from a FileProvider installer (or an OEM that never sends
+        // the PackageInstaller result) used to leave the blocking handoff up
+        // for several seconds after Android had already finished. If Onyx is
+        // back in front and no session/prompt is still pending, release it.
+        val handoffAgeMs = SystemClock.elapsedRealtime() - installerHandoffStartedAtMs
+        if (_updateInfo.value.isInstallerHandoff &&
+            !_updateInfo.value.isInstalling &&
+            installerHandoffStartedAtMs > 0L &&
+            handoffAgeMs >= 2_000L
+        ) {
+            // Some OEM installers never send a result broadcast when the user
+            // backs out. Never leave Onyx locked on the handoff surface; the
+            // staged APK remains available from Settings if a retry is needed.
+            endInstallerHandoff()
+            _updateInfo.update { it.copy(showDialog = false, installMessage = null) }
+        }
 
         val autoUpdatedTo = prefs.getString(KEY_JUST_AUTO_UPDATED_TO, null)
         if (!autoUpdatedTo.isNullOrBlank()) {
@@ -773,6 +823,7 @@ class AppUpdateManager @Inject constructor(
     fun launchPendingConfirmation(hostContext: Context): Boolean {
         val pending = pendingConfirmationIntent ?: return false
         val target = (hostContext as? Activity) ?: AppVisibility.resumedActivity
+        beginInstallerHandoff("Confirm the update in Android's installer…")
         return runCatching {
             if (target != null && !target.isFinishing) {
                 target.startActivity(pending)
@@ -782,6 +833,8 @@ class AppUpdateManager @Inject constructor(
             }
             pendingConfirmationAutoLaunched = true
             true
+        }.onFailure {
+            endInstallerHandoff()
         }.getOrDefault(false)
     }
 
@@ -790,6 +843,8 @@ class AppUpdateManager @Inject constructor(
      * the normal, reliable Android/Samsung installer prompt.
      */
     fun applyStagedUpdateNow(hostContext: Context) {
+        val current = _updateInfo.value
+        if (current.isInstallerHandoff || current.isInstalling) return
         val staged = existingStagedApk()
         if (staged == null) {
             downloadAndInstall(hostContext, silentBackground = false)
@@ -808,7 +863,11 @@ class AppUpdateManager @Inject constructor(
             return
         }
         deferredCommitWatcher?.cancel()
-        val targetVer = stagedVersion ?: _updateInfo.value.latestVersion
+        val targetVer = stagedVersion ?: current.latestVersion
+        // Flip the UI before the coroutine starts: preparing the session can
+        // take several seconds on Samsung, and that was the window where the
+        // dialog stayed tappable and looked like nothing had happened.
+        beginInstallerHandoff()
         scope.launch {
             commitApkFiles(
                 apkFiles = listOf(staged),
@@ -847,6 +906,7 @@ class AppUpdateManager @Inject constructor(
         @Suppress("UNUSED_PARAMETER") forceSystemInstaller: Boolean = false,
     ) {
         val info = _updateInfo.value
+        if (info.isInstallerHandoff) return
         val url = info.downloadUrl?.takeIf { it.isNotBlank() }
             ?: return openReleasePage(hostContext)
 
@@ -1045,6 +1105,9 @@ class AppUpdateManager @Inject constructor(
         fallbackHostContext: Context? = null,
     ) {
         var session: PackageInstaller.Session? = null
+        if (!silentBackground) {
+            beginInstallerHandoff("Preparing Android installer…")
+        }
         try {
             val installer = context.packageManager.packageInstaller
             abandonStaleSessions(installer)
@@ -1146,6 +1209,11 @@ class AppUpdateManager @Inject constructor(
                     isInstalling = false,
                     installProgress = 1f,
                     isStagedReady = true,
+                    // Keep the handoff surface up; the system prompt is about
+                    // to cover it. This prevents the old dialog from flashing
+                    // back between commit and the installer Activity.
+                    isInstallerHandoff = it.isInstallerHandoff || !silentBackground,
+                    showDialog = if (silentBackground) it.showDialog else false,
                     installMessage = if (silentBackground) "Installing v$targetVersion…" else "Confirm update in system prompt…",
                 )
             }
@@ -1186,11 +1254,12 @@ class AppUpdateManager @Inject constructor(
                     return
                 }
             }
+            if (!silentBackground) endInstallerHandoff()
             _updateInfo.update {
                 it.copy(
                     isInstalling = false,
                     installProgress = -1f,
-                    showDialog = it.showDialog && !dialogDismissedByUser,
+                    showDialog = AppVisibility.isVisible && !dialogDismissedByUser,
                     installMessage = "Install session failed: ${error.message ?: "unknown error"}",
                 )
             }
@@ -1342,15 +1411,33 @@ class AppUpdateManager @Inject constructor(
         manualFallbackJob?.cancel()
         pendingConfirmationIntent = confirmIntent
         pendingConfirmationAutoLaunched = false
-        _updateInfo.update {
-            it.copy(
-                isInstalling = false,
-                hasPendingConfirmation = confirmIntent != null,
-                showDialog = (AppVisibility.isVisible && !dialogDismissedByUser) || it.showDialog,
-                installMessage = "Tap Finalize Update to complete Android authentication and install.",
-            )
+        if (userStartedInstall) {
+            // The user already pressed Finalize. Do not show a second
+            // "Finalize Update" dialog under the system prompt: stay on the
+            // blocking handoff surface until Android reports a result.
+            _updateInfo.update {
+                it.copy(
+                    isInstallerHandoff = true,
+                    isInstalling = true,
+                    hasPendingConfirmation = false,
+                    showDialog = false,
+                    installMessage = "Confirm the update in Android's installer…",
+                )
+            }
+        } else {
+            _updateInfo.update {
+                it.copy(
+                    isInstalling = false,
+                    hasPendingConfirmation = confirmIntent != null,
+                    showDialog = (AppVisibility.isVisible && !dialogDismissedByUser) || it.showDialog,
+                    installMessage = "Tap Finalize Update to complete Android authentication and install.",
+                )
+            }
         }
-        if (confirmIntent == null) return
+        if (confirmIntent == null) {
+            if (userStartedInstall) endInstallerHandoff()
+            return
+        }
 
         // ONLY launch Android's authentication / installer UI when the user EXPLICITLY tapped
         // Finalize Update inside Onyx AND Onyx is currently in the foreground.
@@ -1360,10 +1447,24 @@ class AppUpdateManager @Inject constructor(
             mainHandler.post {
                 if (!AppVisibility.isVisible || activity.isFinishing) return@post
                 val launched = runCatching { activity.startActivity(confirmIntent) }.isSuccess
-                if (!launched) {
+                if (launched) {
+                    _updateInfo.update { it.copy(isInstalling = false) }
+                } else {
                     val staged = existingStagedApk()
-                    if (staged != null) {
+                    val fallbackLaunched = staged != null &&
                         launchSystemApkInstallerViaFileProvider(activity, staged)
+                    if (fallbackLaunched) {
+                        _updateInfo.update { it.copy(isInstalling = false) }
+                    } else {
+                        endInstallerHandoff()
+                        _updateInfo.update {
+                            it.copy(
+                                isInstalling = false,
+                                installProgress = -1f,
+                                showDialog = !dialogDismissedByUser,
+                                installMessage = "Could not open Android's installer. Try again.",
+                            )
+                        }
                     }
                 }
             }
@@ -1373,6 +1474,7 @@ class AppUpdateManager @Inject constructor(
     internal fun onInstallerStatus(status: Int, statusText: String) {
         manualSessionAwaitingCallback = false
         manualFallbackJob?.cancel()
+        installerHandoffStartedAtMs = 0L
         if (status == PackageInstaller.STATUS_SUCCESS) {
             pendingConfirmationIntent = null
             pendingConfirmationAutoLaunched = false
@@ -1381,12 +1483,37 @@ class AppUpdateManager @Inject constructor(
         }
         refreshInstallCapabilities()
         _updateInfo.update {
-            it.copy(
-                isInstalling = false,
-                installProgress = if (status == PackageInstaller.STATUS_SUCCESS) 1f else -1f,
-                hasPendingConfirmation = if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) it.hasPendingConfirmation else false,
-                installMessage = statusText,
-            )
+            when {
+                status == PackageInstaller.STATUS_SUCCESS -> it.copy(
+                    isInstallerHandoff = false,
+                    isInstalling = false,
+                    installProgress = 1f,
+                    hasPendingConfirmation = false,
+                    isStagedReady = false,
+                    isUpdateAvailable = false,
+                    showDialog = false,
+                    installMessage = null,
+                )
+                status == PackageInstaller.STATUS_FAILURE_ABORTED -> it.copy(
+                    // The user backed out of the system prompt on purpose.
+                    // Clear the blocking handoff immediately; the staged APK
+                    // stays ready for a later attempt.
+                    isInstallerHandoff = false,
+                    isInstalling = false,
+                    installProgress = -1f,
+                    hasPendingConfirmation = false,
+                    showDialog = false,
+                    installMessage = null,
+                )
+                else -> it.copy(
+                    isInstallerHandoff = false,
+                    isInstalling = false,
+                    installProgress = -1f,
+                    hasPendingConfirmation = false,
+                    showDialog = AppVisibility.isVisible && !dialogDismissedByUser,
+                    installMessage = statusText,
+                )
+            }
         }
     }
 

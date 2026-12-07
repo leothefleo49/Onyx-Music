@@ -1491,7 +1491,23 @@ class TrackDownloadManager @Inject constructor(
                         val ytResolveBudgetMs = 60_000L
                         val candidateTracks = linkedMapOf<String, YouTubeMusicTrack>()
                         val isPlausibleTrack: (YouTubeMusicTrack) -> Boolean = { track ->
-                            track.videoId.isNotBlank() && (track.videoId == videoId || TextMatch.isSafeTitleMatch(track.title, finalTitle, lookupArtist))
+                            track.videoId.isNotBlank() && (
+                                track.videoId == videoId ||
+                                    TextMatch.isSafeTitleMatch(track.title, finalTitle, lookupArtist) ||
+                                    // Official uploads often append "(Official Video)",
+                                    // a featured credit or a remaster tag. A verified
+                                    // artist plus a runtime that is not a different
+                                    // recording is a safe download source.
+                                    (
+                                        lookupArtist.isNotBlank() &&
+                                            TextMatch.isVerifiedArtistMatch(track.artist, lookupArtist, track.title) &&
+                                            !TextMatch.isSevereDurationMismatch(
+                                                expectedMs = callerDurationMs,
+                                                candidateSec = track.durationSeconds,
+                                                hasVerifiedArtistMatch = true,
+                                            )
+                                        )
+                                )
                         }
                         // A row that just played already proved which upload is
                         // the right recording. Reuse that identity before any
@@ -1668,8 +1684,46 @@ class TrackDownloadManager @Inject constructor(
                             youtubeResolveGate.release()
                         }
                         }
-                        val resolvedStream = pickedStream
-                            ?: throw (lastResolveError ?: IOException("No playable YouTube stream for $finalTitle by $finalArtist"))
+                        val resolvedStream = pickedStream ?: run {
+                            // YouTube candidates existed but every rendition
+                            // failed (age gate, region, dead upload). Audius
+                            // needs no video identity and can still deliver the
+                            // complete song instead of failing the download.
+                            android.util.Log.i(
+                                "TrackDownloadManager",
+                                "YouTube candidates failed for $finalTitle by $finalArtist; trying Audius",
+                            )
+                            val fallback = runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                                    audiusApi.findBest(finalTitle, lookupArtist, callerDurationMs)
+                                }
+                            }.getOrNull()
+                            fallback?.let { track ->
+                                if (resolvedArtworkUrl == null) resolvedArtworkUrl = track.artworkUrl
+                                if (resolvedAlbum == null) {
+                                    resolvedAlbum = track.album?.trim()
+                                        ?.takeUnless { ArtistHelper.isPlayCountOrStat(it) }
+                                        ?.takeIf { it.isNotBlank() }
+                                }
+                                if (durationMs <= 0L) durationMs = track.durationMs ?: 0L
+                                com.lastwave.app.data.music.YouTubeAudioStream(
+                                    videoId = "audius:${track.id}",
+                                    url = track.streamUrl,
+                                    itag = null,
+                                    mimeType = "audio/mpeg",
+                                    codec = "mp3",
+                                    bitrate = 320_000,
+                                    sampleRateHz = 44_100,
+                                    durationMs = track.durationMs,
+                                    contentLength = null,
+                                    isAdaptive = false,
+                                    clientProfile = "AUDIUS",
+                                    authScope = "anonymous",
+                                    requestHeaders = emptyMap(),
+                                    userAgent = DOWNLOAD_USER_AGENT,
+                                )
+                            }
+                        } ?: throw (lastResolveError ?: IOException("No playable YouTube stream for $finalTitle by $finalArtist"))
                         failedYtStream = resolvedStream
                         if (resolvedArtworkUrl == null) {
                             resolvedArtworkUrl = (chosenTrack?.artworkUrl ?: preloadedBestMatch?.artworkUrl)
@@ -1696,7 +1750,10 @@ class TrackDownloadManager @Inject constructor(
                                 durationMs = candidateMs
                             }
                         }
-                        useParallelDownload = true
+                        // Audius serves a normal progressive file and does not
+                        // guarantee byte-range support; keep it on the single
+                        // connection path.
+                        useParallelDownload = ytStream.clientProfile != "AUDIUS"
                         val rawMime = ytStream.mimeType.orEmpty().lowercase()
                         if (rawMime.contains("mp4") || rawMime.contains("m4a") || rawMime.contains("aac")) {
                             extension = "m4a"

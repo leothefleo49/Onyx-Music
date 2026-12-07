@@ -345,8 +345,14 @@ class LyricsRepository @Inject constructor(
         // Bounded: a long session must not grow this map without limit.
         // Eviction is coarse (oldest-first is untracked); a miss re-fetches
         // in milliseconds, so dropping hot entries only costs one fetch.
-        if (cache.size > 320) {
-            runCatching { cache.keys.take(64).forEach { cache.remove(it) } }
+        if (cache.size > 160) {
+            runCatching { cache.keys.take(48).forEach { cache.remove(it) } }
+        }
+        if (probeCache.size > 512) {
+            // Provider status is advisory; dropping the oldest half is cheap
+            // and prevents a long listening session from retaining every
+            // title/artist/provider combination it ever saw.
+            runCatching { probeCache.keys.take(256).forEach { probeCache.remove(it) } }
         }
         if (!forceRefresh) {
             cache[cacheKey]?.takeIf {
@@ -1549,7 +1555,7 @@ class LyricsRepository @Inject constructor(
             return words
         }
 
-        private val parsedLrcCache = android.util.LruCache<String, List<LyricLine>>(64)
+        private val parsedLrcCache = android.util.LruCache<String, List<LyricLine>>(32)
 
         fun parseLrc(lrcContent: String): List<LyricLine> {
             parsedLrcCache.get(lrcContent)?.let { return it }

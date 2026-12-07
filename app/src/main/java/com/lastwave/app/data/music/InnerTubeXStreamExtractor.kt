@@ -645,11 +645,18 @@ class InnerTubeXStreamExtractor @Inject constructor(
         val attempts = readValue(diagnostics, "getAttempts") as? Iterable<*> ?: return
         attempts.forEach { attempt ->
             if (attempt == null) return@forEach
+            val outcome = readString(attempt, "getOutcome").orEmpty()
+            // A per-client request IllegalStateException is an expected
+            // fallback miss (the legacy direct resolver normally wins right
+            // after it). Logging it at warning level filled the bug report
+            // with hundreds of false "exception" entries.
+            if (outcome.startsWith("request:") && outcome.contains("IllegalStateException", ignoreCase = true)) {
+                return@forEach
+            }
             Log.w(
                 TAG,
                 "stage=extract videoId=${videoId.take(32)} client=${readString(attempt, "getClientName").orEmpty()} " +
-                    "profile=${readString(attempt, "getProfileId").orEmpty()} " +
-                    "outcome=${readString(attempt, "getOutcome").orEmpty()}",
+                    "profile=${readString(attempt, "getProfileId").orEmpty()} outcome=$outcome",
             )
         }
     }

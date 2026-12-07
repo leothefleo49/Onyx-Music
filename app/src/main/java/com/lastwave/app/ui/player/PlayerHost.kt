@@ -203,6 +203,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -337,6 +339,9 @@ val LocalMusicPlayer = staticCompositionLocalOf<MusicPlayer> {
     error("MusicPlayer is only available inside PlayerHost")
 }
 
+/** True while the full player sheet covers the navigation content. */
+val LocalFullPlayerVisible = staticCompositionLocalOf { false }
+
 val LocalAddToPlaylist = staticCompositionLocalOf<(PlayableTrack) -> Unit> {
     error("Add-to-playlist is only available inside PlayerHost")
 }
@@ -430,6 +435,17 @@ fun PlayerHost(
     val keepScreenAwake = aodActive || keepLyricsAwake
     val currentView = androidx.compose.ui.platform.LocalView.current
     val context = androidx.compose.ui.platform.LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    // Search and other text fields must not keep focus/IME alive under the
+    // full player. Besides the keyboard covering the artwork, a focused search
+    // pill still accepted taps through the sheet's empty areas.
+    LaunchedEffect(expanded, state.current?.videoId, state.current?.title) {
+        if (expanded && state.current != null) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        }
+    }
     DisposableEffect(keepScreenAwake) {
         currentView.keepScreenOn = keepScreenAwake
         val activityWindow = (context as? android.app.Activity)?.window
@@ -602,6 +618,7 @@ fun PlayerHost(
     }
     CompositionLocalProvider(
         LocalMusicPlayer provides viewModel.player,
+        LocalFullPlayerVisible provides (expanded && state.current != null),
         LocalAddToPlaylist provides requestAddToPlaylist,
         LocalMiniPlayerScrollClearance provides if (state.current != null && !settings.buttonNowPlayingEnabled && !hideMiniPlayer && !miniCollapsed) 98.dp else 0.dp,
         LocalMiniPlayerSnackbarClearance provides if (miniPlayerVisible) {
@@ -842,6 +859,27 @@ fun PlayerHost(
                             android.widget.Toast.LENGTH_SHORT,
                         ).show()
                     },
+                )
+            }
+            // The full player is opaque, but a sheet without a pointer handler
+            // can let taps in its blank areas fall through to the screen below
+            // (most visibly the search field). This invisible shield is below
+            // the player layer, so real controls still win the hit test, while
+            // everything underneath is unreachable.
+            if (expanded && state.current != null) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false).consume()
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    event.changes.forEach { it.consume() }
+                                    if (event.changes.none { it.pressed }) break
+                                }
+                            }
+                        },
                 )
             }
             if ((playerLayerShown || playerMounted) && state.current != null) {

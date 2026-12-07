@@ -34,6 +34,8 @@ data class SearchUiState(
     val tab: SearchTab = SearchTab.ALL,
     val status: SearchStatus = SearchStatus.IDLE,
     val results: List<SearchResultItem> = emptyList(),
+    /** Query the current [results] belong to, so stale rows are never kept. */
+    val resultsQuery: String = "",
     val suggestions: List<String> = emptyList(),
     val songSuggestions: List<SearchResultItem> = emptyList(),
     val recentSearches: List<String> = emptyList(),
@@ -57,9 +59,16 @@ class SearchViewModel @Inject constructor(
 
     private var debounceJob: Job? = null
     private var suggestionsJob: Job? = null
+    private var fastSearchJob: Job? = null
     private var searchJob: Job? = null
     private var searchQueueJob: Job? = null
-    private var lastIssuedQuery: String = ""
+    private var playResolveJob: Job? = null
+    /**
+     * Every keystroke, tab change, or explicit search bumps this. Results and
+     * failures from an older request are dropped even if their provider ignored
+     * cancellation.
+     */
+    private var searchGeneration: Int = 0
 
     init {
         // Opened with a ready-made query (e.g. from music recognition).
@@ -72,59 +81,117 @@ class SearchViewModel @Inject constructor(
     }
 
     fun setQuery(query: String) {
-        _uiState.update {
-            it.copy(query = query, songSuggestions = emptyList(), isShowingSuggestions = query.isNotBlank())
-        }
+        val generation = ++searchGeneration
         debounceJob?.cancel()
         suggestionsJob?.cancel()
+        fastSearchJob?.cancel()
+        searchJob?.cancel()
 
-        if (query.isBlank()) {
+        val trimmed = query.trim()
+        _uiState.update {
+            it.copy(
+                query = query,
+                songSuggestions = emptyList(),
+                isShowingSuggestions = trimmed.isNotBlank(),
+                // Keep the previous results on screen while the tiny first
+                // search runs. Replacing them with a full-screen spinner on
+                // every keystroke is what made live search feel frozen.
+                status = when {
+                    trimmed.isBlank() -> SearchStatus.IDLE
+                    it.results.isEmpty() -> SearchStatus.LOADING
+                    else -> SearchStatus.RESULTS
+                },
+                results = if (trimmed.isBlank()) emptyList() else it.results,
+                resultsQuery = if (trimmed.isBlank()) "" else it.resultsQuery,
+                suggestions = if (trimmed.isBlank()) emptyList() else it.suggestions,
+            )
+        }
+
+        if (trimmed.isBlank()) {
             musicPlayer.cancelSearchResultWarm()
-            searchJob?.cancel()
             _uiState.update {
                 it.copy(
                     status = SearchStatus.IDLE,
                     results = emptyList(),
+                    resultsQuery = "",
                     suggestions = emptyList(),
+                    songSuggestions = emptyList(),
                     isShowingSuggestions = false,
                 )
             }
             return
         }
 
-        // Fast suggestions debounce (120ms)
+        // Suggestions stay snappy, but no longer race the result search on
+        // every single character.
         suggestionsJob = viewModelScope.launch {
-            delay(120)
-            val suggestions = repository.getSuggestions(query)
-            if (_uiState.value.query == query) {
+            delay(110)
+            val suggestions = repository.getSuggestions(trimmed)
+            if (generation == searchGeneration && _uiState.value.query.trim() == trimmed) {
                 _uiState.update { it.copy(suggestions = suggestions) }
             }
         }
 
-        // Full search results debounce: short enough that results feel live
-        // while the compact autocomplete strip is still visible.
+        // First paint: one lightweight YouTube Music query + the on-device
+        // index. This is what the user sees while still typing.
+        fastSearchJob = viewModelScope.launch {
+            delay(160)
+            val tab = _uiState.value.tab
+            val fast = repository.searchFast(tab, trimmed)
+            if (generation != searchGeneration ||
+                _uiState.value.query.trim() != trimmed ||
+                _uiState.value.tab != tab
+            ) return@launch
+            if (fast.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        status = SearchStatus.RESULTS,
+                        results = fast,
+                        resultsQuery = trimmed,
+                        songSuggestions = if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
+                            fast.filter { item ->
+                                item.resultType == null || item.resultType == SearchResultType.TRACK
+                            }.take(2)
+                        } else {
+                            emptyList()
+                        },
+                    )
+                }
+            }
+        }
+
+        // Full multi-source enrichment waits until typing settles. Previous
+        // behaviour fired the complete ALL search (songs, artists, albums,
+        // playlists, podcasts, Spotify, Deezer, lyrics) on a 180 ms debounce,
+        // producing hundreds of requests and heavy GC churn per query.
         debounceJob = viewModelScope.launch {
-            delay(180)
-            triggerSearch(query, saveToHistory = false)
+            delay(650)
+            if (generation == searchGeneration) {
+                triggerSearch(trimmed, saveToHistory = false, generation = generation)
+            }
         }
     }
 
     fun setTab(tab: SearchTab) {
         if (_uiState.value.tab == tab) return
+        val generation = ++searchGeneration
+        debounceJob?.cancel()
+        suggestionsJob?.cancel()
+        fastSearchJob?.cancel()
+        searchJob?.cancel()
         _uiState.update {
             it.copy(
                 tab = tab,
                 songSuggestions = emptyList(),
                 isShowingSuggestions = false,
                 results = emptyList(),
+                resultsQuery = "",
                 status = if (it.query.isBlank()) SearchStatus.IDLE else SearchStatus.LOADING,
             )
         }
         val q = _uiState.value.query
         if (q.isNotBlank()) {
-            debounceJob?.cancel()
-            suggestionsJob?.cancel()
-            triggerSearch(q, saveToHistory = false)
+            triggerSearch(q, saveToHistory = false, generation = generation)
         }
     }
 
@@ -137,22 +204,59 @@ class SearchViewModel @Inject constructor(
     fun executeSearch(query: String) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return
+        val generation = ++searchGeneration
         debounceJob?.cancel()
         suggestionsJob?.cancel()
+        fastSearchJob?.cancel()
+        searchJob?.cancel()
         historyRepository.add(trimmed)
         _uiState.update {
             it.copy(
                 query = trimmed,
+                status = SearchStatus.LOADING,
+                results = emptyList(),
+                resultsQuery = "",
                 isShowingSuggestions = false,
             )
         }
-        triggerSearch(trimmed, saveToHistory = true)
+        fastSearchJob = viewModelScope.launch {
+            val tab = _uiState.value.tab
+            val fast = repository.searchFast(tab, trimmed)
+            if (generation != searchGeneration ||
+                _uiState.value.query.trim() != trimmed ||
+                _uiState.value.tab != tab
+            ) return@launch
+            if (fast.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(status = SearchStatus.RESULTS, results = fast, resultsQuery = trimmed)
+                }
+            }
+        }
+        triggerSearch(trimmed, saveToHistory = true, generation = generation)
     }
 
-    private fun triggerSearch(query: String, saveToHistory: Boolean) {
+    private fun cancelSearchRequests() {
+        searchGeneration++
+        debounceJob?.cancel()
+        suggestionsJob?.cancel()
+        fastSearchJob?.cancel()
+        searchJob?.cancel()
+    }
+
+    /** Stop in-flight work when the search screen leaves the composition. */
+    fun cancelInFlight() {
+        cancelSearchRequests()
+        musicPlayer.cancelSearchResultWarm()
+    }
+
+    private fun triggerSearch(
+        query: String,
+        saveToHistory: Boolean,
+        generation: Int = searchGeneration,
+    ) {
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            runSearch(query, saveToHistory)
+            runSearch(query, saveToHistory, generation)
         }
     }
 
@@ -169,13 +273,31 @@ class SearchViewModel @Inject constructor(
     }
 
     fun playResult(item: SearchResultItem) {
+        // Once a result is chosen, stop the remaining provider fan-out. It
+        // otherwise keeps using the same connection while playback resolves.
+        cancelSearchRequests()
+        playResolveJob?.cancel()
         searchQueueJob?.cancel()
         val tab = item.effectiveTab(_uiState.value.tab)
         when (tab) {
             SearchTab.TRACKS -> {
-                val selected = item.toPlayableTrack()
-                // Start immediately. Similar song radio queue loads and extends infinitely.
-                musicPlayer.play(selected, sourceLabel = "Search", startRadio = true)
+                // Start immediately when the row already has a stream identity.
+                // Spotify/Deezer/Apple rows carry no videoId, so resolve one
+                // first instead of failing with "No playable match found".
+                if (item.videoId.isNullOrBlank() && item.streamUrl.isNullOrBlank() && item.url.isBlank()) {
+                    playResolveJob?.cancel()
+                    playResolveJob = viewModelScope.launch {
+                        val resolved = repository.resolvePlayable(item)
+                        musicPlayer.play(
+                            resolved.toPlayableTrack(),
+                            sourceLabel = "Search",
+                            startRadio = true,
+                        )
+                    }
+                } else {
+                    val selected = item.toPlayableTrack()
+                    musicPlayer.play(selected, sourceLabel = "Search", startRadio = true)
+                }
             }
             SearchTab.LOCAL -> {
                 val id = item.entityId
@@ -239,52 +361,84 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    private suspend fun runSearch(query: String, saveToHistory: Boolean) {
+    private suspend fun runSearch(query: String, saveToHistory: Boolean, generation: Int) {
         val tab = _uiState.value.tab
-        lastIssuedQuery = query
-        _uiState.update { it.copy(status = SearchStatus.LOADING) }
+        if (generation != searchGeneration) return
+        // When the fast pass already painted songs, keep them visible while
+        // the remaining providers finish. A spinner replacing live results
+        // was the "search looks stuck" symptom.
+        _uiState.update {
+            if (it.results.isEmpty()) it.copy(status = SearchStatus.LOADING) else it
+        }
         if (saveToHistory) {
             historyRepository.add(query)
         }
         try {
             val results = repository.search(tab, query)
-            // Stale-response guard: discard if the user has typed something
-            // new since this call was issued.
-            if (lastIssuedQuery != query || _uiState.value.query.trim() != query.trim() || _uiState.value.tab != tab) return
+            if (generation != searchGeneration ||
+                _uiState.value.query.trim() != query.trim() ||
+                _uiState.value.tab != tab
+            ) return
+            val current = _uiState.value.results
+            // A transient provider failure must not blank out good fast
+            // results for the same query. Results left over from a different
+            // query are stale and must go.
+            val keepCurrent = results.isEmpty() &&
+                current.isNotEmpty() &&
+                _uiState.value.resultsQuery.trim() == query.trim()
+            val finalResults = if (keepCurrent) current else results
             _uiState.update {
                 it.copy(
-                    status = if (results.isEmpty()) SearchStatus.EMPTY else SearchStatus.RESULTS,
-                    results = results,
+                    status = if (finalResults.isEmpty()) SearchStatus.EMPTY else SearchStatus.RESULTS,
+                    results = finalResults,
+                    resultsQuery = if (finalResults.isEmpty()) "" else query.trim(),
                     songSuggestions = if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
-                        results.filter { item -> item.resultType == null || item.resultType == SearchResultType.TRACK }.take(2)
+                        finalResults.filter { item ->
+                            item.resultType == null || item.resultType == SearchResultType.TRACK
+                        }.take(2)
                     } else {
                         emptyList()
                     },
                 )
             }
             if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
+                // Warm only the first few visible songs, after the results have
+                // settled. Warming every row on every debounce competed with
+                // playback resolve and held several stream metadata trees.
                 musicPlayer.warmLikelyPlays(
-                    results.filter { item -> item.resultType == null || item.resultType == SearchResultType.TRACK }
-                        .map { it.toPlayableTrack() },
+                    finalResults
+                        .asSequence()
+                        .filter { item -> item.resultType == null || item.resultType == SearchResultType.TRACK }
+                        .take(3)
+                        .map { it.toPlayableTrack() }
+                        .toList(),
                 )
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (lastIssuedQuery != query || _uiState.value.query.trim() != query.trim() || _uiState.value.tab != tab) return
-            _uiState.update { it.copy(status = SearchStatus.EMPTY, results = emptyList()) }
+            if (generation != searchGeneration ||
+                _uiState.value.query.trim() != query.trim() ||
+                _uiState.value.tab != tab
+            ) return
+            if (_uiState.value.results.isEmpty()) {
+                _uiState.update { it.copy(status = SearchStatus.EMPTY) }
+            }
         }
     }
 
     fun clearQuery() {
+        searchGeneration++
         musicPlayer.cancelSearchResultWarm()
         debounceJob?.cancel()
         suggestionsJob?.cancel()
+        fastSearchJob?.cancel()
         searchJob?.cancel()
         _uiState.update {
             it.copy(
                 query = "",
                 status = SearchStatus.IDLE,
                 results = emptyList(),
+                resultsQuery = "",
                 suggestions = emptyList(),
                 songSuggestions = emptyList(),
                 isShowingSuggestions = false,

@@ -173,6 +173,7 @@ class MusicPlayer @Inject constructor(
     @ApplicationContext context: Context,
     internal val http: OkHttpClient,
     internal val innerTube: InnerTubeMusicApi,
+    internal val audiusApi: com.lastwave.app.data.music.AudiusApi,
     internal val recommendationRepository: RecommendationRepository,
     internal val losslessMusicApi: LosslessMusicApi,
     internal val moduleDrmFactory: ModuleDrmFactory,
@@ -386,6 +387,7 @@ class MusicPlayer @Inject constructor(
     internal var preloadJob: Job? = null
     private var searchWarmJob: Job? = null
     private var searchResultWarmJob: Job? = null
+    @Volatile private var lastMemoryTrimAtMs = 0L
     internal var currentTrackCacheJob: Job? = null
     internal val resolutionRequests = ConcurrentHashMap<List<Any?>, Pair<Long, Deferred<ResolvedStream>>>()
     internal var discoverQueueLoadJob: Job? = null
@@ -8187,7 +8189,34 @@ class MusicPlayer @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Result.failure(error)
+                // Last resort for songs YouTube cannot identify: Audius serves
+                // a complete progressive stream without needing a videoId.
+                val audius = try {
+                    withTimeoutOrNull(4_000L) {
+                        audiusApi.findBest(track.title, track.artist, track.durationMs)
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                if (audius != null && audius.streamUrl.isNotBlank()) {
+                    Result.success(
+                        ResolvedStream(
+                            url = audius.streamUrl,
+                            mimeType = "audio/mpeg",
+                            bitrateKbps = 320,
+                            audioCodec = "MP3",
+                            cacheKey = "remote:${audius.streamUrl}",
+                            isLossless = false,
+                            samplingRateKHz = 44.1,
+                            durationMs = audius.durationMs ?: track.durationMs,
+                            expiresAtEpochMs = System.currentTimeMillis() + 2 * 60 * 60 * 1000L,
+                        ),
+                    )
+                } else {
+                    Result.failure(error)
+                }
             }
         }
         if (canPromote) {
@@ -11739,6 +11768,21 @@ class MusicPlayer @Inject constructor(
     }
 
 
+    private fun isMemoryTight(): Boolean {
+        val runtime = Runtime.getRuntime()
+        val max = runtime.maxMemory().coerceAtLeast(1L)
+        val used = runtime.totalMemory() - runtime.freeMemory()
+        return used * 100L / max >= 78L
+    }
+
+    private fun trimNonEssentialMemory() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastMemoryTrimAtMs < 5_000L) return
+        lastMemoryTrimAtMs = now
+        runCatching { appContext.imageLoader.memoryCache?.clear() }
+        runCatching { innerTube.trimMemoryCache() }
+    }
+
     @MainThread
     internal fun refresh(player: Player) {
         if (isCasting) return
@@ -11754,7 +11798,17 @@ class MusicPlayer @Inject constructor(
             (player.currentMediaItemIndex != previous.currentIndex ||
                 !isCurrentMediaMatch(player, previous.current))
         ) return
-        val queue = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).toPlayableTrack() }
+        val memoryTight = isMemoryTight()
+        if (memoryTight) trimNonEssentialMemory()
+        // Rebuilding every row on every player event allocates a fresh list
+        // while the old state is still being collected. At high heap pressure
+        // the previous snapshot is safe to reuse when the timeline length has
+        // not changed, and avoids the final allocation that tipped OOM.
+        val queue = if (memoryTight && previous.queue.size == player.mediaItemCount) {
+            previous.queue
+        } else {
+            (0 until player.mediaItemCount).map { player.getMediaItemAt(it).toPlayableTrack() }
+        }
         val current = player.currentMediaItem?.toPlayableTrack()
         if (queue.isEmpty() && current == null && previous.current != null) {
             // ExoPlayer briefly reports an empty timeline while a selected
@@ -11959,8 +12013,8 @@ class MusicPlayer @Inject constructor(
         const val SEARCH_WARM_AHEAD = 4
         const val SEARCH_WARM_DELAY_MS = 1_000L
         /** Top search/playlist results warmed per settled result set. */
-        const val SEARCH_RESULT_WARM_COUNT = 4
-        const val SEARCH_RESULT_WARM_DWELL_MS = 120L
+        const val SEARCH_RESULT_WARM_COUNT = 2
+        const val SEARCH_RESULT_WARM_DWELL_MS = 650L
         /** A first guess at what a seek on the standby takes, so it lands just behind the live position. */
         const val HOT_SWAP_SEEK_LEAD_MS = 200L
         const val HOT_SWAP_SEEK_LEAD_MAX_MS = 3_000L

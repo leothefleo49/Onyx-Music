@@ -79,36 +79,93 @@ internal fun JsonElement.array(key: String): JsonArray? = (this as? JsonObject)?
 internal fun JsonElement.string(key: String): String? = (this as? JsonObject)?.string(key)
 internal fun JsonElement.int(key: String): Int? = (this as? JsonObject)?.int(key)
 
+/**
+ * Iterative walk: large YouTube Music search/playlist responses can nest deeply
+ * enough that the old recursive version risked stack pressure, and it allocated
+ * an iterator per object on every pass. The queue walks the tree once.
+ */
 internal fun collectObjects(element: JsonElement, key: String, output: MutableList<JsonObject>) {
-    when (element) {
-        is JsonObject -> element.forEach { (name, child) ->
-            if (name == key && child is JsonObject) output += child
-            collectObjects(child, key, output)
+    val pending = ArrayDeque<JsonElement>()
+    pending.addLast(element)
+    while (pending.isNotEmpty()) {
+        when (val current = pending.removeLast()) {
+            is JsonObject -> current.forEach { (name, child) ->
+                if (name == key && child is JsonObject) output += child
+                if (child is JsonObject || child is JsonArray) pending.addLast(child)
+            }
+            is JsonArray -> current.forEach { child ->
+                if (child is JsonObject || child is JsonArray) pending.addLast(child)
+            }
+            else -> Unit
         }
-        is JsonArray -> element.forEach { collectObjects(it, key, output) }
-        else -> Unit
     }
 }
 
-internal fun isSuggestionItem(renderer: JsonObject): Boolean {
-    val editEndpoints = mutableListOf<JsonObject>()
-    collectObjects(renderer, "playlistEditEndpoint", editEndpoints)
-    if (editEndpoints.isNotEmpty()) {
-        val hasAdd = editEndpoints.any { ep ->
-            ep.array("actions")?.any { act ->
-                val a = act.asObject()?.string("action").orEmpty()
-                a.contains("ACTION_ADD", ignoreCase = true) || a.contains("ADD_VIDEO", ignoreCase = true)
-            } == true
+/**
+ * Collects every requested renderer key in a single pass. Playlist/search
+ * responses used to be walked five or six times, which was both slower and a
+ * large avoidable allocation spike while several searches were in flight.
+ */
+internal fun collectObjectsMulti(
+    element: JsonElement,
+    keys: Set<String>,
+): Map<String, MutableList<JsonObject>> {
+    val output = keys.associateWith { mutableListOf<JsonObject>() }
+    val pending = ArrayDeque<JsonElement>()
+    pending.addLast(element)
+    while (pending.isNotEmpty()) {
+        when (val current = pending.removeLast()) {
+            is JsonObject -> current.forEach { (name, child) ->
+                if (name in keys && child is JsonObject) {
+                    output.getValue(name) += child
+                }
+                if (child is JsonObject || child is JsonArray) pending.addLast(child)
+            }
+            is JsonArray -> current.forEach { child ->
+                if (child is JsonObject || child is JsonArray) pending.addLast(child)
+            }
+            else -> Unit
         }
-        val hasRemove = editEndpoints.any { ep ->
-            ep.array("actions")?.any { act ->
-                val a = act.asObject()?.string("action").orEmpty()
-                a.contains("ACTION_REMOVE", ignoreCase = true) || a.contains("REMOVE_VIDEO", ignoreCase = true)
-            } == true
-        }
-        if (hasAdd && !hasRemove) return true
     }
-    return false
+    return output
+}
+
+internal fun isSuggestionItem(renderer: JsonObject): Boolean {
+    var hasAdd = false
+    val pending = ArrayDeque<JsonElement>()
+    pending.addLast(renderer)
+    while (pending.isNotEmpty()) {
+        when (val current = pending.removeLast()) {
+            is JsonObject -> {
+                val endpoint = current.obj("playlistEditEndpoint")
+                if (endpoint != null) {
+                    endpoint.array("actions")?.forEach { action ->
+                        val value = action.asObject()?.string("action").orEmpty()
+                        if (value.contains("ACTION_ADD", ignoreCase = true) ||
+                            value.contains("ADD_VIDEO", ignoreCase = true)
+                        ) {
+                            hasAdd = true
+                        }
+                        if (value.contains("ACTION_REMOVE", ignoreCase = true) ||
+                            value.contains("REMOVE_VIDEO", ignoreCase = true)
+                        ) {
+                            // A row that can also remove is a real playlist item,
+                            // never an autocomplete suggestion.
+                            return false
+                        }
+                    }
+                }
+                current.forEach { (_, child) ->
+                    if (child is JsonObject || child is JsonArray) pending.addLast(child)
+                }
+            }
+            is JsonArray -> current.forEach { child ->
+                if (child is JsonObject || child is JsonArray) pending.addLast(child)
+            }
+            else -> Unit
+        }
+    }
+    return hasAdd
 }
 
 internal fun isSuggestionShelf(shelf: JsonObject): Boolean {
