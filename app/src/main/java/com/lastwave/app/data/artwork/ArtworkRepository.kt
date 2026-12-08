@@ -113,10 +113,10 @@ class ArtworkRepository @Inject constructor(
     // Avoids firing a second lookup for a track that's already mid-resolve.
     private val inFlight = mutableSetOf<String>()
     private val inFlightMutex = Mutex()
-    // One visible list can request dozens of missing covers at once. Each
-    // cover races three providers, so stay within the shared client's
-    // 24-request ceiling while filling more than four visible rows at once.
-    private val networkRaceSemaphore = Semaphore(8)
+    // One visible list can request dozens of missing covers at once. Cap
+    // concurrent lookups to 4 and try primary providers sequentially instead
+    // of firing 4 simultaneous requests per track (which triggered 403/429 storms).
+    private val networkRaceSemaphore = Semaphore(4)
 
     /** Public entry point. Deliberately catches Throwable, not just
      *  Exception — an artwork miss must never take the app down, full stop. */
@@ -202,42 +202,37 @@ class ArtworkRepository @Inject constructor(
                 }
             }
 
-            // 3. Strict priority resolution: Apple Music (1200x1200bb) -> Tidal (1280x1280) -> Deezer (1000x1000) -> Spotify (640x640) -> YouTube Music (last fallback)
-            // Lookups use cleaned search terms; YouTube upload noise made most of them miss.
+            // 3. Priority resolution: Apple Music (1200x1200bb) -> Tidal (1280x1280) -> Deezer (1000x1000) -> Spotify (640x640) -> YouTube Music -> Last.fm
+            // Probe Apple first when healthy instead of launching all 4 providers in
+            // parallel on every track (which caused iTunes 403 & Deezer/Spotify floods).
             val (qName, qArtist) = ArtworkNormalizer.searchTerms(name, artist)
             val winner = networkRaceSemaphore.withPermit {
                 withContext(Dispatchers.IO) {
-                    val appleJob = async { safeFetch("Apple Music", qName, qArtist) { itunes.fetchArtworkUrl(qName, qArtist) } }
-                    val tidalJob = async { safeFetch("Tidal", qName, qArtist) { fetchTidal(qName, qArtist) } }
-                    val deezerJob = async { safeFetch("Deezer", qName, qArtist) { fetchDeezer(qName, qArtist) } }
-                    val spotifyJob = async { safeFetch("Spotify", name, artist) { fetchSpotify(name, artist) } }
-
                     // Priority 1: Apple Music (Pristine 1200x1200bb master art)
-                    val appleUrl = appleJob.await()
-                    if (!appleUrl.isNullOrBlank()) {
-                        tidalJob.cancel()
-                        deezerJob.cancel()
-                        spotifyJob.cancel()
-                        return@withContext ArtworkNormalizer.ITUNES_ARTIST_MATCH_CACHE_PROVIDER to appleUrl
+                    if (!itunes.isRateLimited()) {
+                        val appleUrl = safeFetch("Apple Music", qName, qArtist) { itunes.fetchArtworkUrl(qName, qArtist) }
+                        if (!appleUrl.isNullOrBlank()) {
+                            return@withContext ArtworkNormalizer.ITUNES_ARTIST_MATCH_CACHE_PROVIDER to appleUrl
+                        }
                     }
 
-                    // Priority 2: Tidal (Pristine 1280x1280 Hi-Fi master art)
+                    // Priority 2 & 3: Tidal (1280x1280) + Deezer (1000x1000)
+                    val tidalJob = async { safeFetch("Tidal", qName, qArtist) { fetchTidal(qName, qArtist) } }
+                    val deezerJob = async { safeFetch("Deezer", qName, qArtist) { fetchDeezer(qName, qArtist) } }
+
                     val tidalUrl = tidalJob.await()
                     if (!tidalUrl.isNullOrBlank()) {
                         deezerJob.cancel()
-                        spotifyJob.cancel()
                         return@withContext "tidal_v3" to tidalUrl
                     }
 
-                    // Priority 3: Deezer (Pristine 1000x1000 cover_xl art)
                     val deezerUrl = deezerJob.await()
                     if (!deezerUrl.isNullOrBlank()) {
-                        spotifyJob.cancel()
                         return@withContext "deezer_v3" to deezerUrl
                     }
 
-                    // Priority 4: Spotify (640x640 art)
-                    val spotifyUrl = spotifyJob.await()
+                    // Priority 4: Spotify oEmbed (only fires when track/artist contains a Spotify URL)
+                    val spotifyUrl = safeFetch("Spotify", name, artist) { fetchSpotify(name, artist) }
                     if (!spotifyUrl.isNullOrBlank()) {
                         return@withContext "spotify_v3" to spotifyUrl
                     }

@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import com.lastwave.app.ui.recognition.MusicRecognitionButton
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Explore
@@ -190,6 +192,7 @@ fun SearchScreen(
     }
 
     val fullPlayerVisible = com.lastwave.app.ui.player.LocalFullPlayerVisible.current
+    var didInitialAutoFocus by remember { mutableStateOf(false) }
     LaunchedEffect(fullPlayerVisible) {
         if (fullPlayerVisible) {
             // Do not steal focus back while the player sheet is covering
@@ -197,7 +200,10 @@ fun SearchScreen(
             // every configuration/insets change.
             focusManager.clearFocus()
             keyboardController?.hide()
-        } else {
+        } else if (!didInitialAutoFocus && state.query.isBlank() && state.results.isEmpty()) {
+            // Auto-focus only on fresh empty open; never pop the keyboard back
+            // up over results when returning from album/artist detail or player.
+            didInitialAutoFocus = true
             focusRequester.requestFocus()
             keyboardController?.show()
         }
@@ -498,23 +504,20 @@ fun SearchScreen(
                             if (q.isEmpty()) emptyList()
                             else state.recentSearches.filter { it.lowercase().contains(q) }.take(1)
                         }
+                        // Keep the text suggestion strip strictly text-only so
+                        // asynchronous song results never shove rows above the
+                        // text suggestions mid-tap and cause misclicks.
                         val compactSuggestions = remember(
-                            state.query,
                             state.suggestions,
-                            state.songSuggestions,
                             matchingRecent,
                         ) {
                             val out = ArrayList<CompactSuggestion>(3)
-                            matchingRecent.firstOrNull()?.let { out += CompactSuggestion(it, true, null) }
-                            state.songSuggestions
-                                .filter { song -> out.none { it.text.equals(song.name, ignoreCase = true) } }
-                                .take(2)
-                                .forEach { song -> out += CompactSuggestion(song.name, false, song) }
+                            matchingRecent.firstOrNull()?.let { out += CompactSuggestion(it, history = true) }
                             state.suggestions
                                 .asSequence()
                                 .filter { suggestion -> out.none { it.text.equals(suggestion, ignoreCase = true) } }
                                 .take((3 - out.size).coerceAtLeast(0))
-                                .forEach { suggestion -> out += CompactSuggestion(suggestion, false, null) }
+                                .forEach { suggestion -> out += CompactSuggestion(suggestion, history = false) }
                             out.take(3)
                         }
                         if (compactSuggestions.isNotEmpty()) {
@@ -531,10 +534,10 @@ fun SearchScreen(
                                             isHistory = suggestion.history,
                                             onClick = {
                                                 focusManager.clearFocus()
+                                                keyboardController?.hide()
                                                 viewModel.executeSearch(suggestion.text)
                                             },
                                             onInsert = { viewModel.setQuery(suggestion.text) },
-                                            song = suggestion.song,
                                         )
                                     }
                                 }
@@ -565,7 +568,14 @@ fun SearchScreen(
                                 }
                             }
                             SearchStatus.RESULTS -> {
+                                val resultsListState = rememberLazyListState()
+                                LaunchedEffect(resultsListState.isScrollInProgress) {
+                                    if (resultsListState.isScrollInProgress) {
+                                        viewModel.dismissSuggestions()
+                                    }
+                                }
                                 LazyColumn(
+                                    state = resultsListState,
                                     contentPadding = PaddingValues(
                                         top = 8.dp,
                                         bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
@@ -573,20 +583,24 @@ fun SearchScreen(
                                 ) {
                                     itemsIndexed(
                                         state.results,
-                                        key = { index, item -> "${item.entityId ?: item.url.ifBlank { "${item.name}_${item.artist.orEmpty()}" }}_$index" },
+                                        key = { index, item -> "${item.resultType?.name ?: "X"}_${item.entityId ?: item.url.ifBlank { "${item.name}_${item.artist.orEmpty()}" }}_$index" },
                                         contentType = { _, _ -> "search_result" },
                                     ) { _, item ->
                                         val itemTab = item.effectiveTab(state.tab)
-                                        val isItemPlaying = (itemTab == SearchTab.TRACKS || itemTab == SearchTab.LOCAL || itemTab == SearchTab.PODCASTS) && playbackState.isPlaying &&
+                                        val isOfflinePlaylist = item.entityId?.startsWith("offline_playlist:") == true
+                                        val isTrackRow = (itemTab == SearchTab.TRACKS || itemTab == SearchTab.LOCAL || itemTab == SearchTab.PODCASTS) && !isOfflinePlaylist
+                                        val isItemPlaying = isTrackRow && playbackState.isPlaying &&
                                             playbackState.current?.title.equals(item.name, ignoreCase = true) &&
                                             (item.artist.isNullOrBlank() || playbackState.current?.artist.equals(item.artist, ignoreCase = true))
 
                                         val openItemMenu = {
-                                            menuPlayableTrack = if (itemTab == SearchTab.TRACKS || itemTab == SearchTab.LOCAL || itemTab == SearchTab.PODCASTS) {
+                                            menuPlayableTrack = if (isTrackRow) {
                                                 item.toPlayableTrack(podcast = itemTab == SearchTab.PODCASTS)
                                             } else null
                                             menuTarget = when (itemTab) {
-                                                SearchTab.TRACKS, SearchTab.LOCAL, SearchTab.PODCASTS -> TrackMenuTarget.Track(item.name, item.artist.orEmpty(), item.url)
+                                                SearchTab.TRACKS, SearchTab.LOCAL, SearchTab.PODCASTS -> if (isTrackRow) {
+                                                    TrackMenuTarget.Track(item.name, item.artist.orEmpty(), item.url)
+                                                } else null
                                                 SearchTab.ARTISTS -> TrackMenuTarget.Artist(item.name, item.url)
                                                 SearchTab.ALBUMS -> TrackMenuTarget.Album(item.name, item.artist.orEmpty(), item.url)
                                                 SearchTab.PLAYLISTS, SearchTab.USERS, SearchTab.ALL -> null
@@ -596,13 +610,16 @@ fun SearchScreen(
                                         SearchResultRow(
                                             item = item,
                                             tab = itemTab,
+                                            showTypePrefix = state.tab == SearchTab.ALL,
                                             isPlaying = isItemPlaying,
+                                            onAddToQueue = { viewModel.queueResult(item) },
                                             onClick = {
                                                 // Leaving the field focused kept the IME and
                                                 // caret alive behind the full player, so taps
                                                 // could still land on the search pill.
                                                 focusManager.clearFocus()
                                                 keyboardController?.hide()
+                                                viewModel.dismissSuggestions()
                                                 when (itemTab) {
                                                     SearchTab.ARTISTS -> onOpenArtist(item.name, item.entityId)
                                                     SearchTab.ALBUMS -> onOpenAlbum(item.name, item.artist.orEmpty(), item.entityId)
@@ -610,7 +627,13 @@ fun SearchScreen(
                                                     else -> viewModel.playResult(item)
                                                 }
                                             },
-                                            onLongClick = openItemMenu,
+                                            onLongClick = {
+                                                if (isTrackRow) {
+                                                    miniTrayItem = item
+                                                } else {
+                                                    openItemMenu()
+                                                }
+                                            },
                                             onMenu = openItemMenu,
                                         )
                                     }
@@ -658,7 +681,6 @@ fun SearchScreen(
 private data class CompactSuggestion(
     val text: String,
     val history: Boolean,
-    val song: SearchResultItem?,
 )
 
 @Composable
@@ -668,7 +690,6 @@ private fun SuggestionRow(
     isHistory: Boolean,
     onClick: () -> Unit,
     onInsert: () -> Unit,
-    song: SearchResultItem? = null,
 ) {
     val baseColor = MaterialTheme.colorScheme.onSurface
     val highlightColor = MaterialTheme.colorScheme.primary
@@ -683,58 +704,22 @@ private fun SuggestionRow(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (song != null) {
-            val thumbnailUrl = remember(song.artworkUrl) { suggestionThumbnailUrl(song.artworkUrl) }
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Filled.MusicNote,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-                AsyncImage(
-                    model = thumbnailUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-        } else {
-            Icon(
-                if (isHistory) Icons.Filled.History else Icons.Filled.Search,
-                contentDescription = null,
-                tint = if (isHistory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        Column(
+        Icon(
+            if (isHistory) Icons.Filled.History else Icons.Filled.Search,
+            contentDescription = null,
+            tint = if (isHistory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = annotated,
+            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
                 .padding(horizontal = 14.dp),
-        ) {
-            Text(
-                text = annotated,
-                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (song != null && !song.artist.isNullOrBlank()) {
-                Text(
-                    text = song.artist,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+        )
         IconButton(
             onClick = onInsert,
             modifier = Modifier.size(32.dp),
@@ -748,17 +733,6 @@ private fun SuggestionRow(
                     .graphicsLayer { rotationZ = 135f },
             )
         }
-    }
-}
-
-private fun suggestionThumbnailUrl(url: String?): String? {
-    if (url.isNullOrBlank()) return null
-    return when {
-        url.contains("googleusercontent.com") || url.contains("ggpht.com") ->
-            url.substringBeforeLast('=') + "=w120-h120-l90-rj"
-        url.contains("ytimg.com") || url.contains("img.youtube.com/vi/") ->
-            url.substringBeforeLast('/') + if (url.contains("/vi_webp/")) "/default.webp" else "/default.jpg"
-        else -> url
     }
 }
 
@@ -852,7 +826,9 @@ private fun RecentSearchRow(
 private fun SearchResultRow(
     item: SearchResultItem,
     tab: SearchTab,
+    showTypePrefix: Boolean = false,
     isPlaying: Boolean = false,
+    onAddToQueue: () -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onMenu: () -> Unit,
@@ -870,13 +846,11 @@ private fun SearchResultRow(
         } catch (e: Exception) { }
     }
 
-    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
-    val canQueue = tab == SearchTab.TRACKS || tab == SearchTab.LOCAL || tab == SearchTab.PODCASTS
+    val isOfflinePlaylist = item.entityId?.startsWith("offline_playlist:") == true
+    val canQueue = (tab == SearchTab.TRACKS || tab == SearchTab.LOCAL || tab == SearchTab.PODCASTS) && !isOfflinePlaylist
     com.lastwave.app.ui.common.SwipeToQueueContainer(
         enabled = canQueue,
-        onAddToQueue = {
-            musicPlayer.addToQueue(item.toPlayableTrack(podcast = tab == SearchTab.PODCASTS))
-        },
+        onAddToQueue = onAddToQueue,
         modifier = modifier,
     ) {
     Row(
@@ -887,7 +861,7 @@ private fun SearchResultRow(
                 onClick = onClick,
                 onLongClick = {
                     haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                    onMenu()
+                    onLongClick()
                 },
             )
             .padding(horizontal = 12.dp, vertical = 4.dp),
@@ -930,7 +904,7 @@ private fun SearchResultRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.scrollMarquee(),
             )
-            val subtitle = when (tab) {
+            val rawSubtitle = when (tab) {
                 SearchTab.ALL, SearchTab.TRACKS -> listOfNotNull(item.artist, item.subtitle).joinToString(" \u2022 ")
                 SearchTab.LOCAL -> listOfNotNull(item.artist, item.subtitle).distinct().joinToString(" \u2022 ")
                 SearchTab.PODCASTS -> listOfNotNull(item.artist, item.subtitle).distinct().joinToString(" \u2022 ")
@@ -938,6 +912,28 @@ private fun SearchResultRow(
                 SearchTab.PLAYLISTS -> item.subtitle.orEmpty()
                 SearchTab.ARTISTS -> item.subtitle.orEmpty()
                 SearchTab.USERS -> listOfNotNull(item.artist, item.listeners?.let { "$it scrobbles" }).joinToString(" \u2022 ")
+            }
+            val typeLabel = if (showTypePrefix) {
+                when (tab) {
+                    SearchTab.TRACKS, SearchTab.ALL -> "Song"
+                    SearchTab.LOCAL -> if (isOfflinePlaylist) "Local Playlist" else "Local"
+                    SearchTab.PODCASTS -> "Podcast"
+                    SearchTab.ALBUMS -> "Album"
+                    SearchTab.ARTISTS -> "Artist"
+                    SearchTab.PLAYLISTS -> "Playlist"
+                    SearchTab.USERS -> "User"
+                }
+            } else null
+            val subtitle = if (typeLabel != null) {
+                val alreadyTagged = rawSubtitle.startsWith(typeLabel, ignoreCase = true) ||
+                    (tab == SearchTab.ALBUMS && (rawSubtitle.startsWith("EP", ignoreCase = true) || rawSubtitle.startsWith("Single", ignoreCase = true)))
+                when {
+                    rawSubtitle.isBlank() -> typeLabel
+                    alreadyTagged -> rawSubtitle
+                    else -> "$typeLabel \u2022 $rawSubtitle"
+                }
+            } else {
+                rawSubtitle
             }
             if (subtitle.isNotBlank()) {
                 Text(
@@ -972,7 +968,22 @@ private fun SearchResultRow(
             IconButton(onClick = { openLastFm("/+removefriend") }) {
                 Icon(Icons.Filled.PersonRemove, contentDescription = stringResource(R.string.search_unfollow_cd, item.name))
             }
-        } else if (tab != SearchTab.PLAYLISTS && item.entityId?.startsWith("offline_playlist:") != true) {
+        } else if (tab == SearchTab.PLAYLISTS) {
+            Icon(
+                Icons.Filled.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(end = 8.dp).size(20.dp),
+            )
+        } else if (!isOfflinePlaylist) {
+            if (showTypePrefix && (tab == SearchTab.ALBUMS || tab == SearchTab.ARTISTS)) {
+                Icon(
+                    Icons.Filled.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
             com.lastwave.app.ui.common.OverflowMenuButton(onClick = onMenu)
         }
     }

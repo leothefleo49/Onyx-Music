@@ -961,7 +961,7 @@ fun FeedScreen(
                                                 tile.collection == "mix" -> onOpenGenerator()
                                                 tile.collection == "my_mix" -> {
                                                     if (tile.playlistId != null) {
-                                                        viewModel.playPlaylistById(tile.playlistId, tile.title)
+                                                        onOpenFeedPlaylist(tile.playlistId)
                                                     } else {
                                                         viewModel.playInfiniteRadio()
                                                     }

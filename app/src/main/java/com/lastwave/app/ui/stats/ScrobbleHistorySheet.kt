@@ -320,7 +320,23 @@ private fun ScrobbleHistoryRow(
         SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(event.scrobbledAtMs))
     }
     val sourceLabel = event.sourceAppName.ifBlank { "Onyx Music" }
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
 
+    com.lastwave.app.ui.common.SwipeToQueueContainer(
+        enabled = ScrobbleMediaCategory.isMusic(event.mediaCategory),
+        shape = RoundedCornerShape(18.dp),
+        onAddToQueue = {
+            musicPlayer.addToQueue(
+                com.lastwave.app.playback.PlayableTrack(
+                    title = event.title,
+                    artist = event.artist,
+                    album = event.album.ifBlank { null },
+                    artworkUrl = event.artworkUrl,
+                    durationMs = event.durationMs.takeIf { it > 0L && it != 210_000L },
+                ),
+            )
+        },
+    ) {
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -467,6 +483,7 @@ private fun ScrobbleHistoryRow(
                 }
             }
         }
+    }
     }
 }
 

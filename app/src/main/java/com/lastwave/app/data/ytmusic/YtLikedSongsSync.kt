@@ -45,6 +45,9 @@ internal data class PendingYouTubeLike(
     val liked: Boolean,
     val account: String,
     val revision: Long,
+    val attempts: Int = 0,
+    val lastAttemptAtMs: Long = 0L,
+    val submittedCount: Int = 0,
 )
 
 @Serializable
@@ -167,13 +170,14 @@ class YtLikedSongsSync @Inject constructor(
         }
         applicationScope.launch {
             while (true) {
-                delay(30_000)
-                // Background work is needed only while a saved user action is outstanding;
-                // foreground idle refresh is throttled to every 3 minutes to avoid VLLM browse storms.
+                delay(if (AppVisibility.isVisible) 30_000L else 120_000L)
+                // Background work is needed only while a saved user action is due for retry;
+                // foreground idle refresh is throttled to every 5 minutes to avoid VLLM browse storms.
                 try {
-                    val hasPending = readJournal().pending.isNotEmpty()
-                    val elapsed = System.currentTimeMillis() - lastRemotePullAtMs.get()
-                    if (hasPending || (AppVisibility.isVisible && elapsed >= FOREGROUND_PULL_MS)) {
+                    val nowMs = System.currentTimeMillis()
+                    val hasReadyPending = readJournal().pending.any { isRetryDue(it, nowMs) }
+                    val elapsed = nowMs - lastRemotePullAtMs.get()
+                    if (hasReadyPending || (AppVisibility.isVisible && elapsed >= FOREGROUND_PULL_MS)) {
                         requestSync()
                     }
                 } catch (error: CancellationException) {
@@ -216,7 +220,10 @@ class YtLikedSongsSync @Inject constructor(
     }
 
     /** A stale account import must not turn a queued unlike back into a local like. */
-    internal suspend fun mergeYouTubeLikes(tracks: List<GeneratedTrack>): Boolean =
+    internal suspend fun mergeYouTubeLikes(
+        tracks: List<GeneratedTrack>,
+        triggerSync: Boolean = true,
+    ): Boolean =
         withContext(NonCancellable + Dispatchers.IO) {
             mutationMutex.withLock {
                 val account = captureLocalChanges()
@@ -230,7 +237,7 @@ class YtLikedSongsSync @Inject constructor(
                     if (playlists.replaceTracksForSync(local.id, merged, local.tracks) != null) {
                         // Imported remote likes are a snapshot, not new user intents.
                         writeJournal(journal.copy(localTracks = merged.map { it.toStored() }))
-                        requestSync()
+                        if (triggerSync) requestSync()
                         return@withLock true
                     }
                     captureLocalChanges(account)
@@ -278,18 +285,31 @@ class YtLikedSongsSync @Inject constructor(
                 readJournal().adoptGuest(account).also { writeJournal(it) }
             }
             if (account == null) return@sync
+            val attemptNowMs = System.currentTimeMillis()
             val submitted = mutableSetOf<Long>()
+            val attempted = mutableSetOf<Long>()
+            val unmatched = mutableSetOf<Long>()
             val pendingForAccount = initial.pending.filter { it.account == account }
+            val readyPending = if (respectRemoteCooldown) {
+                pendingForAccount.filter { isRetryDue(it, attemptNowMs) }
+            } else {
+                pendingForAccount
+            }
             // Cap likes pushed per pass so a large backlog never storms /like/like
             // or stalls the UI/network with 4,000-track DataStore rewrites on every item.
-            val batchToSubmit = pendingForAccount.take(20)
+            val batchToSubmit = readyPending.take(20)
             val resolvedTrackUpdates = HashMap<Long, com.lastwave.app.data.generate.StoredTrack>()
             for (change in batchToSubmit) {
                 if (auth.connection.value != connection) return@sync
+                attempted += change.revision
                 var track = change.track.toGenerated()
                 var videoId = track.youtubeVideoIdOrNull()
                 if (videoId == null) {
-                    val match = innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false) ?: continue
+                    val match = innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)
+                    if (match == null) {
+                        unmatched += change.revision
+                        continue
+                    }
                     videoId = match.videoId
                     track = track.copy(url = "https://music.youtube.com/watch?v=$videoId")
                     resolvedTrackUpdates[change.revision] = track.toStored()
@@ -304,19 +324,41 @@ class YtLikedSongsSync @Inject constructor(
                 }
                 delay(250)
             }
-            if (resolvedTrackUpdates.isNotEmpty() && auth.connection.value == connection) {
+            if ((resolvedTrackUpdates.isNotEmpty() || attempted.isNotEmpty()) && auth.connection.value == connection) {
                 mutationMutex.withLock {
                     val journal = readJournal()
-                    writeJournal(journal.copy(pending = journal.pending.map {
-                        val updated = if (it.account == account) resolvedTrackUpdates[it.revision] else null
-                        if (updated != null) it.copy(track = updated) else it
-                    }))
+                    val updatedPending = journal.pending.mapNotNull { item ->
+                        if (item.account != account) return@mapNotNull item
+                        val updatedTrack = resolvedTrackUpdates[item.revision] ?: item.track
+                        val wasAttempted = item.revision in attempted
+                        if (!wasAttempted) return@mapNotNull item
+                        val nextAttempts = item.attempts + 1
+                        val nextSubmitted = item.submittedCount + if (item.revision in submitted) 1 else 0
+                        // Drop entries that consistently cannot be matched on YouTube
+                        // or have exhausted retries, so the outbox cannot loop 24/7.
+                        if (item.revision in unmatched && nextAttempts >= MAX_UNMATCHED_ATTEMPTS) {
+                            return@mapNotNull null
+                        }
+                        if (item.revision !in submitted && nextAttempts >= MAX_FAILED_WRITE_ATTEMPTS) {
+                            return@mapNotNull null
+                        }
+                        item.copy(
+                            track = updatedTrack,
+                            attempts = nextAttempts,
+                            lastAttemptAtMs = attemptNowMs,
+                            submittedCount = nextSubmitted,
+                        )
+                    }
+                    if (updatedPending != journal.pending) {
+                        writeJournal(journal.copy(pending = updatedPending))
+                    }
                 }
             }
-            if (pendingForAccount.size > batchToSubmit.size && submitted.isNotEmpty()) {
+            val hasMoreReady = readyPending.size > batchToSubmit.size
+            if (hasMoreReady && submitted.isNotEmpty()) {
                 // Politely drain remaining pending likes on a follow-up pass without flooding.
                 applicationScope.launch(Dispatchers.IO) {
-                    delay(12_000L)
+                    delay(15_000L)
                     requestSync()
                 }
             }
@@ -324,10 +366,10 @@ class YtLikedSongsSync @Inject constructor(
             val nowMs = System.currentTimeMillis()
             val lastPull = lastRemotePullAtMs.get()
             val shouldPullRemote = !respectRemoteCooldown ||
-                submitted.isNotEmpty() ||
+                (submitted.isNotEmpty() && !hasMoreReady && (lastPull == 0L || nowMs - lastPull >= SUBMITTED_PULL_COOLDOWN_MS)) ||
                 lastPull == 0L ||
                 forceNextRemotePull.getAndSet(false) ||
-                (nowMs - lastPull >= REMOTE_PULL_COOLDOWN_MS)
+                (AppVisibility.isVisible && nowMs - lastPull >= REMOTE_PULL_COOLDOWN_MS)
             if (!shouldPullRemote) return@sync
             lastRemotePullAtMs.set(nowMs)
             val result = innerTube.fetchPlaylist("LM") ?: return@sync
@@ -338,8 +380,25 @@ class YtLikedSongsSync @Inject constructor(
             }
             // A missing continuation page is never evidence of an unlike — still merge
             // what arrived additively so newly liked YTM songs appear right away!
+            // Also retire entries that YouTube already accepted multiple times so a
+            // truncated LM playlist can never pin them in an infinite re-submit loop.
             if (!result.isComplete) {
-                if (remote.isNotEmpty()) mergeYouTubeLikes(remote)
+                if (remote.isNotEmpty()) mergeYouTubeLikes(remote, triggerSync = false)
+                if (submitted.isNotEmpty() && auth.connection.value == connection) {
+                    val partialRemoteIds = remote.mapNotNullTo(mutableSetOf()) { it.youtubeVideoIdOrNull() }
+                    mutationMutex.withLock {
+                        val journal = readJournal()
+                        val pruned = journal.pending.filterNot { change ->
+                            if (change.account != account || change.revision !in submitted) return@filterNot false
+                            val id = change.track.toGenerated().youtubeVideoIdOrNull()
+                            val echoed = id != null && change.liked && id in partialRemoteIds
+                            echoed || change.submittedCount >= MAX_UNCONFIRMED_SUBMITS
+                        }
+                        if (pruned != journal.pending) {
+                            writeJournal(journal.copy(pending = pruned))
+                        }
+                    }
+                }
                 return@sync
             }
             mutationMutex.withLock apply@ {
@@ -359,10 +418,15 @@ class YtLikedSongsSync @Inject constructor(
                 // YouTube's eventually-consistent LM response must not undo a fresh tap.
                 // A newer opposite tap may happen to match this old snapshot; it still
                 // needs its own write to supersede the already-accepted older request.
+                // However, if YouTube accepted the write repeatedly and still does not
+                // echo that exact videoId (aliased/capped/unavailable track), retire it
+                // instead of looping /like/like + full LM pagination forever.
                 val remoteIds = remote.mapNotNullTo(mutableSetOf()) { it.youtubeVideoIdOrNull() }
                 val confirmed = pending.filter { change ->
                     val id = change.track.toGenerated().youtubeVideoIdOrNull()
-                    change.revision in submitted && id != null && (id in remoteIds) == change.liked
+                    val matchedRemote = id != null && (id in remoteIds) == change.liked
+                    val exhaustedUnconfirmed = change.submittedCount >= MAX_UNCONFIRMED_SUBMITS
+                    change.revision in submitted && (matchedRemote || exhaustedUnconfirmed)
                 }.mapTo(mutableSetOf()) { it.revision }
                 writeJournal(journal.copy(
                     localTracks = tracks.map { it.toStored() },
@@ -387,14 +451,29 @@ class YtLikedSongsSync @Inject constructor(
         dataStore.edit { it[JOURNAL_KEY] = json.encodeToString(journal) }
     }
 
+    private fun isRetryDue(change: PendingYouTubeLike, nowMs: Long): Boolean {
+        if (change.attempts <= 0 || change.lastAttemptAtMs <= 0L) return true
+        val backoffMs = when (change.attempts) {
+            1 -> 60_000L
+            2 -> 5 * 60_000L
+            3 -> 30 * 60_000L
+            else -> 2 * 60 * 60_000L
+        }
+        return nowMs - change.lastAttemptAtMs >= backoffMs
+    }
+
     private companion object {
         val JOURNAL_KEY = stringPreferencesKey("yt_liked_songs_journal_v1")
         // Fetching Liked Music pages through the whole account every 15-30s was
-        // a continuous browse storm (1,300+ /browse calls in one session) and
-        // competed with playback. Likes are still written immediately; only the
-        // remote reconciliation is paced.
-        const val RESUME_PULL_COOLDOWN_MS = 30_000L
+        // a continuous browse storm (38,000+ /browse calls in one day) and
+        // competed with playback. Likes are still written immediately; remote
+        // reconciliation and failed/unconfirmed retries are bounded and backed off.
+        const val RESUME_PULL_COOLDOWN_MS = 60_000L
+        const val SUBMITTED_PULL_COOLDOWN_MS = 45_000L
         const val REMOTE_PULL_COOLDOWN_MS = 180_000L
         const val FOREGROUND_PULL_MS = 300_000L
+        const val MAX_UNMATCHED_ATTEMPTS = 3
+        const val MAX_FAILED_WRITE_ATTEMPTS = 5
+        const val MAX_UNCONFIRMED_SUBMITS = 2
     }
 }

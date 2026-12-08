@@ -269,6 +269,7 @@ private const val LISTEN_TICK_MS = 1_000L
  *  older one too, so both memory and the cost of re-deriving the visible
  *  rows (filter/group/sort) crept up the longer you left the app open. */
 private const val HOME_TRACK_HISTORY_CAP = 500
+private const val RECENT_SCROBBLE_PREVIEW_CAP = 500
 
 /** Bundles just the fields [HomeUiState.visibleRows] actually reads, so the
  *  background row-computation below only re-runs when one of them changes —
@@ -486,25 +487,33 @@ class HomeViewModel @Inject constructor(
                 .conflate()
                 .collect { events ->
                     val (musicCount, streaks, localMusic) = withContext(Dispatchers.Default) {
-                        val musicEvents = events.filter {
-                            com.lastwave.app.data.scrobble.ScrobbleMediaCategory.isMusic(it.mediaCategory)
+                        val timestamps = ArrayList<Long>(events.size)
+                        for (ev in events) {
+                            if (com.lastwave.app.data.scrobble.ScrobbleMediaCategory.isMusic(ev.mediaCategory)) {
+                                timestamps += ev.scrobbledAtMs
+                            }
                         }
-                        val st = com.lastwave.app.data.scrobble.ScrobbleRulesEngine.computeStreaks(
-                            musicEvents.map { it.scrobbledAtMs },
-                        )
-                        val aggregated = if (musicEvents.isNotEmpty()) {
-                            localStatsRepository.buildFromMusicEvents(musicEvents)
+                        val st = com.lastwave.app.data.scrobble.ScrobbleRulesEngine.computeStreaks(timestamps)
+                        val aggregated = if (timestamps.isNotEmpty()) {
+                            localStatsRepository.buildFromMusicEvents(events)
                         } else {
                             null
                         }
-                        Triple(musicEvents.size, st, aggregated)
+                        Triple(timestamps.size, st, aggregated)
+                    }
+                    // Keep UI state bounded so huge imported scrobble histories do not
+                    // stay pinned in memory across recompositions and OOM the app.
+                    val recentPreview = if (events.size > RECENT_SCROBBLE_PREVIEW_CAP) {
+                        events.take(RECENT_SCROBBLE_PREVIEW_CAP)
+                    } else {
+                        events
                     }
                     latestLocalMusicStats = localMusic
                     _uiState.update { state ->
                         val base = state.copy(
                             localScrobbleCount = musicCount,
                             currentStreakDays = streaks.currentStreakDays,
-                            recentScrobbleEvents = events,
+                            recentScrobbleEvents = recentPreview,
                         )
                         if (state.isViewingFriend || localMusic == null || localMusic.stats.scrobbles <= 0L) {
                             return@update base
@@ -785,7 +794,9 @@ class HomeViewModel @Inject constructor(
      * downloads). Used when Last.fm is disconnected or temporarily unreachable.
      */
     private suspend fun tryLoadLocalStats(username: String, isConnected: Boolean): Boolean {
-        val local = runCatching { localStatsRepository.load() }.getOrNull() ?: return false
+        val local = latestLocalMusicStats?.takeIf { it.stats.scrobbles > 0L }
+            ?: runCatching { localStatsRepository.load() }.getOrNull()
+            ?: return false
         cachedTopTracks = local.topTracks
         val hasTimestampedRecent = local.recentTracks.isNotEmpty()
         fallbackForcedMostPlayed = !hasTimestampedRecent

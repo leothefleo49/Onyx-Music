@@ -839,6 +839,23 @@ private fun FriendTrackRow(
     onLongClick: () -> Unit,
     onMenuClick: () -> Unit,
 ) {
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
+    com.lastwave.app.ui.common.SwipeToQueueContainer(
+        enabled = true,
+        shape = TrackRowShape,
+        onAddToQueue = {
+            musicPlayer.addToQueue(
+                com.lastwave.app.playback.PlayableTrack(
+                    title = track.name,
+                    artist = track.artist,
+                    album = track.album,
+                    artworkUrl = track.artworkUrl,
+                    videoId = track.videoId,
+                    durationMs = track.durationMs,
+                ),
+            )
+        },
+    ) {
     Surface(
         shape = TrackRowShape,
         color = Color.Transparent,
@@ -924,6 +941,7 @@ private fun FriendTrackRow(
                 )
             }
         }
+    }
     }
 }
 

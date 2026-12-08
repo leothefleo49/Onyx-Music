@@ -143,6 +143,8 @@ class FeedRepository @Inject constructor(
 ) {
     @Volatile private var cached: Pair<String, FeedData>? = null
     private val artistEntityCache = ConcurrentHashMap<String, FeedArtist>()
+    private val verifiedAlbumCache = ConcurrentHashMap<String, FeedAlbum>()
+    private val verifiedAlbumMisses = ConcurrentHashMap.newKeySet<String>()
 
     fun getCachedFeed(): FeedData? = cached?.second
 
@@ -630,8 +632,8 @@ class FeedRepository @Inject constructor(
         //     (real MPRE entities with browseId â€” no fuzzy search needed).
         // An entry is shown only with a verified browseId, so tap always
         // opens that exact album and never a name-search guess.
-        val albumArtworkRequests = Semaphore(4)
-        val artistPageRequests = Semaphore(3)
+        val albumArtworkRequests = Semaphore(2)
+        val artistPageRequests = Semaphore(2)
         val lastFmTopAlbums = lastFmTopAlbumsDef.await()
         fun isStrictAlbumMatch(
             candidateName: String,
@@ -645,14 +647,14 @@ class FeedRepository @Inject constructor(
             if (wantParts.isEmpty()) return true
             return ArtistHelper.splitArtists(candidateArtist).any { it.trim().lowercase() in wantParts }
         }
-        // YT Music real albums: Album shelf only â€” Singles/EPs are skipped so
+        // YT Music real albums: Album shelf only — Singles/EPs are skipped so
         // a one-track "album" can never appear here.
         val lastFmArtByKey = lastFmTopAlbums.associate { top ->
             "${top.artist.trim().lowercase()}_${top.name.trim().lowercase()}" to top.artworkUrl
         }
         val ytRealAlbumsDef = async(Dispatchers.IO) { topArtists
             .filter { !it.browseId.isNullOrBlank() }
-            .take(6)
+            .take(4)
             .map { artist ->
                 async(Dispatchers.IO) {
                     artistPageRequests.withPermit {
@@ -682,14 +684,17 @@ class FeedRepository @Inject constructor(
                     }
                 }
             }.awaitAll().flatten() }
-        // Last.fm top albums â†’ strict YT Music verification. No exact
+        // Last.fm top albums -> strict YT Music verification. No exact
         // title+artist MPRE match = dropped, never guessed.
         val lastFmRealAlbumsDef = async(Dispatchers.IO) { lastFmTopAlbums
             .filter { it.name.isNotBlank() && it.artist.isNotBlank() }
             .distinctBy { "${it.artist.trim().lowercase()}_${it.name.trim().lowercase()}" }
-            .take(20)
+            .take(10)
             .map { topAlbum ->
                 async(Dispatchers.IO) {
+                    val albumKey = "${topAlbum.artist.trim().lowercase()}_${topAlbum.name.trim().lowercase()}"
+                    verifiedAlbumCache[albumKey]?.let { return@async it }
+                    if (albumKey in verifiedAlbumMisses) return@async null
                     albumArtworkRequests.withPermit {
                         val candidates = runCatching {
                             innerTube.searchAlbums("${topAlbum.name} ${topAlbum.artist}", limit = 5)
@@ -701,14 +706,20 @@ class FeedRepository @Inject constructor(
                                 wantTitle = topAlbum.name,
                                 wantArtist = topAlbum.artist,
                             )
-                        } ?: return@withPermit null
+                        }
+                        if (match == null) {
+                            if (candidates.isNotEmpty() && verifiedAlbumMisses.size < 200) {
+                                verifiedAlbumMisses += albumKey
+                            }
+                            return@withPermit null
+                        }
                         FeedAlbum(
                             title = match.name,
                             artist = topAlbum.artist,
                             artworkUrl = match.artworkUrl?.takeIf(ArtworkNormalizer::isRealImage)
                                 ?: topAlbum.artworkUrl?.takeIf(ArtworkNormalizer::isRealImage),
                             browseId = match.browseId,
-                        )
+                        ).also { verifiedAlbumCache[albumKey] = it }
                     }
                 }
             }.awaitAll().filterNotNull() }
@@ -717,7 +728,7 @@ class FeedRepository @Inject constructor(
             .filter { !it.browseId.isNullOrBlank() }
             // Cover-art backfill: a card without a real cover is dropped, so
             // resolve the album page once to grab its artwork before dropping.
-            .take(20)
+            .take(14)
             .map { album ->
                 async(Dispatchers.IO) {
                     if (ArtworkNormalizer.isRealImage(album.artworkUrl)) {

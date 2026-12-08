@@ -575,8 +575,22 @@ private fun GenreTrackRow(
 ) {
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    com.lastwave.app.ui.common.SwipeToQueueContainer(
+        enabled = true,
+        onAddToQueue = {
+            musicPlayer.addToQueue(
+                com.lastwave.app.playback.PlayableTrack(
+                    title = track.name,
+                    artist = track.artist,
+                    album = track.album,
+                    artworkUrl = track.artworkUrl,
+                ),
+            )
+        },
+        modifier = modifier,
+    ) {
     Row(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(
                 onClick = {
@@ -623,6 +637,7 @@ private fun GenreTrackRow(
             )
         }
         com.lastwave.app.ui.common.OverflowMenuButton(onClick = onMenu)
+    }
     }
 }
 

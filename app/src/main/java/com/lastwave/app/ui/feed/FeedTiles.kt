@@ -768,6 +768,8 @@ internal fun QuickPicksRows(
 ) {
     val sizeClass = rememberWindowSizeClass()
     val haptics = LocalHapticFeedback.current
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
+    val rowState = androidx.compose.foundation.lazy.rememberLazyListState()
     val widthFraction = when (sizeClass) {
         WindowSizeClass.COMPACT -> 0.92f
         WindowSizeClass.MEDIUM -> 0.48f
@@ -775,6 +777,7 @@ internal fun QuickPicksRows(
     }
     val columns = remember(tracks) { tracks.chunked(3) }
     LazyRow(
+        state = rowState,
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.padding(top = 8.dp),
@@ -787,6 +790,24 @@ internal fun QuickPicksRows(
                 column.forEachIndexed { rowIndex, track ->
                     val overallIndex = columnIndex * 3 + rowIndex
                     val isCurrent = track.videoId.isNotBlank() && track.videoId == currentPlayingVideoId
+                    // Swipe-right queues when the carousel cannot scroll further back
+                    // (column 0 / at start), while leftward drags always scroll the carousel.
+                    com.lastwave.app.ui.common.SwipeToQueueContainer(
+                        enabled = !rowState.canScrollBackward,
+                        shape = RoundedCornerShape(14.dp),
+                        onAddToQueue = {
+                            musicPlayer.addToQueue(
+                                com.lastwave.app.playback.PlayableTrack(
+                                    title = track.title,
+                                    artist = track.artist,
+                                    album = track.album,
+                                    artworkUrl = track.artworkUrl,
+                                    videoId = track.videoId.takeIf(String::isNotBlank),
+                                    durationMs = track.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                                ),
+                            )
+                        },
+                    ) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
@@ -859,6 +880,7 @@ internal fun QuickPicksRows(
                                 )
                             }
                         }
+                    }
                     }
                 }
             }

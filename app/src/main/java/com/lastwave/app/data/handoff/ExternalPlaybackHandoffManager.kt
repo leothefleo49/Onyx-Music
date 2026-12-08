@@ -777,12 +777,17 @@ class ExternalPlaybackHandoffManager @Inject constructor(
     // Cloud Sync Fetchers: Spotify Connect, YouTube Music, Last.fm
     // -------------------------------------------------------------------------
 
+    private val spotifyRateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val spotifyRateLimitStrikes = java.util.concurrent.atomic.AtomicInteger(0)
+
     private suspend fun fetchSpotifySession(): ExternalHandoffSession? {
         if (spotifySilentMirrorManager.isMirroringActive.value) return null
         if (spotifyPreferences.getSpdc().isNullOrBlank()) return null
+        if (System.currentTimeMillis() < spotifyRateLimitedUntilMs.get()) return null
         var token = spotifyAuth.getPersonalToken() ?: return null
 
         suspend fun getJsonWithRetry(url: String): Pair<Int, JsonObject?> {
+            if (System.currentTimeMillis() < spotifyRateLimitedUntilMs.get()) return 429 to null
             fun execute(bearer: String): Pair<Int, JsonObject?> {
                 val req = Request.Builder()
                     .url(url)
@@ -791,8 +796,22 @@ class ExternalPlaybackHandoffManager @Inject constructor(
                     .get()
                     .build()
                 okHttpClient.newCall(req).execute().use { resp ->
-                    if (resp.code == 204) return 204 to null
+                    if (resp.code == 429) {
+                        val retryAfterSec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                        val strikes = spotifyRateLimitStrikes.incrementAndGet().coerceAtMost(4)
+                        val backoffMs = maxOf(
+                            (retryAfterSec ?: 0L) * 1_000L,
+                            90_000L * (1L shl (strikes - 1)),
+                        ).coerceAtMost(10 * 60_000L)
+                        spotifyRateLimitedUntilMs.set(System.currentTimeMillis() + backoffMs)
+                        return 429 to null
+                    }
+                    if (resp.code == 204) {
+                        spotifyRateLimitStrikes.set(0)
+                        return 204 to null
+                    }
                     if (!resp.isSuccessful) return resp.code to null
+                    spotifyRateLimitStrikes.set(0)
                     val body = resp.body?.string().orEmpty()
                     if (body.isBlank()) return resp.code to null
                     val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
@@ -810,11 +829,16 @@ class ExternalPlaybackHandoffManager @Inject constructor(
         }
 
         return coroutineScope {
-            val playerDef = async { runCatching { getJsonWithRetry(SPOTIFY_PLAYER_URL) }.getOrNull() }
+            // Check /player first: if Spotify returns 429, skip /queue and /recently-played
+            // instead of firing 3 simultaneous 429s on every Home/Feed resume.
+            val playerResult = runCatching { getJsonWithRetry(SPOTIFY_PLAYER_URL) }.getOrNull()
+            if (playerResult?.first == 429 || System.currentTimeMillis() < spotifyRateLimitedUntilMs.get()) {
+                return@coroutineScope null
+            }
             val queueDef = async { runCatching { getJsonWithRetry(SPOTIFY_QUEUE_URL) }.getOrNull() }
             val recentDef = async { runCatching { getJsonWithRetry(SPOTIFY_RECENT_URL) }.getOrNull() }
 
-            val playerResp = playerDef.await()?.second
+            val playerResp = playerResult?.second
             val queueResp = queueDef.await()?.second
             val recentResp = recentDef.await()?.second
 

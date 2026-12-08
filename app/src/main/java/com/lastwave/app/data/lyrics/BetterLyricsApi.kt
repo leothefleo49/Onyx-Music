@@ -41,6 +41,7 @@ class BetterLyricsApi @Inject constructor(
     // A 401 means the song isn't in the keyless cache, so every other endpoint and
     // title variant of it 401s too: that was 8 wasted calls per uncached track.
     private val uncachedSongs = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+    private val hostBackoffUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -135,6 +136,7 @@ class BetterLyricsApi @Inject constructor(
         durationSeconds: Int?,
         album: String?,
     ): List<LyricLine>? {
+        if (System.currentTimeMillis() < hostBackoffUntilMs.get()) return null
         val songKey = LrclibLyricsApi.cleanTrackTitle(title).lowercase() + '\u0000' +
             LrclibLyricsApi.cleanArtistName(artist).lowercase()
         if (songKey in uncachedSongs) return null
@@ -161,6 +163,8 @@ class BetterLyricsApi @Inject constructor(
                     if (uncachedSongs.size >= 256) uncachedSongs.clear()
                     uncachedSongs += songKey
                 }
+            } else if (response.code == 403 || response.code == 429 || response.code >= 500) {
+                hostBackoffUntilMs.set(System.currentTimeMillis() + 10 * 60_000L)
             }
             if (!response.isSuccessful) return null
             parseDocument(response.body)?.takeIf { it.isNotEmpty() }

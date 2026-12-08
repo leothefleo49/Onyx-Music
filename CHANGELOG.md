@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.6.1.3] - 2026-12-08
+
+### Stops the 24/7 background sync storm
+* **Bounded YouTube Liked Songs outbox** (`YtLikedSongsSync`): unmatchable pending tracks and accepted `setVideoLike` writes whose video ID was not echoed by `LM` (or when `LM` pagination returned incomplete) previously stayed at the head of the outbox forever — generating 38,000+ `/browse`, 28,000+ `/search`, and 7,000+ `/like/like` requests in 24 hours. Pending writes now use exponential backoff, bounded retry/unconfirmed retirement caps, and stop incomplete merges from re-triggering immediate sync loops.
+
+### Stops OOM crashes and 600 ms UI freezes
+* **Single-pass local stats & Wrapped aggregation** (`LocalStatsRepository`, `OnyxWrappedViewModel`): replaced 7 full-table `groupBy`/`sortedByDescending` copies with compact single-pass accumulators and a 150-item recents heap, eliminating the 512 MB heap OOM during scrobble stats computation.
+* **Bounded UI scrobble preview & on-demand tab composition** (`HomeViewModel`, `MainShell`): capped `recentScrobbleEvents` retained in `HomeUiState` to 500 items, reused already-aggregated stats in `tryLoadLocalStats`, and removed the blind 1.6 s timer that eagerly composed Stats + Library during cold start.
+* **No more 1,250 `MediaMetadataRetriever` launches on startup** (`TrackDownloadManagerStorage`, `LastWaveApplication`): removed the duplicate `restoreDownloadsAfterReinstall()` call and pre-indexed existing MediaStore downloads by path and `(displayName, size)` before walking download folders.
+* **Lazy remote playlist track loading** (`YtMusicLibraryManager`, `LastWaveApplication`): stopped eagerly JSON-decoding every cached remote playlist's full track list on startup and wired `trimMemoryCache()` into `onTrimMemory`.
+
+### No more 403/429 & dead-host error storms
+* **iTunes & Artwork backoff** (`ITunesSearchClient`, `ITunesArtworkProvider`, `ArtworkRepository`): added HTTP 403/429 backoff (honoring `Retry-After`), reduced concurrent artwork lookups to 4, and probed Apple first instead of launching all 4 providers simultaneously per track.
+* **Spotify handoff backoff** (`ExternalPlaybackHandoffManager`): honored HTTP 429 `Retry-After` and checked `/player` before fanning out to `/queue` and `/recently-played`.
+* **Lyrics mirror circuit breakers** (`LyricsPlusLyricsApi`, `MusixmatchLyricsApi`, `BetterLyricsApi`): removed SSL-broken `lyricsplus.atomix.one`, probed the last healthy mirror before fanning out, and added per-host backoff for 401/403/429/5xx/TLS errors.
+* **Cached Feed album verification** (`FeedRepository`): cached verified album matches/misses and bounded cold-start artist/album lookup concurrency.
+
+### Search stops shifting mid-tap and clarifies songs vs. details
+* **Text-only search suggestions** (`SearchScreen`, `SearchViewModel`): removed asynchronous `songSuggestions` injection from the text suggestion strip so song rows can no longer shove text suggestions down right under your thumb.
+* **No surprise keyboard pop-up & scroll dismissal** (`SearchScreen`): returning from album/artist detail or closing the full player no longer re-opens the keyboard over existing results; scrolling results automatically dismisses the suggestion strip.
+* **Clear Song vs. Album / Artist / Playlist cues** (`SearchRepository`, `SearchScreen`): included top matching artists and albums in `searchFast(ALL)` using a unified `composeAllResults()` layout that surfaces strong album/artist matches near the top instead of burying them beneath 10 songs, labeled every row's type (`Song`, `Album`, `Artist`, `Playlist`, `Podcast`, `Local`) in `ALL`, and added chevrons on navigable detail rows.
+* **Long-press mini tray & catalog queue resolution** (`SearchScreen`, `SearchViewModel`): wired long-press on track rows to `TrackMiniTraySheet` (**Go to album / Go to artist / Play next / Add to queue**), routed swipe-to-queue through `queueResult()` so Spotify/Deezer/Apple rows resolve a playable stream before queueing, and made the `My Mix` quick tile in `FeedScreen` open playlist details when it has a playlist ID.
+
+### Reliable swipe-to-queue everywhere
+* **Responsive right-only swipe gesture** (`SwipeToQueue`, `ExpressiveGroup`): lowered the trigger threshold from 45% (~180 dp) to 24% clamped to 64–96 dp, added arming haptic + visual feedback, fixed stale callback capture with `rememberUpdatedState`, stopped consuming leftward drags, and unified `ExpressiveGroupTrackRow` onto `SwipeToQueueContainer`.
+* **Expanded coverage** (`FeedTiles`, `GenresScreen`, `FriendProfileScreen`, `PodcastComponents`, `ScrobbleHistorySheet`): added swipe-to-queue to Quick Picks (at carousel start), Genre tracks, Friend profile tracks, Podcast episodes, and Scrobble History music rows.
+
 ## [1.6.1.2] - 2026-12-06
 
 ### Search is fast while you type

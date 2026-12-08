@@ -61,8 +61,15 @@ class OnyxWrappedViewModel @Inject constructor(
 
     fun load(range: WrappedRange = _state.value.range) {
         viewModelScope.launch {
-            val events = runCatching { scrobbleEventDao.observeAll().first() }.getOrDefault(emptyList())
-            _state.value = buildWrapped(events, range)
+            val events = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    scrobbleEventDao.getAll()
+                }
+            }.getOrDefault(emptyList())
+            val wrapped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                buildWrapped(events, range)
+            }
+            _state.value = wrapped
         }
     }
 
@@ -90,13 +97,6 @@ class OnyxWrappedViewModel @Inject constructor(
                 set(Calendar.DAY_OF_MONTH, 1)
             }.timeInMillis
         }
-        val inYear = events.filter {
-            com.lastwave.app.data.scrobble.ScrobbleMediaCategory.isMusic(it.mediaCategory) &&
-                it.scrobbledAtMs in start until end
-        }
-        if (inYear.isEmpty()) {
-            return OnyxWrappedUiState(year = year, range = range, isLoading = false, hasData = false)
-        }
 
         fun listenMs(event: ScrobbleEventEntity): Long = when {
             event.listenedMs > 0L -> event.listenedMs
@@ -104,59 +104,117 @@ class OnyxWrappedViewModel @Inject constructor(
             else -> 210_000L
         }
 
-        val totalMs = inYear.sumOf { listenMs(it) }
-        val artists = inYear
-            .groupBy { it.artist.trim().ifBlank { "Unknown Artist" } }
-            .entries
-            .sortedByDescending { entry -> entry.value.sumOf { listenMs(it) } }
+        class ArtistBucket(var plays: Int = 0, var ms: Long = 0L)
+        class TrackBucket(
+            var plays: Int = 0,
+            var latestMs: Long = Long.MIN_VALUE,
+            var title: String = "",
+            var artist: String = "",
+            var artworkUrl: String? = null,
+        )
+        class AlbumBucket(
+            var plays: Int = 0,
+            var latestMs: Long = Long.MIN_VALUE,
+            var artist: String = "",
+            var artworkUrl: String? = null,
+        )
+
+        val artistBuckets = HashMap<String, ArtistBucket>()
+        val trackBuckets = HashMap<String, TrackBucket>()
+        val albumBuckets = HashMap<String, AlbumBucket>()
+        val sourceCounts = HashMap<String, Int>()
+        val uniqueArtistsLower = HashSet<String>()
+        val uniqueAlbumsLower = HashSet<String>()
+        val hourCounts = IntArray(24)
+        val timestamps = ArrayList<Long>()
+        val cal = Calendar.getInstance()
+
+        var playCount = 0
+        var totalMs = 0L
+        for (event in events) {
+            if (!com.lastwave.app.data.scrobble.ScrobbleMediaCategory.isMusic(event.mediaCategory)) continue
+            if (event.scrobbledAtMs !in start until end) continue
+            playCount++
+            val dur = listenMs(event)
+            totalMs += dur
+            timestamps += event.scrobbledAtMs
+
+            val trimmedArtist = event.artist.trim()
+            val artistName = trimmedArtist.ifBlank { "Unknown Artist" }
+            val ab = artistBuckets.getOrPut(artistName) { ArtistBucket() }
+            ab.plays++
+            ab.ms += dur
+            if (trimmedArtist.isNotBlank()) uniqueArtistsLower += trimmedArtist.lowercase()
+
+            val tb = trackBuckets.getOrPut(event.trackKey) { TrackBucket() }
+            tb.plays++
+            if (event.scrobbledAtMs >= tb.latestMs) {
+                tb.latestMs = event.scrobbledAtMs
+                tb.title = event.title.ifBlank { "Unknown Title" }
+                tb.artist = event.artist.ifBlank { "Unknown Artist" }
+            }
+            if (tb.artworkUrl.isNullOrBlank() && !event.artworkUrl.isNullOrBlank()) {
+                tb.artworkUrl = event.artworkUrl
+            }
+
+            if (event.album.isNotBlank()) {
+                val trimmedAlbum = event.album.trim()
+                uniqueAlbumsLower += trimmedAlbum.lowercase()
+                val alb = albumBuckets.getOrPut(trimmedAlbum) { AlbumBucket() }
+                alb.plays++
+                if (event.scrobbledAtMs >= alb.latestMs) {
+                    alb.latestMs = event.scrobbledAtMs
+                    alb.artist = event.artist.ifBlank { "Unknown Artist" }
+                }
+                if (alb.artworkUrl.isNullOrBlank() && !event.artworkUrl.isNullOrBlank()) {
+                    alb.artworkUrl = event.artworkUrl
+                }
+            }
+
+            val src = event.sourceAppName.ifBlank { "Onyx Music" }
+            sourceCounts[src] = (sourceCounts[src] ?: 0) + 1
+
+            cal.timeInMillis = event.scrobbledAtMs
+            hourCounts[cal.get(Calendar.HOUR_OF_DAY)]++
+        }
+
+        if (playCount == 0) {
+            return OnyxWrappedUiState(year = year, range = range, isLoading = false, hasData = false)
+        }
+
+        val artists = artistBuckets.entries
+            .sortedByDescending { it.value.ms }
             .take(5)
-            .map { (artist, list) ->
+            .map { (artist, b) ->
                 WrappedItem(
                     title = artist,
-                    subtitle = "${list.size} plays \u2022 ${formatMinutes(list.sumOf { listenMs(it) })}",
-                    plays = list.size,
+                    subtitle = "${b.plays} plays \u2022 ${formatMinutes(b.ms)}",
+                    plays = b.plays,
                 )
             }
-        val tracks = inYear
-            .groupBy { it.trackKey }
-            .entries
-            .sortedByDescending { entry -> entry.value.size }
+        val tracks = trackBuckets.values
+            .sortedByDescending { it.plays }
             .take(5)
-            .map { (_, list) ->
-                val latest = list.maxByOrNull { it.scrobbledAtMs } ?: list.first()
+            .map { b ->
                 WrappedItem(
-                    title = latest.title.ifBlank { "Unknown Title" },
-                    subtitle = "${latest.artist.ifBlank { "Unknown Artist" }} \u2022 ${list.size} plays",
-                    artworkUrl = list.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl,
-                    plays = list.size,
+                    title = b.title,
+                    subtitle = "${b.artist} \u2022 ${b.plays} plays",
+                    artworkUrl = b.artworkUrl,
+                    plays = b.plays,
                 )
             }
-        val albums = inYear
-            .filter { it.album.isNotBlank() }
-            .groupBy { it.album.trim() }
-            .entries
-            .sortedByDescending { entry -> entry.value.size }
+        val albums = albumBuckets.entries
+            .sortedByDescending { it.value.plays }
             .take(5)
-            .map { (album, list) ->
-                val latest = list.maxByOrNull { it.scrobbledAtMs } ?: list.first()
+            .map { (album, b) ->
                 WrappedItem(
                     title = album,
-                    subtitle = "${latest.artist.ifBlank { "Unknown Artist" }} \u2022 ${list.size} plays",
-                    artworkUrl = list.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl,
-                    plays = list.size,
+                    subtitle = "${b.artist} \u2022 ${b.plays} plays",
+                    artworkUrl = b.artworkUrl,
+                    plays = b.plays,
                 )
             }
-        val source = inYear
-            .groupingBy { it.sourceAppName.ifBlank { "Onyx Music" } }
-            .eachCount()
-            .maxByOrNull { it.value }?.key.orEmpty()
-
-        val hourCounts = IntArray(24)
-        inYear.forEach { event ->
-            val hour = Calendar.getInstance().apply { timeInMillis = event.scrobbledAtMs }
-                .get(Calendar.HOUR_OF_DAY)
-            hourCounts[hour]++
-        }
+        val source = sourceCounts.maxByOrNull { it.value }?.key.orEmpty()
         val peakHourIndex = hourCounts.indices.maxByOrNull { hourCounts[it] } ?: 0
         val peakHour = when (peakHourIndex) {
             in 5..11 -> "Morning (${formatHour(peakHourIndex)})"
@@ -171,7 +229,7 @@ class OnyxWrappedViewModel @Inject constructor(
             in 17..21 -> "Evening wind-down"
             else -> "Night owl"
         }
-        val streaks = ScrobbleRulesEngine.computeStreaks(inYear.map { it.scrobbledAtMs })
+        val streaks = ScrobbleRulesEngine.computeStreaks(timestamps)
 
         return OnyxWrappedUiState(
             year = year,
@@ -179,10 +237,10 @@ class OnyxWrappedViewModel @Inject constructor(
             isLoading = false,
             hasData = true,
             totalMinutes = totalMs / 60_000L,
-            plays = inYear.size,
-            uniqueTracks = inYear.map { it.trackKey }.distinct().size,
-            uniqueArtists = inYear.map { it.artist.trim().lowercase() }.filter { it.isNotBlank() }.distinct().size,
-            uniqueAlbums = inYear.map { it.album.trim().lowercase() }.filter { it.isNotBlank() }.distinct().size,
+            plays = playCount,
+            uniqueTracks = trackBuckets.size,
+            uniqueArtists = uniqueArtistsLower.size,
+            uniqueAlbums = uniqueAlbumsLower.size,
             topArtists = artists,
             topTracks = tracks,
             topAlbums = albums,

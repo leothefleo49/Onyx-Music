@@ -90,12 +90,6 @@ val GroupInnerRadius = 6.dp
 val GroupGap = 3.dp
 internal val GroupIconBadgeShape = RoundedCornerShape(14.dp)
 
-/** How far a right-swipe must travel before a track is queued. High on
- *  purpose: a vertical scroll's small horizontal drift, or a careless nudge,
- *  must never reach it. */
-private const val SWIPE_QUEUE_TRIGGER_FRACTION = 0.45f
-private const val SWIPE_QUEUE_MIN_DRAG_DP = 120
-
 fun groupShape(
     position: GroupPosition,
     outerRadius: Dp = GroupOuterRadius,
@@ -339,51 +333,13 @@ fun ExpressiveGroupTrackRow(
     val haptics = LocalHapticFeedback.current
     val shape = groupShape(position)
     val playingContainer = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-    val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
-    val swipeOffset = remember { Animatable(0f) }
-    var rowWidthPx by remember { mutableIntStateOf(0) }
-    // Spotify-style swipe-right-to-queue, but intentionally harder to trigger
-    // than a scroll: the row must travel ~45% of its width (and at least a
-    // hard 120dp) before the action fires, so vertical scrolling never queues.
-    val triggerPx = (rowWidthPx * SWIPE_QUEUE_TRIGGER_FRACTION)
-        .coerceAtLeast(with(density) { SWIPE_QUEUE_MIN_DRAG_DP.dp.toPx() })
-    val maxDragPx = (rowWidthPx * 0.9f).coerceAtLeast(1f)
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .onSizeChanged { rowWidthPx = it.width },
+    SwipeToQueueContainer(
+        enabled = onSwipeToQueue != null,
+        onAddToQueue = { onSwipeToQueue?.invoke() },
+        shape = shape,
+        modifier = modifier,
     ) {
-        if (onSwipeToQueue != null) {
-            Row(
-                modifier = Modifier
-                    .matchParentSize()
-                    // Alpha is 0 at rest, so nothing shows behind the row (the
-                    // now-playing card is semi-transparent and used to reveal
-                    // this "Add to queue" layer all the time).
-                    .graphicsLayer {
-                        alpha = (swipeOffset.value / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    }
-                    .clip(shape)
-                    .background(MaterialTheme.colorScheme.primaryContainer)
-                    .padding(start = 20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.PlaylistAdd,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    stringResource(com.lastwave.app.R.string.menu_add_queue),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-        }
         Card(
             shape = shape,
             colors = CardDefaults.cardColors(
@@ -393,44 +349,9 @@ fun ExpressiveGroupTrackRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
-                    translationX = swipeOffset.value
                     scaleX = scale
                     scaleY = scale
                 }
-                .then(
-                    if (onSwipeToQueue != null) {
-                        Modifier.pointerInput(triggerPx, maxDragPx) {
-                            detectHorizontalDragGestures(
-                                onHorizontalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    scope.launch {
-                                        swipeOffset.snapTo(
-                                            (swipeOffset.value + dragAmount).coerceIn(0f, maxDragPx),
-                                        )
-                                    }
-                                },
-                                onDragEnd = {
-                                    val triggered = swipeOffset.value >= triggerPx
-                                    if (triggered) {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onSwipeToQueue()
-                                    }
-                                    scope.launch {
-                                        swipeOffset.animateTo(
-                                            0f,
-                                            spring(stiffness = Spring.StiffnessMediumLow),
-                                        )
-                                    }
-                                },
-                                onDragCancel = {
-                                    scope.launch { swipeOffset.animateTo(0f, spring()) }
-                                },
-                            )
-                        }
-                    } else {
-                        Modifier
-                    },
-                )
                 .combinedClickable(
                     interactionSource = interactionSource,
                     indication = androidx.compose.material3.ripple(),

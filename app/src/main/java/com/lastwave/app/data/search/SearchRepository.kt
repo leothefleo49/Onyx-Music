@@ -150,11 +150,60 @@ class SearchRepository @Inject constructor(
             }
         }
         return when (tab) {
-            SearchTab.ALL, SearchTab.TRACKS -> coroutineScope {
+            SearchTab.ALL -> coroutineScope {
+                val ytSongsDeferred = async {
+                    providerOrNull { innerTube.searchSongs(trimmed, limit = 16) }
+                        .orEmpty()
+                        .map { it.toSearchItem() }
+                }
+                val ytArtistsDeferred = async {
+                    providerOrNull { innerTube.searchArtists(trimmed, limit = 3) }
+                        .orEmpty()
+                        .map { artist ->
+                            SearchResultItem(
+                                name = artist.name,
+                                artworkUrl = artist.artworkUrl,
+                                subtitle = artist.subtitle?.takeIf { it.isNotBlank() } ?: "Artist",
+                                entityId = artist.browseId,
+                                resultType = SearchResultType.ARTIST,
+                            )
+                        }
+                }
+                val ytAlbumsDeferred = async {
+                    providerOrNull { innerTube.searchAlbums(trimmed, limit = 4) }
+                        .orEmpty()
+                        .map { album ->
+                            SearchResultItem(
+                                name = album.name,
+                                artist = album.artist,
+                                artworkUrl = album.artworkUrl,
+                                subtitle = album.subtitle?.takeIf { it.isNotBlank() } ?: "Album",
+                                entityId = album.browseId,
+                                resultType = SearchResultType.ALBUM,
+                            )
+                        }
+                }
+                val localDeferred = async {
+                    providerOrNull { searchLocal(trimmed) }.orEmpty()
+                        .asSequence()
+                        .filter { it.url.isNotBlank() }
+                        .take(8)
+                        .map { it.copy(resultType = SearchResultType.LOCAL) }
+                        .toList()
+                }
+                composeAllResults(
+                    query = trimmed,
+                    tracks = ytSongsDeferred.await(),
+                    local = localDeferred.await(),
+                    artists = ytArtistsDeferred.await(),
+                    albums = ytAlbumsDeferred.await(),
+                    playlists = emptyList(),
+                    podcasts = emptyList(),
+                )
+            }
+            SearchTab.TRACKS -> coroutineScope {
                 val ytDeferred = async {
-                    providerOrNull {
-                        innerTube.searchSongs(trimmed, limit = if (tab == SearchTab.ALL) 24 else 40)
-                    }.orEmpty()
+                    providerOrNull { innerTube.searchSongs(trimmed, limit = 40) }.orEmpty()
                 }
                 val localDeferred = async {
                     providerOrNull { searchLocal(trimmed) }.orEmpty()
@@ -561,6 +610,26 @@ class SearchRepository @Inject constructor(
         val playlists = personalize(playlistsDeferred.await(), query)
         val podcasts = podcastsDeferred.await()
 
+        return@coroutineScope composeAllResults(
+            query = query,
+            tracks = tracks,
+            local = local,
+            artists = artists,
+            albums = albums,
+            playlists = playlists,
+            podcasts = podcasts,
+        )
+    }
+
+    internal fun composeAllResults(
+        query: String,
+        tracks: List<SearchResultItem>,
+        local: List<SearchResultItem>,
+        artists: List<SearchResultItem>,
+        albums: List<SearchResultItem>,
+        playlists: List<SearchResultItem>,
+        podcasts: List<SearchResultItem>,
+    ): List<SearchResultItem> {
         val out = ArrayList<SearchResultItem>(72)
         val seen = HashSet<String>()
         // Spotify/Deezer rows have no videoId, so keying by entityId let the
@@ -572,7 +641,7 @@ class SearchRepository @Inject constructor(
             "${item.resultType}:${item.entityId ?: item.videoId ?: "${item.name.lowercase()}|${item.artist.orEmpty().lowercase()}"}"
 
         fun add(item: SearchResultItem?): Boolean {
-            if (item == null) return false
+            if (item == null || item.name.isBlank()) return false
             if (item.resultType == SearchResultType.TRACK) {
                 val songKey = "${TextMatch.normalize(item.name)}|${TextMatch.normalize(item.artist.orEmpty())}"
                 if (songKey != "|" && !seenSongKeys.add(songKey)) return false
@@ -582,28 +651,47 @@ class SearchRepository @Inject constructor(
             return true
         }
 
-        // Top songs first, then one of every other kind so a query like
-        // "kendrick" immediately surfaces the artist, albums and playlists too.
-        tracks.take(10).forEach { add(it) }
-        artists.take(4).forEach { add(it) }
+        val normQuery = TextMatch.normalize(query)
+        fun isStrongMatch(name: String): Boolean {
+            val n = TextMatch.normalize(name)
+            return normQuery.isNotBlank() && (n == normQuery || n.startsWith(normQuery) || (normQuery.length >= 4 && n.contains(normQuery)))
+        }
+
+        // Surface an exact/strong artist or album match near the very top instead of
+        // burying it below 10 songs with identical album artwork.
+        val topArtist = artists.firstOrNull { isStrongMatch(it.name) }
+        val topAlbum = albums.firstOrNull { isStrongMatch(it.name) }
+        val exactTrack = tracks.firstOrNull { TextMatch.normalize(it.name) == normQuery }
+
+        if (exactTrack != null) {
+            add(exactTrack)
+            add(topArtist)
+            add(topAlbum)
+        } else {
+            add(topArtist)
+            add(topAlbum)
+        }
+
+        tracks.take(5).forEach { add(it) }
+        artists.take(3).forEach { add(it) }
         albums.take(4).forEach { add(it) }
-        playlists.take(4).forEach { add(it) }
+        playlists.take(3).forEach { add(it) }
         local.take(4).forEach { add(it) }
-        podcasts.take(3).forEach { add(it) }
+        podcasts.take(2).forEach { add(it) }
 
         // Round-robin the remaining slots so no single type takes over.
         val queues = listOf(
-            tracks.drop(10),
+            tracks.drop(5),
             local.drop(4),
-            artists.drop(4),
+            artists.drop(3),
             albums.drop(4),
-            playlists.drop(4),
-            podcasts.drop(3),
+            playlists.drop(3),
+            podcasts.drop(2),
         ).map { it.iterator() }
         while (out.size < 64 && queues.any { it.hasNext() }) {
             queues.forEach { queue -> if (out.size < 64 && queue.hasNext()) add(queue.next()) }
         }
-        out
+        return out
     }
 
     /**

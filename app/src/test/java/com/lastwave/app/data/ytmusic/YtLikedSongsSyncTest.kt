@@ -220,6 +220,40 @@ class YtLikedSongsSyncTest {
         assertThat(store.journal().pending.single().account).isEqualTo(account("A").likeAccountKey())
     }
 
+    @Test
+    fun unmatchablePendingTracksRetireInsteadOfLoopingForever() = runTest {
+        val unmatchable = GeneratedTrack("Obscure Local Cut", "Unknown Band", url = "https://open.spotify.com/track/abc123")
+        val store = Store(listOf(unmatchable), account("A"))
+        val sync = store.sync(backgroundScope)
+        repeat(3) { sync.syncNow() }
+        assertThat(store.writes).isEmpty()
+        assertThat(store.journal().pending).isEmpty()
+    }
+
+    @Test
+    fun acceptedWriteNotEchoedByRemoteRetiresAfterBoundedAttempts() = runTest {
+        val store = Store(listOf(song), account("A"))
+        store.publishWrites = false
+        val sync = store.sync(backgroundScope)
+        sync.syncNow()
+        assertThat(store.journal().pending).hasSize(1)
+        sync.syncNow()
+        assertThat(store.writes).containsExactly("abcdefghijk" to true, "abcdefghijk" to true)
+        assertThat(store.journal().pending).isEmpty()
+    }
+
+    @Test
+    fun acceptedWriteWithIncompleteRemoteSnapshotRetiresAfterBoundedAttempts() = runTest {
+        val store = Store(listOf(song), account("A"))
+        store.publishWrites = false
+        store.complete = false
+        val sync = store.sync(backgroundScope)
+        sync.syncNow()
+        assertThat(store.journal().pending).hasSize(1)
+        sync.syncNow()
+        assertThat(store.journal().pending).isEmpty()
+    }
+
     private fun account(name: String) = YtConnection(cookies = mapOf("SAPISID" to "test"), accountName = name)
 
     private class Store(tracks: List<GeneratedTrack>, account: YtConnection) {
@@ -255,6 +289,7 @@ class YtLikedSongsSyncTest {
                 connection.value = connection.value.copy(accountName = firstArg(), channelHandle = secondArg(), photoUrl = thirdArg())
             }
             coEvery { api.setVideoLike(any(), any(), any()) } answers { write(firstArg(), secondArg()) }
+            coEvery { api.findBestMatchOrNull(any(), any(), any(), any()) } returns null
             coEvery { api.fetchPlaylist("LM", any(), any(), any()) } answers {
                 beforeFetch()
                 YouTubePlaylistResult("LM", "Liked Music", tracks = remote.map {

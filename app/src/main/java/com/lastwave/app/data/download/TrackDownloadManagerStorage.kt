@@ -825,6 +825,67 @@ internal suspend fun TrackDownloadManager.syncDownloadsFromStorageImpl() = withC
         val existingPaths = existingEntities.map { it.filePath }.toMutableSet()
         val existingUris = existingEntities.mapNotNull { it.mediaStoreUri }.toMutableSet()
         val existingKeys = existingEntities.map { makeDownloadKey(it.title, it.artist) }.toMutableSet()
+        val existingKnownFileSizes = HashSet<Pair<String, Long>>(existingEntities.size * 2)
+        for (entity in existingEntities) {
+            if (!entity.filePath.startsWith("content://")) {
+                val f = File(entity.filePath)
+                if (entity.fileSizeBytes > 0L) {
+                    existingKnownFileSizes += f.name.lowercase() to entity.fileSizeBytes
+                }
+            }
+        }
+        // Index already-recorded MediaStore downloads by filesystem path and (displayName, size)
+        // BEFORE walking download folders. Without this, every MediaStore-backed track whose
+        // Room filePath is a content:// URI missed `existingPaths` and opened a native
+        // MediaMetadataRetriever on every single file on every cold start (1,250+ calls).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && existingUris.isNotEmpty()) {
+            val dirNamePre = currentDownloadDirName()
+            val preProjection = arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.SIZE,
+                @Suppress("DEPRECATION") MediaStore.Audio.Media.DATA,
+            )
+            val preSel: String
+            val preArgs: Array<String>
+            if (dirNamePre != LEGACY_PUBLIC_DIR_NAME) {
+                preSel = "(${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?)"
+                preArgs = arrayOf("Music/$dirNamePre%", "Music/$LEGACY_PUBLIC_DIR_NAME%")
+            } else {
+                preSel = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+                preArgs = arrayOf("Music/$dirNamePre%")
+            }
+            runCatching {
+                context.contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    preProjection,
+                    preSel,
+                    preArgs,
+                    null,
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                    @Suppress("DEPRECATION")
+                    val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                    while (cursor.moveToNext()) {
+                        if (idCol < 0) continue
+                        val uriStr = Uri.withAppendedPath(
+                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                            cursor.getLong(idCol).toString(),
+                        ).toString()
+                        if (uriStr !in existingUris) continue
+                        val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                        if (!dataPath.isNullOrBlank()) existingPaths += dataPath
+                        val displayName = if (nameCol >= 0) cursor.getString(nameCol) else null
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        if (!displayName.isNullOrBlank() && size > 0L) {
+                            existingKnownFileSizes += displayName.lowercase() to size
+                        }
+                    }
+                }
+            }
+        }
         // Songs removed with "History only" keep their file; don't re-import them.
         val hidden = hiddenHistory()
         val dirName = currentDownloadDirName()
@@ -842,6 +903,8 @@ internal suspend fun TrackDownloadManager.syncDownloadsFromStorageImpl() = withC
             for (file in audioFiles) {
                 if (file.absolutePath in existingPaths) continue
                 if (file.absolutePath in hidden.refs) continue
+                val fileSize = file.length()
+                if (fileSize > 0L && (file.name.lowercase() to fileSize) in existingKnownFileSizes) continue
 
                 val retriever = android.media.MediaMetadataRetriever()
                 try {

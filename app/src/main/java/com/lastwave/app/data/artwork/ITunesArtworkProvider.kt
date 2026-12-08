@@ -12,9 +12,13 @@ class ITunesArtworkProvider @Inject constructor(
 ) {
     private val upscalePattern = Regex("""/\d+x\d+bb\.(jpg|png|webp)$""", RegexOption.IGNORE_CASE)
 
+    fun isRateLimited(): Boolean = iTunesSearchClient.isRateLimited()
+
     suspend fun fetchArtworkUrl(track: String, artist: String): String? = withContext(Dispatchers.IO) {
+        if (iTunesSearchClient.isRateLimited()) return@withContext null
         val song = iTunesSearchClient.searchBestMatch(track, artist)
             ?: run {
+                if (iTunesSearchClient.isRateLimited()) return@run null
                 val cleanedTrack = ArtworkNormalizer.cleanTitle(track)
                 val cleanedArtist = ArtworkNormalizer.cleanArtist(artist)
                 if (cleanedTrack != track || cleanedArtist != artist) {

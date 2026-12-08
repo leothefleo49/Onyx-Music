@@ -37,7 +37,6 @@ data class SearchUiState(
     /** Query the current [results] belong to, so stale rows are never kept. */
     val resultsQuery: String = "",
     val suggestions: List<String> = emptyList(),
-    val songSuggestions: List<SearchResultItem> = emptyList(),
     val recentSearches: List<String> = emptyList(),
     val isShowingSuggestions: Boolean = false,
 )
@@ -91,7 +90,6 @@ class SearchViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 query = query,
-                songSuggestions = emptyList(),
                 isShowingSuggestions = trimmed.isNotBlank(),
                 // Keep the previous results on screen while the tiny first
                 // search runs. Replacing them with a full-screen spinner on
@@ -115,7 +113,6 @@ class SearchViewModel @Inject constructor(
                     results = emptyList(),
                     resultsQuery = "",
                     suggestions = emptyList(),
-                    songSuggestions = emptyList(),
                     isShowingSuggestions = false,
                 )
             }
@@ -148,13 +145,6 @@ class SearchViewModel @Inject constructor(
                         status = SearchStatus.RESULTS,
                         results = fast,
                         resultsQuery = trimmed,
-                        songSuggestions = if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
-                            fast.filter { item ->
-                                item.resultType == null || item.resultType == SearchResultType.TRACK
-                            }.take(2)
-                        } else {
-                            emptyList()
-                        },
                     )
                 }
             }
@@ -182,7 +172,6 @@ class SearchViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 tab = tab,
-                songSuggestions = emptyList(),
                 isShowingSuggestions = false,
                 results = emptyList(),
                 resultsQuery = "",
@@ -270,6 +259,28 @@ class SearchViewModel @Inject constructor(
 
     fun dismissSuggestions() {
         _uiState.update { it.copy(isShowingSuggestions = false) }
+    }
+
+    /**
+     * Queues a search result, resolving a playable YouTube/Audius identity first
+     * when the row came from Spotify/Deezer/Apple without a [SearchResultItem.videoId].
+     */
+    fun queueResult(item: SearchResultItem) {
+        val tab = item.effectiveTab(_uiState.value.tab)
+        if (item.entityId?.startsWith("offline_playlist:") == true) return
+        val isPodcast = tab == SearchTab.PODCASTS
+        if (tab == SearchTab.TRACKS &&
+            item.videoId.isNullOrBlank() &&
+            item.streamUrl.isNullOrBlank() &&
+            item.url.isBlank()
+        ) {
+            viewModelScope.launch {
+                val resolved = repository.resolvePlayable(item)
+                musicPlayer.addToQueue(resolved.toPlayableTrack(podcast = false))
+            }
+        } else {
+            musicPlayer.addToQueue(item.toPlayableTrack(podcast = isPodcast))
+        }
     }
 
     fun playResult(item: SearchResultItem) {
@@ -392,13 +403,6 @@ class SearchViewModel @Inject constructor(
                     status = if (finalResults.isEmpty()) SearchStatus.EMPTY else SearchStatus.RESULTS,
                     results = finalResults,
                     resultsQuery = if (finalResults.isEmpty()) "" else query.trim(),
-                    songSuggestions = if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
-                        finalResults.filter { item ->
-                            item.resultType == null || item.resultType == SearchResultType.TRACK
-                        }.take(2)
-                    } else {
-                        emptyList()
-                    },
                 )
             }
             if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
@@ -440,7 +444,6 @@ class SearchViewModel @Inject constructor(
                 results = emptyList(),
                 resultsQuery = "",
                 suggestions = emptyList(),
-                songSuggestions = emptyList(),
                 isShowingSuggestions = false,
             )
         }

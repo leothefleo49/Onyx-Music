@@ -66,6 +66,7 @@ class LyricsPlusLyricsApi @Inject constructor(
     }
 
     private val lastGood = AtomicReference<String?>(null)
+    private val hostBackoffUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     suspend fun fetchLyrics(
         title: String,
@@ -75,11 +76,20 @@ class LyricsPlusLyricsApi @Inject constructor(
         isrc: String? = null,
     ): List<LyricLine>? = withContext(Dispatchers.IO) {
         if (title.isBlank() || artist.isBlank()) return@withContext null
-        val hosts = lastGood.get()
+        val nowMs = System.currentTimeMillis()
+        val ordered = lastGood.get()
             ?.let { remembered -> listOf(remembered) + MIRRORS.filterNot { it == remembered } }
             ?: MIRRORS
+        val hosts = ordered.filter { (hostBackoffUntilMs[it] ?: 0L) <= nowMs }
+        if (hosts.isEmpty()) return@withContext null
+        // Probe the remembered healthy host first before fanning out across all mirrors.
+        lastGood.get()?.takeIf { it in hosts }?.let { remembered ->
+            fetch(remembered, title, artist, durationSeconds, album, isrc)?.let { return@withContext it }
+        }
+        val remaining = hosts.filterNot { it == lastGood.get() }
+        if (remaining.isEmpty()) return@withContext null
         coroutineScope {
-            val pending = hosts.map { host ->
+            val pending = remaining.map { host ->
                 host to async(Dispatchers.IO) { fetch(host, title, artist, durationSeconds, album, isrc) }
             }.toMutableList()
             try {
@@ -127,14 +137,30 @@ class LyricsPlusLyricsApi @Inject constructor(
             .get()
             .build()
         return try {
-            val body = okHttpClient.newCall(request).awaitSuccessfulBodyOrNull() ?: return null
+            val body = okHttpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                if (code == 401 || code == 403 || code == 429 || code >= 500) {
+                    hostBackoffUntilMs[host] = System.currentTimeMillis() + MIRROR_ERROR_BACKOFF_MS
+                    if (lastGood.get() == host) lastGood.compareAndSet(host, null)
+                    return null
+                }
+                if (!response.isSuccessful) return null
+                response.body?.string() ?: return null
+            }
             val response = runCatching { json.decodeFromString<LyricsPlusResponse>(body) }.getOrNull()
                 ?: return null
             if (!metadataMatches(response.metadata, title, artist)) return null
             parse(response).takeIf { it.isNotEmpty() }
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (_: javax.net.ssl.SSLException) {
+            // Broken TLS cert / misconfigured mirror: suppress for a long window.
+            hostBackoffUntilMs[host] = System.currentTimeMillis() + MIRROR_TLS_BACKOFF_MS
+            if (lastGood.get() == host) lastGood.compareAndSet(host, null)
+            null
         } catch (_: Exception) {
+            hostBackoffUntilMs[host] = System.currentTimeMillis() + MIRROR_ERROR_BACKOFF_MS
+            if (lastGood.get() == host) lastGood.compareAndSet(host, null)
             null
         }
     }
@@ -242,10 +268,11 @@ class LyricsPlusLyricsApi @Inject constructor(
 
     companion object {
         private const val USER_AGENT = "LastWave-Android/1.0 (https://github.com/clash-projects/lastwave)"
+        private const val MIRROR_ERROR_BACKOFF_MS = 10 * 60_000L
+        private const val MIRROR_TLS_BACKOFF_MS = 60 * 60_000L
 
         private val MIRRORS = listOf(
             "https://lyricsplus.prjktla.my.id",
-            "https://lyricsplus.atomix.one",
             "https://lyricsplus.binimum.org",
             "https://lyricsplus.prjktla.workers.dev",
             "https://lyricsplus-seven.vercel.app",

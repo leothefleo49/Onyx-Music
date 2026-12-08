@@ -121,17 +121,11 @@ class YtMusicLibraryManager @Inject constructor(
                         knownArtworkByRemoteId[item.id] = it
                     }
                 }
-                cacheDir.listFiles()?.forEach { file ->
-                    val raw = file.readText()
-                    val cachedDetail = json.decodeFromString<YtCachedDetail>(raw)
-                    cachedDetail.remoteArtworkUrl?.takeIf(String::isNotBlank)?.let {
-                        knownArtworkByRemoteId[cachedDetail.remotePlaylistId] = it
-                    }
-                }
                 // Publish the persisted library at startup, before the account
                 // connection flow resolves. Without this the Library tab showed
                 // local playlists immediately and the remote ones popped in a
-                // few seconds later.
+                // few seconds later. Avoid eagerly JSON-decoding every cached
+                // playlist's full track list on startup just for artwork.
                 if (cached.isNotEmpty() && _accountPlaylists.value.isEmpty()) {
                     publish(cached.map { it.toSummary() })
                 }
@@ -744,21 +738,28 @@ class YtMusicLibraryManager @Inject constructor(
         }
     }
 
+    fun trimMemoryCache() {
+        details.clear()
+        ownedPlaylistCache.clear()
+    }
+
     private fun summaryToPlaylist(summary: YouTubePlaylistSummary): SavedPlaylist {
         val id = stableRemoteId(summary.id)
         val isLiked = PlaylistImportManager.isYtLikedId(summary.id)
+        val inMemory = details[id]
         val count = if (isLiked) {
-            details[id]?.remoteTrackCount
+            inMemory?.remoteTrackCount ?: summary.trackCountText?.let(::parseTrackCount)
         } else {
-            summary.trackCountText?.let(::parseTrackCount)
+            summary.trackCountText?.let(::parseTrackCount) ?: inMemory?.remoteTrackCount
         }
         val artwork = summary.artworkUrl ?: knownArtworkByRemoteId[summary.id]
+            ?: inMemory?.remoteArtworkUrl
             ?: if (isLiked) LIKED_MUSIC_ARTWORK else null
-        // Populate in-memory details cache on first disk hit so subsequent combine/publish
-        // passes never re-read and re-decode the playlist JSON from disk.
-        val cachedTracks = details[id]?.tracks ?: readFromDiskCache(id)?.also { disk ->
-            if (disk.tracks.isNotEmpty()) details.putIfAbsent(id, disk)
-        }?.tracks ?: emptyList()
+        // Only expose tracks already in memory for the summary card; do not
+        // eagerly read and decode every multi-thousand-track playlist JSON from
+        // disk into RAM just to render Library cards. Opening a playlist still
+        // loads its full disk cache on demand via loadPlaylist/getCachedPlaylist.
+        val cachedTracks = inMemory?.tracks ?: emptyList()
         return SavedPlaylist(
             id = id,
             // The account's liked list is shown under its own name, so it is never

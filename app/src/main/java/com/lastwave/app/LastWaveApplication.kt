@@ -39,6 +39,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var streamExtractor: dagger.Lazy<com.lastwave.app.data.music.YouTubeStreamExtractor>
     @Inject lateinit var innerTubeMusicApi: dagger.Lazy<com.lastwave.app.data.music.InnerTubeMusicApi>
     @Inject lateinit var ytMusicSyncManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicSyncManager>
+    @Inject lateinit var ytMusicLibraryManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicLibraryManager>
     @Inject lateinit var ytMusicHistorySyncManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicHistorySyncManager>
     @Inject lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
     @Inject lateinit var likedSongsManager: dagger.Lazy<com.lastwave.app.data.playlist.LikedSongsManager>
@@ -148,7 +149,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
         // Storage reconciliation & universal history auto-sync (staggered at +7.5s).
         applicationScope.launch(Dispatchers.IO) {
             delay(OPTIONAL_STARTUP_DELAY_MS + 5_000L)
-            runCatching { trackDownloadManager.get().restoreDownloadsAfterReinstall() }
+            // syncDownloadsFromStorage() already runs restoreDownloadsAfterReinstall() once.
             runCatching { trackDownloadManager.get().syncDownloadsFromStorage() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Download sync startup failed", it) }
             // Requests interrupted by a process kill are resumed here; the
@@ -214,6 +215,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             runCatching { spotifyPlaylistImporter.get().trimMemoryCache() }
             runCatching { artworkRepository.get().trimMemoryCache() }
             runCatching { playlistRepository.get().trimMemoryCache() }
+            runCatching { ytMusicLibraryManager.get().trimMemoryCache() }
             runCatching { innerTubeMusicApi.get().trimMemoryCache() }
         }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {

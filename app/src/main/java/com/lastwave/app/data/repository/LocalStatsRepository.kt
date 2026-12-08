@@ -41,75 +41,177 @@ class LocalStatsRepository @Inject constructor(
         return buildFromLibraryFallback()
     }
 
+    private class TrackAgg(
+        var count: Int = 0,
+        var latestAtMs: Long = Long.MIN_VALUE,
+        var title: String = "",
+        var artist: String = "",
+        var artworkUrl: String? = null,
+        var album: String? = null,
+        var durationMs: Long? = null,
+    ) {
+        fun record(ev: ScrobbleEventEntity) {
+            count++
+            if (ev.scrobbledAtMs >= latestAtMs) {
+                latestAtMs = ev.scrobbledAtMs
+                title = ev.title
+                artist = ev.artist
+            }
+            if (artworkUrl.isNullOrBlank() && !ev.artworkUrl.isNullOrBlank()) {
+                artworkUrl = ev.artworkUrl
+            }
+            if (album.isNullOrBlank() && ev.album.isNotBlank()) {
+                album = ev.album
+            }
+            if (durationMs == null && ev.durationMs > 0L && ev.durationMs != 210_000L) {
+                durationMs = ev.durationMs
+            }
+        }
+
+        fun toHomeTrack(): HomeTrack = HomeTrack(
+            name = title,
+            artist = artist,
+            artworkUrl = artworkUrl,
+            timestampMillis = latestAtMs.takeIf { it != Long.MIN_VALUE },
+            playCount = count,
+            album = album,
+            durationMs = durationMs,
+        )
+    }
+
+    private class ArtistAgg(
+        val name: String,
+        var count: Int = 0,
+        var artworkUrl: String? = null,
+    )
+
+    private class AlbumAgg(
+        val name: String,
+        val artist: String,
+        var count: Int = 0,
+        var artworkUrl: String? = null,
+    )
+
     /**
-     * Pure aggregation of music-only scrobble events into [LocalStats], shared by both
-     * offline Local Stats Mode and unified multi-platform Home stats (Spotify + YT Music + Last.fm).
+     * Pure single-pass aggregation of music-only scrobble events into [LocalStats],
+     * shared by both offline Local Stats Mode and unified multi-platform Home stats
+     * (Spotify + YT Music + Last.fm).
+     *
+     * Aggregates in compact mutable accumulators instead of building 7 full-table
+     * `groupBy`/`sortedByDescending` list copies (which caused OOM on large histories).
      */
     fun buildFromMusicEvents(events: List<ScrobbleEventEntity>): LocalStats {
-        val valid = events.filter {
-            ScrobbleMediaCategory.isMusic(it.mediaCategory) &&
-                it.title.isNotBlank() && it.artist.isNotBlank() &&
-                !com.lastwave.app.util.ArtistHelper.isPlayCountOrStat(it.artist)
-        }
-        if (valid.isEmpty()) return buildEmpty()
-
         val now = System.currentTimeMillis()
         val cutoff7 = now - 7L * 86_400_000L
         val cutoff30 = now - 30L * 86_400_000L
 
-        val byTrack = valid.groupBy { it.trackKey }
-        val byArtist = valid.groupBy { it.artist.trim().lowercase() }
-        val byAlbum = valid.filter { it.album.isNotBlank() }
-            .groupBy { "${it.artist.trim().lowercase()}|${it.album.trim().lowercase()}" }
+        val byTrack = HashMap<String, TrackAgg>(512)
+        val byTrack7 = HashMap<String, TrackAgg>(128)
+        val byTrack30 = HashMap<String, TrackAgg>(256)
+        val byArtist = HashMap<String, ArtistAgg>(256)
+        val byAlbum = HashMap<String, AlbumAgg>(256)
+        // Min-heap capped at 150 entries keeps the newest scrobbles without sorting the entire history.
+        val recentHeap = java.util.PriorityQueue<ScrobbleEventEntity>(
+            151,
+            compareBy<ScrobbleEventEntity> { it.scrobbledAtMs },
+        )
 
-        val topTracks = aggregateTopTracks(valid, limit = 50)
-        val topTracks7 = aggregateTopTracks(valid.filter { it.scrobbledAtMs >= cutoff7 }, limit = 50)
-        val topTracks30 = aggregateTopTracks(valid.filter { it.scrobbledAtMs >= cutoff30 }, limit = 50)
+        var validCount = 0L
+        for (ev in events) {
+            if (!ScrobbleMediaCategory.isMusic(ev.mediaCategory)) continue
+            if (ev.title.isBlank() || ev.artist.isBlank()) continue
+            if (com.lastwave.app.util.ArtistHelper.isPlayCountOrStat(ev.artist)) continue
+            validCount++
 
-        val countByKey = byTrack.mapValues { it.value.size }
-        val recentTracks = valid
+            byTrack.getOrPut(ev.trackKey) { TrackAgg() }.record(ev)
+            if (ev.scrobbledAtMs >= cutoff30) {
+                byTrack30.getOrPut(ev.trackKey) { TrackAgg() }.record(ev)
+                if (ev.scrobbledAtMs >= cutoff7) {
+                    byTrack7.getOrPut(ev.trackKey) { TrackAgg() }.record(ev)
+                }
+            }
+
+            val trimmedArtist = ev.artist.trim()
+            val artistKey = trimmedArtist.lowercase()
+            val artistAgg = byArtist.getOrPut(artistKey) { ArtistAgg(name = trimmedArtist) }
+            artistAgg.count++
+            if (artistAgg.artworkUrl.isNullOrBlank() && !ev.artworkUrl.isNullOrBlank()) {
+                artistAgg.artworkUrl = ev.artworkUrl
+            }
+
+            if (ev.album.isNotBlank()) {
+                val trimmedAlbum = ev.album.trim()
+                val albumKey = "$artistKey|${trimmedAlbum.lowercase()}"
+                val albumAgg = byAlbum.getOrPut(albumKey) { AlbumAgg(name = trimmedAlbum, artist = trimmedArtist) }
+                albumAgg.count++
+                if (albumAgg.artworkUrl.isNullOrBlank() && !ev.artworkUrl.isNullOrBlank()) {
+                    albumAgg.artworkUrl = ev.artworkUrl
+                }
+            }
+
+            if (recentHeap.size < 150) {
+                recentHeap.offer(ev)
+            } else if (ev.scrobbledAtMs > recentHeap.peek()!!.scrobbledAtMs) {
+                recentHeap.poll()
+                recentHeap.offer(ev)
+            }
+        }
+
+        if (validCount == 0L) return buildEmpty()
+
+        val topTracks = byTrack.values
+            .sortedByDescending { it.count }
+            .take(50)
+            .map { it.toHomeTrack() }
+        val topTracks7 = byTrack7.values
+            .sortedByDescending { it.count }
+            .take(50)
+            .map { it.toHomeTrack() }
+        val topTracks30 = byTrack30.values
+            .sortedByDescending { it.count }
+            .take(50)
+            .map { it.toHomeTrack() }
+
+        val recentTracks = recentHeap
             .sortedByDescending { it.scrobbledAtMs }
-            .take(150)
             .map { ev ->
                 HomeTrack(
                     name = ev.title,
                     artist = ev.artist,
                     artworkUrl = ev.artworkUrl,
                     timestampMillis = ev.scrobbledAtMs,
-                    playCount = countByKey[ev.trackKey] ?: 1,
+                    playCount = byTrack[ev.trackKey]?.count ?: 1,
                     album = ev.album.ifBlank { null },
                     durationMs = ev.durationMs.takeIf { it > 0L && it != 210_000L },
                 )
             }
 
-        val topArtists = byArtist.entries
-            .sortedByDescending { it.value.size }
+        val topArtists = byArtist.values
+            .sortedByDescending { it.count }
             .take(30)
-            .map { (_, list) ->
-                val sample = list.first()
+            .map { agg ->
                 HomeArtistItem(
-                    name = sample.artist.trim(),
-                    playCount = list.size.toLong(),
-                    artworkUrl = list.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl,
+                    name = agg.name,
+                    playCount = agg.count.toLong(),
+                    artworkUrl = agg.artworkUrl,
                 )
             }
 
-        val topAlbums = byAlbum.entries
-            .sortedByDescending { it.value.size }
+        val topAlbums = byAlbum.values
+            .sortedByDescending { it.count }
             .take(20)
-            .map { (_, list) ->
-                val sample = list.first()
+            .map { agg ->
                 HomeAlbum(
-                    name = sample.album.trim(),
-                    artist = sample.artist.trim(),
-                    artworkUrl = list.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl,
-                    playCount = list.size.toLong(),
+                    name = agg.name,
+                    artist = agg.artist,
+                    artworkUrl = agg.artworkUrl,
+                    playCount = agg.count.toLong(),
                 )
             }
 
         return LocalStats(
             stats = HomeStats(
-                scrobbles = valid.size.toLong(),
+                scrobbles = validCount,
                 trackCount = byTrack.size.toLong(),
                 artistCount = byArtist.size.toLong(),
                 albumCount = byAlbum.size.toLong(),
@@ -122,24 +224,6 @@ class LocalStatsRepository @Inject constructor(
             topTracks7Days = topTracks7,
             topTracks30Days = topTracks30,
         )
-    }
-
-    private fun aggregateTopTracks(events: List<ScrobbleEventEntity>, limit: Int): List<HomeTrack> {
-        return events.groupBy { it.trackKey }.entries
-            .sortedByDescending { it.value.size }
-            .take(limit)
-            .map { (_, list) ->
-                val latest = list.maxByOrNull { it.scrobbledAtMs } ?: list.first()
-                HomeTrack(
-                    name = latest.title,
-                    artist = latest.artist,
-                    artworkUrl = list.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl,
-                    timestampMillis = latest.scrobbledAtMs,
-                    playCount = list.size,
-                    album = list.firstOrNull { it.album.isNotBlank() }?.album,
-                    durationMs = list.firstNotNullOfOrNull { it.durationMs.takeIf { d -> d > 0L && d != 210_000L } },
-                )
-            }
     }
 
     private suspend fun buildFromLibraryFallback(): LocalStats {

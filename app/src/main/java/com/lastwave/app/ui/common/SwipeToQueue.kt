@@ -4,7 +4,10 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,13 +25,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -37,32 +43,39 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 /**
- * Spotify-style swipe-right-to-queue wrapper for any bar-shaped row.
+ * Spotify-style swipe-right-to-queue wrapper for any bar-shaped track row.
  *
- * The action only fires after a deliberate horizontal drag (~45% of the row,
- * minimum 120dp), and the "Add to queue" layer is invisible at rest so it
- * cannot show through a semi-transparent row.
+ * - Claims only rightward horizontal drags so leftward swipes still pass cleanly
+ *   to horizontal pagers, carousels, or back gestures.
+ * - Triggers after a natural thumb travel (~24% of row width, clamped to 64–96dp)
+ *   with an immediate haptic tick when armed so starting from the middle of a row
+ *   still reaches the threshold comfortably.
+ * - Keeps the "Add to queue" backdrop invisible at rest so it never bleeds behind
+ *   semi-transparent now-playing rows.
  */
 @Composable
 fun SwipeToQueueContainer(
     enabled: Boolean,
     onAddToQueue: () -> Unit,
     modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(12.dp),
     content: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val offset = remember { Animatable(0f) }
+    val currentOnAddToQueue by rememberUpdatedState(onAddToQueue)
     var widthPx by remember { mutableIntStateOf(0) }
-    val triggerPx = (widthPx * 0.45f)
-        .coerceAtLeast(with(density) { 120.dp.toPx() })
-    val maxDragPx = (widthPx * 0.9f).coerceAtLeast(1f)
-    val backgroundShape = RoundedCornerShape(12.dp)
+    val minTriggerPx = with(density) { 64.dp.toPx() }
+    val maxTriggerPx = with(density) { 96.dp.toPx() }
+    val triggerPx = (widthPx * 0.24f).coerceIn(minTriggerPx, maxTriggerPx)
+    val maxDragPx = (triggerPx * 1.45f).coerceAtLeast(minTriggerPx)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .clip(shape)
             .onSizeChanged { widthPx = it.width },
     ) {
         if (enabled) {
@@ -72,15 +85,21 @@ fun SwipeToQueueContainer(
                     .graphicsLayer {
                         alpha = (offset.value / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
                     }
-                    .clip(backgroundShape)
+                    .clip(shape)
                     .background(MaterialTheme.colorScheme.primaryContainer)
                     .padding(start = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val armed = offset.value >= triggerPx
                 Icon(
                     Icons.AutoMirrored.Filled.PlaylistAdd,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.graphicsLayer {
+                        val s = if (armed) 1.12f else 1f
+                        scaleX = s
+                        scaleY = s
+                    },
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
@@ -97,26 +116,47 @@ fun SwipeToQueueContainer(
                 .then(
                     if (enabled) {
                         Modifier.pointerInput(triggerPx, maxDragPx) {
-                            detectHorizontalDragGestures(
-                                onHorizontalDrag = { change, dragAmount ->
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var overSlop = 0f
+                                val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+                                    if (over > 0f) {
+                                        change.consume()
+                                        overSlop = over
+                                    }
+                                }
+                                if (drag == null || overSlop <= 0f) return@awaitEachGesture
+
+                                var currentOffset = overSlop.coerceIn(0f, maxDragPx)
+                                var armed = currentOffset >= triggerPx
+                                if (armed) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                scope.launch { offset.snapTo(currentOffset) }
+
+                                val completed = horizontalDrag(drag.id) { change ->
+                                    val dx = change.positionChange().x
                                     change.consume()
-                                    scope.launch {
-                                        offset.snapTo((offset.value + dragAmount).coerceIn(0f, maxDragPx))
+                                    val next = (currentOffset + dx).coerceIn(0f, maxDragPx)
+                                    currentOffset = next
+                                    val nowArmed = next >= triggerPx
+                                    if (nowArmed != armed) {
+                                        armed = nowArmed
+                                        if (nowArmed) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
                                     }
-                                },
-                                onDragEnd = {
-                                    if (offset.value >= triggerPx) {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onAddToQueue()
-                                    }
-                                    scope.launch {
-                                        offset.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-                                    }
-                                },
-                                onDragCancel = {
-                                    scope.launch { offset.animateTo(0f, spring()) }
-                                },
-                            )
+                                    scope.launch { offset.snapTo(next) }
+                                }
+
+                                if (completed && currentOffset >= triggerPx) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    currentOnAddToQueue()
+                                }
+                                scope.launch {
+                                    offset.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                                }
+                            }
                         }
                     } else {
                         Modifier

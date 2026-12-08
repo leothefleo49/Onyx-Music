@@ -441,18 +441,10 @@ fun MainShell(
     Box(Modifier.fillMaxSize()) {
         val feedIndex = tabs.indexOf(MainTab.FEED)
         // Composing Stats and Playlists on the launch frame (plus their own
-        // loads recomposing them) froze the Feed's first load for seconds on
-        // slower phones. Add them once the user leaves the Feed, then keep every
-        // tab: tab handlers set selectedTabIndex before scrolling, so the jump
-        // frame already composes all of them and a dock jump back to Feed never
-        // disposes and rebuilds it.
+        // full scrobble-DB and library loads) spiked cold-start heap to 450MB+
+        // and caused 600ms+ GC pauses on Feed. Compose them on first visit
+        // (tab tap or pager scroll), then keep every tab alive for instant switching.
         var composeAllTabs by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) {
-            // Gently pre-compose Stats & Library once Feed finishes settling so
-            // switching to Library later is instant instead of cold-composing mid-tap.
-            kotlinx.coroutines.delay(1_600L)
-            composeAllTabs = true
-        }
         val allTabs = composeAllTabs || selectedTabIndex != feedIndex || pagerState.isScrollInProgress
         if (allTabs && !composeAllTabs) LaunchedEffect(Unit) { composeAllTabs = true }
         HorizontalPager(

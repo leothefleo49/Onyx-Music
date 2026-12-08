@@ -81,6 +81,7 @@ class MusixmatchLyricsApi @Inject constructor(
     }
     private val tokenMutex = Mutex()
     private val cachedToken = AtomicReference<String?>(null)
+    private val blockedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
 
     suspend fun fetchLyrics(
         title: String,
@@ -275,6 +276,7 @@ class MusixmatchLyricsApi @Inject constructor(
     }
 
     private suspend fun plainGet(url: String): String? {
+        if (System.currentTimeMillis() < blockedUntilMs.get()) return null
         return try {
             val request = Request.Builder()
                 .url(url)
@@ -282,7 +284,14 @@ class MusixmatchLyricsApi @Inject constructor(
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            okHttpClient.newCall(request).awaitSuccessfulBodyOrNull()
+            okHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 401 || response.code == 403 || response.code == 429) {
+                    blockedUntilMs.set(System.currentTimeMillis() + BLOCK_BACKOFF_MS)
+                    return null
+                }
+                if (!response.isSuccessful) return null
+                response.body?.string()
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -293,5 +302,6 @@ class MusixmatchLyricsApi @Inject constructor(
     companion object {
         private const val BASE = "https://apic.musixmatch.com/ws/1.1"
         private const val SIGNING_SECRET = "RJDefUswhwjkZDeM"
+        private const val BLOCK_BACKOFF_MS = 15 * 60_000L
     }
 }

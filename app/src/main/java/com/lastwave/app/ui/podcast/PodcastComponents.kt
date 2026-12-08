@@ -141,12 +141,26 @@ fun PodcastEpisodeRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     ExpressiveGroupTrackRow(
         title = episode.title,
         subtitle = episodeSubtitle(episode),
         position = position,
         isPlaying = isPlaying,
         onClick = onClick,
+        onSwipeToQueue = {
+            musicPlayer.addToQueue(
+                com.lastwave.app.playback.PlayableTrack(
+                    title = episode.title,
+                    artist = episode.showTitle?.takeIf(String::isNotBlank) ?: "Podcast",
+                    artworkUrl = episode.artworkUrl,
+                    videoId = episode.videoId.takeIf(String::isNotBlank),
+                    durationMs = episode.durationMs,
+                    mediaType = com.lastwave.app.playback.MediaType.PODCAST_EPISODE,
+                    showId = episode.showId,
+                ),
+            )
+        },
         modifier = modifier,
         leading = {
             PodcastShowArtwork(

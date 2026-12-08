@@ -61,6 +61,12 @@ class ITunesSearchClient @Inject constructor(
         coerceInputValues = true
     }
 
+    private val rateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val consecutiveRateLimits = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun isRateLimited(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < rateLimitedUntilMs.get()
+
     private val bestMatchCache = java.util.Collections.synchronizedMap(
         object : LinkedHashMap<String, CachedITunesMatch>(64, 0.75f, true) {
             override fun removeEldestEntry(
@@ -88,6 +94,7 @@ class ITunesSearchClient @Inject constructor(
         country: String? = null,
     ): List<ITunesSong> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
+        if (isRateLimited()) return@withContext emptyList()
         val encodedTerm = URLEncoder.encode(query.trim(), "UTF-8")
         val countryParam = if (!country.isNullOrBlank()) "&country=${country.trim().lowercase()}" else ""
         val url = "https://itunes.apple.com/search?term=$encodedTerm&media=music&entity=song&limit=$limit$countryParam"
@@ -100,7 +107,21 @@ class ITunesSearchClient @Inject constructor(
             .build()
 
         val body = try {
-            okHttpClient.newCall(request).awaitSuccessfulBodyOrNull() ?: return@withContext emptyList()
+            okHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 403 || response.code == 429) {
+                    val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
+                    val strikes = consecutiveRateLimits.incrementAndGet().coerceAtMost(4)
+                    val backoffMs = maxOf(
+                        (retryAfterSec ?: 0L) * 1_000L,
+                        RATE_LIMIT_BASE_BACKOFF_MS * (1L shl (strikes - 1)),
+                    ).coerceAtMost(RATE_LIMIT_MAX_BACKOFF_MS)
+                    rateLimitedUntilMs.set(System.currentTimeMillis() + backoffMs)
+                    return@withContext emptyList()
+                }
+                if (!response.isSuccessful) return@withContext emptyList()
+                consecutiveRateLimits.set(0)
+                response.body?.string() ?: return@withContext emptyList()
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -136,13 +157,17 @@ class ITunesSearchClient @Inject constructor(
 
         val resolved = findBest(title, artist, durationSeconds, country)
             ?: run {
+                if (isRateLimited()) return@run null
                 val cleanedTitle = LrclibLyricsApi.cleanTrackTitle(title)
                 val cleanedArtist = LrclibLyricsApi.cleanArtistName(artist)
                 if (cleanedTitle != title || cleanedArtist != artist) {
                     findBest(cleanedTitle, cleanedArtist, durationSeconds, country)
                 } else null
             }
-        bestMatchCache[key] = CachedITunesMatch(resolved)
+        // Do not poison the negative cache while Apple is rate-limiting us.
+        if (resolved != null || !isRateLimited()) {
+            bestMatchCache[key] = CachedITunesMatch(resolved)
+        }
         resolved
     }
 
@@ -252,5 +277,7 @@ class ITunesSearchClient @Inject constructor(
         private const val USER_AGENT = "LastWave"
         private const val MAX_DURATION_DIFF_MS = 12_000L
         private const val BEST_MATCH_CACHE_CAPACITY = 256
+        private const val RATE_LIMIT_BASE_BACKOFF_MS = 5 * 60_000L
+        private const val RATE_LIMIT_MAX_BACKOFF_MS = 30 * 60_000L
     }
 }
