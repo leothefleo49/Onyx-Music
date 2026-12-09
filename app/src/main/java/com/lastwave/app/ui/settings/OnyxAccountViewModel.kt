@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.lastwave.app.data.onyx.OnyxAccountState
 import com.lastwave.app.data.onyx.OnyxAccountStore
 import com.lastwave.app.data.onyx.OnyxHubApi
+import com.lastwave.app.data.onyx.OnyxPairCodeResponse
 import com.lastwave.app.data.onyx.OnyxSyncManager
 import com.lastwave.app.data.onyx.OnyxSyncStatus
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -38,6 +40,8 @@ class OnyxAccountViewModel @Inject constructor(
     val syncStatus: StateFlow<OnyxSyncStatus> = syncManager.status
     private val _ui = MutableStateFlow(OnyxAccountUiState())
     val ui: StateFlow<OnyxAccountUiState> = _ui.asStateFlow()
+    private val _pairInfo = MutableStateFlow<OnyxPairCodeResponse?>(null)
+    val pairInfo: StateFlow<OnyxPairCodeResponse?> = _pairInfo.asStateFlow()
 
     fun signIn(
         rawUrl: String,
@@ -186,10 +190,32 @@ class OnyxAccountViewModel @Inject constructor(
 
     fun signOut() {
         viewModelScope.launch {
+            _pairInfo.value = null
             store.clearSession()
             syncManager.restart()
             _ui.update { it.copy(error = null, notice = "Signed out") }
         }
+    }
+
+    fun createPairCode() {
+        if (_ui.value.busy) return
+        viewModelScope.launch {
+            val state = store.state.first()
+            if (!state.isSignedIn) return@launch
+            _ui.update { it.copy(busy = true, error = null, notice = null) }
+            runCatching { api.startPairing(state.baseUrl, state.token) }
+                .onSuccess { info ->
+                    _pairInfo.value = info
+                    _ui.update { it.copy(busy = false, notice = "Pairing code ready") }
+                }
+                .onFailure { error ->
+                    _ui.update { it.copy(busy = false, error = friendly(error)) }
+                }
+        }
+    }
+
+    fun clearPairCode() {
+        _pairInfo.value = null
     }
 
     fun syncNow() = syncManager.syncNow()

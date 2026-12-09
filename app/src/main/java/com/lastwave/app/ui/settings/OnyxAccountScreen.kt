@@ -49,6 +49,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -73,6 +75,7 @@ fun OnyxAccountScreen(
     val account by viewModel.account.collectAsStateWithLifecycle()
     val status by viewModel.syncStatus.collectAsStateWithLifecycle()
     val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val pairInfo by viewModel.pairInfo.collectAsStateWithLifecycle()
 
     var server by rememberSaveable { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
@@ -217,6 +220,14 @@ fun OnyxAccountScreen(
                         onEnabled = viewModel::setSyncEnabled,
                         onSyncMusic = viewModel::setSyncMusic,
                         onWifiOnly = viewModel::setWifiOnly,
+                    )
+                }
+                item {
+                    PairAnotherDeviceCard(
+                        info = pairInfo,
+                        busy = ui.busy,
+                        onCreate = viewModel::createPairCode,
+                        onClear = viewModel::clearPairCode,
                     )
                 }
                 item {
@@ -511,6 +522,63 @@ private fun OptionRow(
             )
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun PairAnotherDeviceCard(
+    info: com.lastwave.app.data.onyx.OnyxPairCodeResponse?,
+    busy: Boolean,
+    onCreate: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    Card(shape = RoundedCornerShape(24.dp)) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Pair another device", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                "Generate a code here, then use Pair with code on a PC, Quest, or Android. If the other device is on this Wi-Fi, Quick pair is faster.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (info == null) {
+                Button(onClick = onCreate, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("Generate pairing code")
+                }
+            } else {
+                Text(
+                    info.code,
+                    style = MaterialTheme.typography.displaySmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    "Valid for 10 minutes. On the other device open Onyx Account & Sync → Pair with code.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                info.urls.forEach { url ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            url,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(url)) }) {
+                            Text("Copy")
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { clipboard.setText(AnnotatedString(info.code)) },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Copy code") }
+                    OutlinedButton(onClick = onClear, modifier = Modifier.weight(1f)) {
+                        Text("Done")
+                    }
+                }
+            }
+        }
     }
 }
 
