@@ -52,7 +52,7 @@ feature.
 | `Onyx-Music-1.6.4-universal.apk` | Android 10+ phone/tablet (recommended) |
 | `Onyx-Music-1.6.4-arm64-v8a.apk` | Most modern phones |
 | `Onyx-Music-1.6.4-x86_64.apk` | Windows emulator / Chromebook |
-| `Onyx Music_1.0.0_x64-setup.exe` | Windows 10/11 desktop |
+| `Onyx-Music-Desktop-1.6.4-x64-setup.exe` | Windows 10/11 desktop |
 
 ### Setup
 1. Install Onyx Music Desktop and open **Settings → Integrations → Onyx Account
