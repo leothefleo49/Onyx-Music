@@ -29,6 +29,9 @@ feature.
 - Downloads and playlists from the phone appear on the PC, and queueing works
   with the desktop player.
 
+### Layout
+- Settings now uses the full window/display width instead of a narrow centered column on tablets, foldables and the Windows app.
+
 ### Mobile account screen
 - The sign-in screen now clears the mini-player and navigation bar, so the
   bottom buttons are reachable on every screen size.
