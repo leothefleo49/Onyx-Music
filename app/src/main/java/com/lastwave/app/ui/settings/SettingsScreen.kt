@@ -415,6 +415,7 @@ fun SettingsScreen(
     onOpenSpotifyTokenImport: () -> Unit = {},
     onOpenJam: () -> Unit = {},
     onOpenFriends: () -> Unit = {},
+    onOpenOnyxAccount: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel(),
     jamViewModel: LastWaveJamViewModel = hiltViewModel(),
 ) {
@@ -819,6 +820,24 @@ fun SettingsScreen(
                                             position = position,
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        // Onyx accounts and cross-device sync.
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SectionLabel("Onyx Account & Sync")
+                                SettingsGroup(rowCount = 1) { _, position ->
+                                    SettingsActionCard(
+                                        icon = Icons.Filled.CloudSync,
+                                        iconContainer = MaterialTheme.colorScheme.primaryContainer,
+                                        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        title = "Onyx Account & Sync",
+                                        subtitle = "Sign in to sync playlists, settings, stats and music with your Windows PC and phone",
+                                        onClick = onOpenOnyxAccount,
+                                        position = position,
+                                    )
                                 }
                             }
                         }

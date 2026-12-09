@@ -480,6 +480,15 @@ fun LastWaveNavHost(
                     onOpenExternalImport = { navController.navigate(Screen.ExternalPlaylistImport.route) },
                     onOpenJam = { navController.navigate(Screen.Jam.createRoute()) },
                     onOpenFriends = { navController.navigate(Screen.Friends.route) },
+                    onOpenOnyxAccount = { navController.navigate(Screen.OnyxAccount.route) },
+                )
+            }
+        }
+
+        composable(Screen.OnyxAccount.route) { backStackEntry ->
+            PredictiveBackScreen(onBack = { navController.safePopBackStack(backStackEntry) }) {
+                com.lastwave.app.ui.settings.OnyxAccountScreen(
+                    onBack = { navController.safePopBackStack(backStackEntry) },
                 )
             }
         }

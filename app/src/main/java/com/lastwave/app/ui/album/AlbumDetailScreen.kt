@@ -561,6 +561,19 @@ fun AlbumDetailScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                IconButton(
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                        musicPlayer.appendTracksToQueue(data.tracks.shuffled())
+                                    },
+                                    enabled = data.tracks.size > 1,
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Shuffle,
+                                        contentDescription = "Queue all shuffled",
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                                 TextButton(
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.ContextClick)

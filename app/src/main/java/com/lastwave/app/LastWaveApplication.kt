@@ -41,6 +41,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var ytMusicSyncManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicSyncManager>
     @Inject lateinit var ytMusicLibraryManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicLibraryManager>
     @Inject lateinit var ytMusicHistorySyncManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicHistorySyncManager>
+    @Inject lateinit var onyxSyncManager: dagger.Lazy<com.lastwave.app.data.onyx.OnyxSyncManager>
     @Inject lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
     @Inject lateinit var likedSongsManager: dagger.Lazy<com.lastwave.app.data.playlist.LikedSongsManager>
     @Inject lateinit var spotifyLikedSongsSync: dagger.Lazy<com.lastwave.app.data.spotify.SpotifyLikedSongsSync>
@@ -145,6 +146,8 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "YT sync startup disabled", it) }
             runCatching { ytMusicHistorySyncManager.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "YT history sync startup disabled", it) }
+            runCatching { onyxSyncManager.get().start() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Onyx Hub sync startup disabled", it) }
         }
         // Storage reconciliation & universal history auto-sync (staggered at +7.5s).
         applicationScope.launch(Dispatchers.IO) {

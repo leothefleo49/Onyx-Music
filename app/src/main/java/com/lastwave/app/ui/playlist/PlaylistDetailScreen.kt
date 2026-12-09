@@ -1176,6 +1176,18 @@ fun PlaylistDetailScreen(
                                 },
                             )
                             DropdownMenuItem(
+                                text = { Text("Add all to queue shuffled") },
+                                leadingIcon = { Icon(Icons.Filled.Shuffle, contentDescription = null) },
+                                enabled = displayTracks.size > 1,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                    musicPlayer.appendTracksToQueue(
+                                        displayTracks.map(GeneratedTrack::toPlayableTrack).shuffled(),
+                                    )
+                                    overflowMenuOpen = false
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text(stringResource(com.lastwave.app.R.string.pd_cancel_downloads)) },
                                 leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null) },
                                 onClick = {

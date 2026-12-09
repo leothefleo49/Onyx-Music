@@ -1,0 +1,904 @@
+package com.lastwave.app.data.onyx
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import com.lastwave.app.data.autoeq.autoEqDataStore
+import com.lastwave.app.data.local.db.DownloadedTrackDao
+import com.lastwave.app.data.local.db.DownloadedTrackEntity
+import com.lastwave.app.data.local.db.RecommendationExclusionDao
+import com.lastwave.app.data.local.db.RecommendationExclusionEntity
+import com.lastwave.app.data.local.db.SavedPlaylistDao
+import com.lastwave.app.data.local.db.SavedPlaylistEntity
+import com.lastwave.app.data.local.db.SongPlayStatsDao
+import com.lastwave.app.data.local.db.SongPlayStatsEntity
+import com.lastwave.app.playback.automix.api.autoMixDataStore
+import com.lastwave.app.playback.loudnessDataStore
+import com.lastwave.app.playback.usb.internalDirectDataStore
+import com.lastwave.app.playback.usb.usbExclusiveDataStore
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okio.ByteString.Companion.encodeUtf8
+
+data class OnyxSyncStatus(
+    val running: Boolean = false,
+    val syncing: Boolean = false,
+    val message: String = "",
+    val lastError: String? = null,
+    val pendingUploads: Int = 0,
+    val uploadedFiles: Int = 0,
+    val uploadedBytes: Long = 0L,
+)
+
+private data class LocalDoc(
+    val key: String,
+    val doc: OnyxDocDto,
+    val hash: String,
+)
+
+private data class UploadSource(
+    val file: File,
+    val cleanup: () -> Unit,
+)
+
+private data class RemoteDownload(
+    val trackKey: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val artworkUrl: String?,
+    val sha256: String,
+    val filename: String,
+    val contentType: String,
+    val formatBadge: String,
+    val durationMs: Long,
+    val bitrateKbps: Int?,
+    val isLossless: Boolean,
+    val hasLyrics: Boolean,
+    val syncedLyrics: String?,
+    val plainLyrics: String?,
+    val downloadedAtMillis: Long,
+)
+
+/**
+ * Local-first bridge between Onyx and the self-hosted Hub.
+ *
+ * Every stable piece of state is represented as a JSON document (settings,
+ * playlists, stats, download metadata) and changes are pushed in small diffs.
+ * Audio files use the Hub's content-addressed blob store, so the same file
+ * never uploads twice and either device can fetch it on demand.
+ */
+@Singleton
+class OnyxSyncManager @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val dataStore: DataStore<Preferences>,
+    private val accountStore: OnyxAccountStore,
+    private val api: OnyxHubApi,
+    private val playlistDao: SavedPlaylistDao,
+    private val exclusionDao: RecommendationExclusionDao,
+    private val downloadDao: DownloadedTrackDao,
+    private val statsDao: SongPlayStatsDao,
+    private val scope: CoroutineScope,
+) {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+    private val _status = MutableStateFlow(OnyxSyncStatus())
+    val status: StateFlow<OnyxSyncStatus> = _status.asStateFlow()
+
+    private var job: Job? = null
+    private val pushMutex = Mutex()
+    private val pullMutex = Mutex()
+    private val meta = ConcurrentHashMap<String, OnyxDocMeta>()
+    private val blobMap = ConcurrentHashMap<String, String>()
+    private val pendingDownloads = ConcurrentHashMap<String, RemoteDownload>()
+    private val downloadSignal = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    private var activeState: OnyxAccountState? = null
+
+    fun start() = restart()
+
+    fun restart() {
+        job?.cancel()
+        job = scope.launch {
+            val state = accountStore.state.first()
+            activeState = state
+            loadPersistedState(state)
+            if (!state.enabled || !state.isSignedIn) {
+                _status.value = OnyxSyncStatus(running = false)
+                return@launch
+            }
+            _status.value = OnyxSyncStatus(
+                running = true,
+                message = if (state.cursor == 0L) "Connecting for the first time…" else "Connected",
+                pendingUploads = pendingDownloads.size,
+            )
+            supervisorScope {
+                launch { pushLoop() }
+                launch { pullLoop() }
+                launch { eventLoop() }
+                launch { downloadLoop() }
+                if (state.syncMusic) launch { audioUploadLoop() }
+            }
+        }
+    }
+
+    fun syncNow() {
+        scope.launch {
+            val state = activeState ?: accountStore.state.first().also { activeState = it }
+            if (!state.isSignedIn) return@launch
+            runCatching {
+                val live = resolveState(state)
+                pullOnce(live)
+                pushOnce(live)
+                flushRemoteDownloads(live)
+            }.onFailure { setError(it) }
+        }
+    }
+
+    fun uploadMusicNow() {
+        scope.launch {
+            val state = activeState ?: accountStore.state.first().also { activeState = it }
+            if (!state.isSignedIn) return@launch
+            runCatching { uploadPendingAudio(resolveState(state)) }.onFailure { setError(it) }
+        }
+    }
+
+    private fun loadPersistedState(state: OnyxAccountState) {
+        meta.clear()
+        blobMap.clear()
+        if (state.docStateJson.isNotBlank()) {
+            runCatching {
+                json.decodeFromString<Map<String, OnyxDocMeta>>(state.docStateJson)
+            }.getOrNull()?.let(meta::putAll)
+        }
+        if (state.blobMapJson.isNotBlank()) {
+            runCatching {
+                json.decodeFromString<Map<String, String>>(state.blobMapJson)
+            }.getOrNull()?.let(blobMap::putAll)
+        }
+    }
+
+    /**
+     * The phone may have paired over the home Wi-Fi and later moved to
+     * cellular. Try the LAN address first, then the Tailscale/remote address
+     * the Hub advertised, and remember whichever actually answers.
+     */
+    private suspend fun resolveState(input: OnyxAccountState): OnyxAccountState {
+        val candidates = (listOf(input.baseUrl) + input.serverUrls)
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sortedBy(::serverUrlPriority)
+        if (candidates.isEmpty()) return input
+        for (url in candidates) {
+            if (!api.isReachable(url)) continue
+            if (url != input.baseUrl) {
+                accountStore.setBaseUrl(url)
+            }
+            val next = input.copy(baseUrl = url)
+            activeState = next
+            return next
+        }
+        return input
+    }
+
+    private fun serverUrlPriority(url: String): Int {
+        val host = url.substringAfter("://", url).substringBefore('/').substringBefore(':')
+        return when {
+            host.startsWith("192.168.") -> 0
+            host.startsWith("10.") -> 1
+            host.startsWith("100.") -> 3
+            host.matches(Regex("172\\.(1[6-9]|2[0-9]|3[01])\\..*")) -> 4
+            else -> 9
+        }
+    }
+
+    private suspend fun pushLoop() {
+        while (currentCoroutineContext().isActive) {
+            val state = activeState
+            if (state != null && state.enabled) {
+                runCatching { pushOnce(state) }.onFailure { setError(it) }
+            }
+            delay(4_000)
+        }
+    }
+
+    private suspend fun pullLoop() {
+        while (currentCoroutineContext().isActive) {
+            val state = activeState
+            if (state != null && state.enabled) {
+                runCatching { pullOnce(state) }.onFailure { setError(it) }
+            }
+            delay(12_000)
+        }
+    }
+
+    private suspend fun eventLoop() {
+        while (currentCoroutineContext().isActive) {
+            val state = activeState ?: return
+            if (!state.enabled || !state.isSignedIn) {
+                delay(2_000)
+                continue
+            }
+            val live = resolveState(state)
+            runCatching {
+                api.events(live.baseUrl, live.token).collect {
+                    runCatching { pullOnce(state) }.onFailure { setError(it) }
+                }
+            }.onFailure { setError(it) }
+            delay(3_000)
+        }
+    }
+
+    private suspend fun downloadLoop() {
+        while (currentCoroutineContext().isActive) {
+            downloadSignal.trySend(Unit)
+            val state = activeState
+            if (state != null && state.enabled) {
+                runCatching { flushRemoteDownloads(resolveState(state)) }.onFailure { setError(it) }
+            }
+            delay(8_000)
+        }
+    }
+
+    private suspend fun audioUploadLoop() {
+        while (currentCoroutineContext().isActive) {
+            val state = activeState
+            if (state != null && state.enabled && state.syncMusic) {
+                runCatching { uploadPendingAudio(resolveState(state)) }.onFailure { setError(it) }
+            }
+            delay(45_000)
+        }
+    }
+
+    private suspend fun pushOnce(input: OnyxAccountState) = pushMutex.withLock {
+        val state = resolveState(input)
+        if (!state.isSignedIn) return@withLock
+        _status.update { it.copy(syncing = true, lastError = null) }
+        try {
+            val local = buildLocalDocs()
+            val changed = local.values.filter { meta[it.key]?.hash != it.hash }
+            if (changed.isEmpty()) {
+                _status.update { it.copy(syncing = false, message = "Up to date") }
+                return@withLock
+            }
+            _status.update { it.copy(message = "Sending ${changed.size} changes…") }
+            for (chunk in changed.chunked(200)) {
+                val response = api.push(
+                    baseUrl = state.baseUrl,
+                    token = state.token,
+                    docs = chunk.map { it.doc },
+                )
+                for ((index, result) in response.results.withIndex()) {
+                    val sent = chunk.getOrNull(index)
+                    if (sent == null) continue
+                    when (result.status) {
+                        "applied" -> {
+                            val updated = maxOf(result.updatedAt, sent.doc.updatedAt)
+                            meta[sent.key] = OnyxDocMeta(hash = sent.hash, updatedAt = updated)
+                        }
+                        "conflict" -> {
+                            val serverPayload = result.payload
+                            if (serverPayload != null) {
+                                val serverDoc = sent.doc.copy(
+                                    updatedAt = result.updatedAt,
+                                    deleted = result.deleted,
+                                    payload = serverPayload,
+                                )
+                                if (result.updatedAt >= (meta[sent.key]?.updatedAt ?: 0L)) {
+                                    applyRemote(state, serverDoc)
+                                    meta[sent.key] = OnyxDocMeta(
+                                        hash = serverPayload.toString(),
+                                        updatedAt = result.updatedAt,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            persistState()
+            accountStore.setLastSync(System.currentTimeMillis())
+            _status.update { it.copy(syncing = false, message = "Synced just now") }
+        } catch (error: Exception) {
+            setError(error)
+            throw error
+        }
+    }
+
+    private suspend fun pullOnce(input: OnyxAccountState) = pullMutex.withLock {
+        val state = resolveState(input)
+        if (!state.isSignedIn) return@withLock
+        var since = activeState?.cursor ?: state.cursor
+        var pulled = 0
+        do {
+            val response = api.changes(state.baseUrl, state.token, since, 500)
+            for (doc in response.changes) {
+                val key = "${doc.collection}/${doc.id}"
+                if (doc.deviceId == state.session?.device?.id) {
+                    // Our own write coming back; never re-apply it.
+                    meta[key] = OnyxDocMeta(
+                        hash = (doc.payload?.toString() ?: "null"),
+                        updatedAt = doc.updatedAt,
+                    )
+                    continue
+                }
+                val previous = meta[key]
+                if (previous != null && doc.updatedAt < previous.updatedAt) continue
+                applyRemote(state, doc)
+                meta[key] = OnyxDocMeta(
+                    hash = (doc.payload?.toString() ?: "null"),
+                    updatedAt = doc.updatedAt,
+                )
+                pulled++
+            }
+            since = response.cursor
+            activeState = activeState?.copy(cursor = since)
+            accountStore.setCursor(since)
+        } while (response.hasMore)
+        if (pulled > 0) {
+            persistState()
+            accountStore.setLastSync(System.currentTimeMillis())
+            _status.update { it.copy(message = "$pulled changes from your other devices") }
+        }
+    }
+
+    private suspend fun buildLocalDocs(): Map<String, LocalDoc> = withContext(Dispatchers.IO) {
+        val out = LinkedHashMap<String, LocalDoc>()
+        val now = System.currentTimeMillis()
+
+        fun add(collection: String, id: String, payload: JsonElement) {
+            val key = "$collection/$id"
+            val encoded = payload.toString()
+            if (encoded.length > 512_000) return
+            val hash = encoded.encodeUtf8().sha256().hex()
+            val previous = meta[key]
+            val updatedAt = if (previous != null && previous.hash == hash) {
+                previous.updatedAt
+            } else {
+                maxOf(now, (previous?.updatedAt ?: 0L) + 1L)
+            }
+            out[key] = LocalDoc(
+                key = key,
+                hash = hash,
+                doc = OnyxDocDto(
+                    collection = collection,
+                    id = id,
+                    updatedAt = updatedAt,
+                    payload = payload,
+                ),
+            )
+        }
+
+        // Main settings.
+        dataStore.data.first().asMap().forEach { (prefKey, value) ->
+            if (!isSyncableSetting(prefKey.name)) return@forEach
+            val payload = value.toJsonElement() ?: return@forEach
+            add("setting", prefKey.name, payload)
+        }
+
+        // Extra settings stores (EQ, loudness, automix, direct/USB output).
+        extraStores().forEach { (name, store) ->
+            store.data.first().asMap().forEach { (prefKey, value) ->
+                if (!isSyncableSetting(prefKey.name)) return@forEach
+                val payload = value.toJsonElement() ?: return@forEach
+                add("setting_$name", prefKey.name, payload)
+            }
+        }
+
+        playlistDao.getAll().forEach { playlist ->
+            add(
+                "playlist",
+                playlist.id.toString(),
+                buildJsonObject {
+                    put("id", playlist.id)
+                    put("title", playlist.title)
+                    put("subtitle", playlist.subtitle)
+                    put("mode", playlist.mode)
+                    put("tracksJson", playlist.tracksJson)
+                    put("createdAtMillis", playlist.createdAtMillis)
+                    put("discoverSignature", playlist.discoverSignature ?: "")
+                    put("customCoverUri", playlist.customCoverUri ?: "")
+                    put("isPinned", playlist.isPinned)
+                },
+            )
+        }
+
+        exclusionDao.getAll().forEach { exclusion ->
+            add(
+                "exclusion",
+                exclusion.trackKey,
+                buildJsonObject {
+                    put("trackKey", exclusion.trackKey)
+                    put("excludedAtMillis", exclusion.excludedAtMillis)
+                    put("trackName", exclusion.trackName)
+                    put("artistName", exclusion.artistName)
+                },
+            )
+        }
+
+        statsDao.getAll().forEach { stat ->
+            add(
+                "stat",
+                stat.trackKey,
+                buildJsonObject {
+                    put("trackKey", stat.trackKey)
+                    put("title", stat.title)
+                    put("artist", stat.artist)
+                    put("videoId", stat.videoId ?: "")
+                    put("artworkUrl", stat.artworkUrl ?: "")
+                    put("totalPlayTimeMs", stat.totalPlayTimeMs)
+                    put("playCount", stat.playCount)
+                    put("skipCount", stat.skipCount)
+                    put("lastPlayedAtMillis", stat.lastPlayedAtMillis)
+                },
+            )
+        }
+
+        downloadDao.getAllList().forEach { download ->
+            val sha = blobMap[download.trackKey]
+            if (sha.isNullOrBlank()) return@forEach
+            add(
+                "download",
+                download.trackKey,
+                buildJsonObject {
+                    put("trackKey", download.trackKey)
+                    put("title", download.title)
+                    put("artist", download.artist)
+                    put("album", download.album)
+                    put("artworkUrl", download.artworkUrl ?: "")
+                    put("blobSha", sha)
+                    put("filename", File(download.filePath).name)
+                    put("formatBadge", download.formatBadge)
+                    put("durationMs", download.durationMs)
+                    put("bitrateKbps", download.bitrateKbps ?: 0)
+                    put("isLossless", download.isLossless)
+                    put("hasLyrics", download.hasLyrics)
+                    put("syncedLyrics", download.syncedLyrics ?: "")
+                    put("plainLyrics", download.plainLyrics ?: "")
+                    put("downloadedAtMillis", download.downloadedAtMillis)
+                },
+            )
+        }
+
+        out
+    }
+
+    private suspend fun applyRemote(state: OnyxAccountState, doc: OnyxDocDto) {
+        if (doc.payload == null) return
+        when {
+            doc.collection == "playlist" -> applyPlaylist(doc)
+            doc.collection == "exclusion" -> applyExclusion(doc)
+            doc.collection == "stat" -> applyStat(doc)
+            doc.collection == "download" -> applyDownload(doc)
+            doc.collection == "setting" -> applySetting(dataStore, doc.id, doc.payload)
+            doc.collection.startsWith("setting_") -> {
+                val store = extraStores()[doc.collection.removePrefix("setting_")] ?: return
+                applySetting(store, doc.id, doc.payload)
+            }
+        }
+    }
+
+    private suspend fun applyPlaylist(doc: OnyxDocDto) {
+        val id = doc.id.toLongOrNull() ?: return
+        if (doc.deleted) {
+            playlistDao.deleteById(id)
+            return
+        }
+        val obj = doc.payload?.jsonObject ?: return
+        playlistDao.upsert(
+            SavedPlaylistEntity(
+                id = id,
+                title = obj.string("title"),
+                subtitle = obj.string("subtitle"),
+                mode = obj.string("mode").ifBlank { "custom" },
+                tracksJson = obj.string("tracksJson").ifBlank { "[]" },
+                createdAtMillis = obj.long("createdAtMillis"),
+                discoverSignature = obj.string("discoverSignature").ifBlank { null },
+                customCoverUri = obj.string("customCoverUri").ifBlank { null },
+                isPinned = obj.boolean("isPinned"),
+            ),
+        )
+    }
+
+    private suspend fun applyExclusion(doc: OnyxDocDto) {
+        if (doc.deleted) {
+            exclusionDao.delete(doc.id)
+            return
+        }
+        val obj = doc.payload?.jsonObject ?: return
+        exclusionDao.upsert(
+            RecommendationExclusionEntity(
+                trackKey = obj.string("trackKey").ifBlank { doc.id },
+                excludedAtMillis = obj.long("excludedAtMillis"),
+                trackName = obj.string("trackName"),
+                artistName = obj.string("artistName"),
+            ),
+        )
+    }
+
+    private suspend fun applyStat(doc: OnyxDocDto) {
+        if (doc.deleted) return
+        val obj = doc.payload?.jsonObject ?: return
+        statsDao.upsert(
+            SongPlayStatsEntity(
+                trackKey = obj.string("trackKey").ifBlank { doc.id },
+                title = obj.string("title"),
+                artist = obj.string("artist"),
+                videoId = obj.string("videoId").ifBlank { null },
+                artworkUrl = obj.string("artworkUrl").ifBlank { null },
+                totalPlayTimeMs = obj.long("totalPlayTimeMs"),
+                playCount = obj.int("playCount"),
+                skipCount = obj.int("skipCount"),
+                lastPlayedAtMillis = obj.long("lastPlayedAtMillis"),
+            ),
+        )
+    }
+
+    private suspend fun applyDownload(doc: OnyxDocDto) {
+        if (doc.deleted) return
+        val obj = doc.payload?.jsonObject ?: return
+        val sha = obj.string("blobSha")
+        if (sha.isBlank()) return
+        val trackKey = obj.string("trackKey").ifBlank { doc.id }
+        val existing = downloadDao.findByTrackKey(trackKey)
+        val existingFile = existing?.filePath?.let { File(it) }
+        if (existing != null && existingFile != null && existingFile.isFile) {
+            blobMap[trackKey] = sha
+            return
+        }
+        pendingDownloads[trackKey] = RemoteDownload(
+            trackKey = trackKey,
+            title = obj.string("title"),
+            artist = obj.string("artist"),
+            album = obj.string("album"),
+            artworkUrl = obj.string("artworkUrl").ifBlank { null },
+            sha256 = sha,
+            filename = obj.string("filename"),
+            contentType = "application/octet-stream",
+            formatBadge = obj.string("formatBadge").ifBlank { "AUDIO" },
+            durationMs = obj.long("durationMs"),
+            bitrateKbps = obj.int("bitrateKbps").takeIf { it > 0 },
+            isLossless = obj.boolean("isLossless"),
+            hasLyrics = obj.boolean("hasLyrics"),
+            syncedLyrics = obj.string("syncedLyrics").ifBlank { null },
+            plainLyrics = obj.string("plainLyrics").ifBlank { null },
+            downloadedAtMillis = obj.long("downloadedAtMillis"),
+        )
+        _status.update { it.copy(pendingUploads = pendingDownloads.size) }
+        downloadSignal.trySend(Unit)
+    }
+
+    private suspend fun applySetting(
+        store: DataStore<Preferences>,
+        name: String,
+        payload: JsonElement,
+    ) {
+        if (!isSyncableSetting(name)) return
+        store.edit { prefs ->
+            val existing = prefs.asMap().entries.firstOrNull { it.key.name == name }?.value
+            when (payload) {
+                is JsonNull -> removePreference(prefs, name)
+                is JsonArray -> {
+                    prefs[stringSetPreferencesKey(name)] = payload
+                        .mapNotNull { it.jsonPrimitive.contentOrNull }
+                        .toSet()
+                }
+                is JsonPrimitive -> when {
+                    existing is Boolean -> prefs[booleanPreferencesKey(name)] = payload.booleanOrNull ?: false
+                    existing is Int -> payload.intOrNull?.let { prefs[intPreferencesKey(name)] = it }
+                    existing is Long -> payload.longOrNull?.let { prefs[longPreferencesKey(name)] = it }
+                    existing is Float -> payload.floatOrNull?.let { prefs[floatPreferencesKey(name)] = it }
+                    existing is String -> prefs[stringPreferencesKey(name)] = payload.content
+                    payload.isString -> prefs[stringPreferencesKey(name)] = payload.content
+                    payload.booleanOrNull != null -> prefs[booleanPreferencesKey(name)] = payload.booleanOrNull!!
+                    payload.intOrNull != null -> prefs[intPreferencesKey(name)] = payload.intOrNull!!
+                    payload.longOrNull != null -> prefs[longPreferencesKey(name)] = payload.longOrNull!!
+                    payload.floatOrNull != null -> prefs[floatPreferencesKey(name)] = payload.floatOrNull!!
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    private fun removePreference(prefs: androidx.datastore.preferences.core.MutablePreferences, name: String) {
+        prefs.remove(stringPreferencesKey(name))
+        prefs.remove(booleanPreferencesKey(name))
+        prefs.remove(intPreferencesKey(name))
+        prefs.remove(longPreferencesKey(name))
+        prefs.remove(floatPreferencesKey(name))
+        prefs.remove(stringSetPreferencesKey(name))
+    }
+
+    private suspend fun flushRemoteDownloads(state: OnyxAccountState) {
+        if (pendingDownloads.isEmpty()) return
+        if (state.wifiOnly && !isOnWifi()) {
+            _status.update { it.copy(message = "Waiting for Wi-Fi to download music") }
+            return
+        }
+        val audioDir = File(context.filesDir, "onyx_sync_audio").apply { mkdirs() }
+        val items = pendingDownloads.values.toList()
+        for (item in items) {
+            if (!currentCoroutineContext().isActive) return
+            _status.update { it.copy(syncing = true, message = "Downloading ${item.title}…") }
+            val extension = item.filename.substringAfterLast('.', "audio").take(8)
+            val safeTitle = item.title.replace(Regex("[^A-Za-z0-9 ._-]"), "_").take(80).ifBlank { "audio" }
+            val destination = File(audioDir, "${item.sha256.take(12)}-$safeTitle.$extension")
+            if (!destination.isFile) {
+                api.downloadBlob(state.baseUrl, state.token, item.sha256, destination)
+            }
+            val existing = downloadDao.findByTrackKey(item.trackKey)
+            downloadDao.insert(
+                DownloadedTrackEntity(
+                    id = existing?.id ?: 0L,
+                    trackKey = item.trackKey,
+                    title = item.title,
+                    artist = item.artist,
+                    album = item.album,
+                    artworkUrl = item.artworkUrl,
+                    filePath = destination.absolutePath,
+                    fileSizeBytes = destination.length(),
+                    formatBadge = item.formatBadge,
+                    durationMs = item.durationMs,
+                    bitrateKbps = item.bitrateKbps,
+                    isLossless = item.isLossless,
+                    hasLyrics = item.hasLyrics,
+                    syncedLyrics = item.syncedLyrics,
+                    plainLyrics = item.plainLyrics,
+                    downloadedAtMillis = item.downloadedAtMillis.takeIf { it > 0 }
+                        ?: System.currentTimeMillis(),
+                ),
+            )
+            blobMap[item.trackKey] = item.sha256
+            pendingDownloads.remove(item.trackKey)
+            persistState()
+            _status.update {
+                it.copy(
+                    syncing = false,
+                    pendingUploads = pendingDownloads.size,
+                    message = "Downloaded ${item.title}",
+                )
+            }
+        }
+    }
+
+    private suspend fun uploadPendingAudio(state: OnyxAccountState) {
+        if (!state.syncMusic) return
+        if (state.wifiOnly && !isOnWifi()) {
+            _status.update { it.copy(message = "Music uploads wait for Wi-Fi") }
+            return
+        }
+        val downloads = downloadDao.getAllList()
+        var uploaded = 0
+        var bytes = 0L
+        for (download in downloads) {
+            if (!currentCoroutineContext().isActive) return
+            if (blobMap.containsKey(download.trackKey)) continue
+            val source = uploadSource(download) ?: continue
+            val file = source.file
+            if (!file.isFile || file.length() <= 0) {
+                source.cleanup()
+                continue
+            }
+            _status.update { it.copy(syncing = true, message = "Uploading ${download.title}…") }
+            val sha = sha256(file)
+            val init = api.blobInit(
+                baseUrl = state.baseUrl,
+                token = state.token,
+                request = OnyxBlobInitRequest(
+                    sha256 = sha,
+                    size = file.length(),
+                    contentType = "application/octet-stream",
+                    filename = file.name,
+                ),
+            )
+            if (!init.exists) {
+                val uploadId = init.uploadId ?: continue
+                api.uploadBlob(
+                    baseUrl = state.baseUrl,
+                    token = state.token,
+                    uploadId = uploadId,
+                    file = file,
+                    contentType = "application/octet-stream",
+                )
+            }
+            source.cleanup()
+            blobMap[download.trackKey] = sha
+            uploaded++
+            bytes += file.length()
+            persistState()
+            _status.update {
+                it.copy(
+                    uploadedFiles = it.uploadedFiles + 1,
+                    uploadedBytes = it.uploadedBytes + file.length(),
+                    message = "Uploaded ${download.title}",
+                )
+            }
+        }
+        if (uploaded > 0) {
+            _status.update {
+                it.copy(syncing = false, message = "Uploaded $uploaded music file(s), ${bytes / 1024 / 1024} MB")
+            }
+            pushOnce(state)
+        } else {
+            _status.update { it.copy(syncing = false) }
+        }
+    }
+
+    private fun uploadSource(download: DownloadedTrackEntity): UploadSource? {
+        val path = download.filePath
+        if (!path.startsWith("content://")) {
+            return UploadSource(File(path)) {}
+        }
+        val temp = File(context.cacheDir, "onyx_upload_${download.trackKey.hashCode()}.tmp")
+        return runCatching {
+            val uri = android.net.Uri.parse(path)
+            val input = context.contentResolver.openInputStream(uri)
+                ?: return@runCatching null
+            input.use { source -> temp.outputStream().use { source.copyTo(it) } }
+            if (temp.length() <= 0) {
+                temp.delete()
+                null
+            } else {
+                UploadSource(temp) { temp.delete() }
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun persistState() {
+        runCatching {
+            accountStore.setDocState(json.encodeToString(meta.toMap()))
+            accountStore.setBlobMap(json.encodeToString(blobMap.toMap()))
+        }
+    }
+
+    private fun setError(error: Throwable) {
+        val message = error.message?.takeIf { it.isNotBlank() } ?: "Onyx Hub is unreachable"
+        _status.update {
+            it.copy(
+                running = false,
+                syncing = false,
+                lastError = message,
+                message = "Will retry automatically",
+            )
+        }
+    }
+
+    private fun isOnWifi(): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = manager.activeNetwork ?: return false
+        val caps = manager.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun extraStores(): Map<String, DataStore<Preferences>> = mapOf(
+        "autoeq" to context.autoEqDataStore,
+        "loudness" to context.loudnessDataStore,
+        "automix" to context.autoMixDataStore,
+        "internal" to context.internalDirectDataStore,
+        "usb" to context.usbExclusiveDataStore,
+    )
+
+    private fun Any?.toJsonElement(): JsonElement? = when (this) {
+        is String -> JsonPrimitive(this)
+        is Boolean -> JsonPrimitive(this)
+        is Int -> JsonPrimitive(this)
+        is Long -> JsonPrimitive(this)
+        is Float -> JsonPrimitive(this)
+        is Double -> JsonPrimitive(this)
+        is Set<*> -> JsonArray(mapNotNull { it as? String }.map(::JsonPrimitive))
+        else -> null
+    }
+
+    private fun isSyncableSetting(name: String): Boolean {
+        if (name.isBlank()) return false
+        if (name.startsWith("onyx_")) return false
+        if (name in blockedSettingKeys) return false
+        val lower = name.lowercase()
+        return blockedSettingParts.none { lower.contains(it) }
+    }
+
+    private companion object {
+        val blockedSettingKeys = setOf(
+            "state",
+            "enabled",
+            "auto_per_device",
+            "device_labels",
+            "device_profiles",
+            "force_software_volume",
+            "internal_direct_enabled",
+            "usb_exclusive_enabled",
+            "lw_guest_mode",
+            "lw_download_tree_uri",
+            "lw_app_volume",
+            "lw_app_volume_cast_fix_done",
+            "lw_storage_cache_last_clear_at",
+            "lw_storage_cache_last_clear_freed_bytes",
+            "lw_scrobbler_history_reset",
+        )
+        val blockedSettingParts = listOf(
+            "token",
+            "cookie",
+            "secret",
+            "session",
+            "apikey",
+            "password",
+            "credential",
+            "sp_dc",
+            "auth",
+            "device_id",
+        )
+    }
+}
+
+private fun JsonObject.string(name: String): String =
+    this[name]?.jsonPrimitive?.contentOrNull.orEmpty()
+
+private fun JsonObject.long(name: String): Long =
+    this[name]?.jsonPrimitive?.longOrNull ?: 0L
+
+private fun JsonObject.int(name: String): Int =
+    this[name]?.jsonPrimitive?.intOrNull ?: 0
+
+private fun JsonObject.boolean(name: String): Boolean =
+    this[name]?.jsonPrimitive?.booleanOrNull ?: false
