@@ -58,3 +58,10 @@ feature.
    same username/password and the displayed PC address, or **Pair with code**.
 3. Keep both devices on the same Wi-Fi. Allow TCP 3769 through Windows Firewall
    once (`C:\OnyxHub\Allow-Phone-Access.cmd`).
+
+### Updates
+- **Android** keeps checking this GitHub release feed every 15 minutes in the
+  background, downloads the matching APK, verifies Onyx's signing certificate,
+  and stages it for the normal Onyx Finalize Update prompt.
+- **Windows** checks the same release feed at startup, downloads the x64 setup
+  from `latest.json`, and launches the Onyx installer when you accept it.
