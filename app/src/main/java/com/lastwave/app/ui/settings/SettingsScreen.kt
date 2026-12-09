@@ -576,8 +576,7 @@ fun SettingsScreen(
 
         GlassHeaderLayout(
             Modifier
-                .fillMaxSize()
-                .adaptiveContentWidth(maxWidth = 760.dp),
+                .fillMaxSize(),
             header = { headerModifier, headerBackdrop ->
         ExpressiveHeader(
             modifier = headerModifier,
