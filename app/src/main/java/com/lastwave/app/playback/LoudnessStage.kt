@@ -55,8 +55,11 @@ class LoudnessStage(
     fun process(output: ByteBuffer, channelCount: Int, sampleRate: Int) {
         if (channelCount !in 1..2 || sampleRate <= 0) return
         val current = settings.value
+        // 100% is bit-identical to the old path; 125% is +1.94 dB. The peak
+        // safety below still clamps at 0 dBFS, so a hot master can't clip past it.
+        val boostDb = 20f * log10((current.boostPercent.coerceIn(100, 125) / 100f))
         if (current.mode == LoudnessMode.OFF) {
-            if (gainDb == 0f) return
+            if (gainDb == 0f && boostDb == 0f) return
         } else if (current.mode == LoudnessMode.ALBUM) {
             val key = albumKey.value
             if (key != meterAlbumKey) {
@@ -72,11 +75,11 @@ class LoudnessStage(
         val targetDb: Float
         val timeConstantSec: Float
         if (current.mode == LoudnessMode.OFF) {
-            targetDb = 0f
+            targetDb = boostDb
             timeConstantSec = TAG_TIME_CONSTANT_SEC
         } else if (tags.hasGain) {
             meter.trackPeak(samples, channelCount)
-            targetDb = LoudnessNormalizer.gainForTags(tags, current.mode, current.preampDb)
+            targetDb = LoudnessNormalizer.gainForTags(tags, current.mode, current.preampDb) + boostDb
             timeConstantSec = TAG_TIME_CONSTANT_SEC
         } else {
             meter.measure(samples, channelCount, sampleRate)
@@ -88,7 +91,7 @@ class LoudnessStage(
                     measuredLufs = measured,
                     preampDb = current.preampDb,
                     peakLinear = meter.peak,
-                ).coerceAtMost(MAX_MEASURED_BOOST_DB)
+                ).coerceAtMost(MAX_MEASURED_BOOST_DB) + boostDb
             }
             timeConstantSec = if (targetDb < gainDb) ATTACK_TIME_CONSTANT_SEC else RELEASE_TIME_CONSTANT_SEC
         }

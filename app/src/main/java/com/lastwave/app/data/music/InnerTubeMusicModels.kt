@@ -71,6 +71,8 @@ data class YouTubeMusicTrack(
     val album: String? = null,
     val artworkUrl: String? = null,
     val durationSeconds: Int? = null,
+    /** YouTube Music's explicit badge, when the response carried one. */
+    val isExplicit: Boolean = false,
 )
 
 /**

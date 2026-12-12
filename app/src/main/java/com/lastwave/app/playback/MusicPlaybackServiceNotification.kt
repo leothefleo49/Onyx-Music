@@ -131,10 +131,18 @@ internal fun MusicPlaybackService.publishNotification(state: MusicPlayerState, f
             if (!promoteForPlayback()) return
         }
         val signature = "${track.title}|${track.artist}|${track.album}|${state.isPlaying}|${state.isBuffering}|${state.shuffleEnabled}|${state.repeatMode}|${trackLikeController.isLiked(track)}|$artworkUrl|${artworkBitmap != null}"
+        val notificationManager = getSystemService(NotificationManager::class.java)
+        // The system (or a notification-cleaner app) can remove the media
+        // notification while the service keeps playing. The cached signature
+        // used to prevent it from ever coming back. Re-post when the active
+        // notification is gone.
+        val stillPosted = runCatching {
+            notificationManager?.activeNotifications?.any { it.id == NOTIFICATION_ID } == true
+        }.getOrDefault(false)
+        if (!stillPosted) notificationSignature = ""
         if (!force && signature == notificationSignature) return
         val success = runCatching {
-            getSystemService(NotificationManager::class.java)
-                ?.notify(NOTIFICATION_ID, buildNotification(state, artworkBitmap))
+            notificationManager?.notify(NOTIFICATION_ID, buildNotification(state, artworkBitmap))
             true
         }.onFailure { error ->
             // Some OEMs throw from notify() for transient binder failures;

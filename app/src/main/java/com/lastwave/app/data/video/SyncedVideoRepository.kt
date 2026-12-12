@@ -368,6 +368,33 @@ class SyncedVideoRepository @Inject constructor(
         ).take(20)
     }
 
+    /**
+     * Free-text fallback for the picker: when none of the automatic candidates
+     * are the right upload, the user can search YouTube without leaving the
+     * player or pasting a link.
+     */
+    suspend fun searchVideoCandidatesByQuery(
+        query: String,
+        limit: Int = 20,
+    ): List<VideoSearchCandidate> = withContext(Dispatchers.IO) {
+        val cleaned = query.trim()
+        if (cleaned.isBlank()) return@withContext emptyList()
+        runCatching { innerTube.searchVideos(cleaned, limit = limit) }
+            .getOrDefault(emptyList())
+            .mapNotNull { candidate ->
+                if (candidate.videoId.isBlank()) return@mapNotNull null
+                VideoSearchCandidate(
+                    videoId = candidate.videoId,
+                    title = candidate.title,
+                    channel = candidate.artist,
+                    durationSeconds = candidate.durationSeconds,
+                    matchScore = 0,
+                )
+            }
+            .distinctBy { it.videoId }
+            .take(limit)
+    }
+
     private suspend fun findOfficialVideoId(
         trackTitle: String,
         trackArtist: String,
@@ -448,7 +475,7 @@ class SyncedVideoRepository @Inject constructor(
         runCatching {
             val request = okhttp3.Request.Builder()
                 .url("https://sponsor.ajay.app/api/skipSegments?videoID=$videoId&category=music_offtopic")
-                .header("User-Agent", "LastWave-Native/1.0")
+                .header("User-Agent", "OnyxMusic-Native/1.0")
                 .build()
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@runCatching 0L

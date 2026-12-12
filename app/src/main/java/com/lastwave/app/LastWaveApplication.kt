@@ -42,6 +42,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var ytMusicLibraryManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicLibraryManager>
     @Inject lateinit var ytMusicHistorySyncManager: dagger.Lazy<com.lastwave.app.data.ytmusic.YtMusicHistorySyncManager>
     @Inject lateinit var onyxSyncManager: dagger.Lazy<com.lastwave.app.data.onyx.OnyxSyncManager>
+    @Inject lateinit var nowPlayingPublisher: dagger.Lazy<com.lastwave.app.data.onyx.NowPlayingPublisher>
     @Inject lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
     @Inject lateinit var likedSongsManager: dagger.Lazy<com.lastwave.app.data.playlist.LikedSongsManager>
     @Inject lateinit var spotifyLikedSongsSync: dagger.Lazy<com.lastwave.app.data.spotify.SpotifyLikedSongsSync>
@@ -92,6 +93,32 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
         // the saved icon's alias is enabled. No-op when already correct.
         applicationScope.launch(Dispatchers.IO) {
             runCatching { themeRepository.get().reconcileAppIcon() }
+        }
+        // Under real system memory pressure, drop the three most expensive
+        // decorative effects before the first frame. The recordings, playback,
+        // sync and accessibility features are untouched.
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching {
+                val memory = ActivityManager.MemoryInfo()
+                getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory)
+                val runtime = Runtime.getRuntime()
+                val used = runtime.totalMemory() - runtime.freeMemory()
+                val heapPct = used * 100L / runtime.maxMemory().coerceAtLeast(1L)
+                val availablePct = memory.availMem * 100L / memory.totalMem.coerceAtLeast(1L)
+                val pressure = memory.lowMemory || availablePct <= 12L || heapPct >= 80L
+                if (pressure) {
+                    if (themeRepository.get().uiState.first().liquidGlass) {
+                        themeRepository.get().setLiquidGlass(false)
+                    }
+                    val settings = settingsPreferences.settings.first()
+                    if (settings.fluidBeatSyncEnabled) {
+                        settingsPreferences.setFluidBeatSyncEnabled(false)
+                    }
+                    if (settings.edgeGlowEnabled) {
+                        settingsPreferences.setEdgeGlowEnabled(false)
+                    }
+                }
+            }
         }
         applicationScope.launch(Dispatchers.IO) {
             // NewPipe is optional fallback infrastructure. A broken extractor
@@ -148,6 +175,8 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "YT history sync startup disabled", it) }
             runCatching { onyxSyncManager.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Onyx Hub sync startup disabled", it) }
+            runCatching { nowPlayingPublisher.get().start() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Now Playing relay startup disabled", it) }
         }
         // Storage reconciliation & universal history auto-sync (staggered at +7.5s).
         applicationScope.launch(Dispatchers.IO) {

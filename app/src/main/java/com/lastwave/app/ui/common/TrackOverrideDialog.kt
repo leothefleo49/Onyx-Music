@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,7 +39,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.lastwave.app.data.artwork.ArtworkCandidate
+import com.lastwave.app.data.local.ExplicitHandling
+import com.lastwave.app.data.local.LyricsProvider
 import com.lastwave.app.data.local.TrackOverride
+import com.lastwave.app.ui.player.LyricsSourceDialog
 import com.lastwave.app.ui.settings.TrackOverridesViewModel
 
 /** Per-song escape hatches: this one track can differ from global video,
@@ -55,6 +59,13 @@ fun TrackOverrideDialog(
     var selectedArtwork by remember(track.id, track.preferredArtworkUrl) {
         mutableStateOf(track.preferredArtworkUrl)
     }
+    var lyricsProviderId by remember(track.id, track.lyricsProviderId) {
+        mutableStateOf(track.lyricsProviderId)
+    }
+    var explicitPreference by remember(track.id, track.explicitPreference) {
+        mutableStateOf(track.explicitPreference)
+    }
+    var showLyricsPicker by remember(track.id) { mutableStateOf(false) }
     val candidates by viewModel.artworkCandidates.collectAsStateWithLifecycle()
 
     LaunchedEffect(track.id, track.title, track.artist) {
@@ -181,6 +192,55 @@ fun TrackOverrideDialog(
                         modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
                     )
                 }
+                Text(
+                    "Explicit handling",
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                Text(
+                    "This song only. Default follows the global setting; a clean version is found automatically.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+                val handlingOptions = listOf<Pair<String, ExplicitHandling?>>("Default" to null) +
+                    ExplicitHandling.entries.map { it.title to it }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(handlingOptions) { option ->
+                        val selected = explicitPreference == option.second
+                        Surface(
+                            onClick = { explicitPreference = option.second },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                        ) {
+                            Text(
+                                option.first,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+                val pickedLyricsProvider = lyricsProviderId
+                    ?.let(LyricsProvider::fromId)
+                    ?.takeIf { it != LyricsProvider.AUTO }
+                    ?: LyricsProvider.AUTO
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Lyrics source", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            pickedLyricsProvider.title,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { showLyricsPicker = true }) { Text("Change") }
+                }
                 row("Disable video", "No synced video for this song", videoDisabled) { videoDisabled = it }
                 row("Disable Canvas", "No looping Canvas artwork", canvasDisabled) { canvasDisabled = it }
                 row("Reduce motion", "Static backgrounds and no beat sync", animationsDisabled) { animationsDisabled = it }
@@ -194,6 +254,8 @@ fun TrackOverrideDialog(
                         canvasDisabled = canvasDisabled,
                         animationsDisabled = animationsDisabled,
                         preferredArtworkUrl = selectedArtwork,
+                        lyricsProviderId = lyricsProviderId,
+                        explicitPreference = explicitPreference,
                     ),
                 )
                 viewModel.clearArtworkCandidates()
@@ -207,4 +269,20 @@ fun TrackOverrideDialog(
             }) { Text("Cancel") }
         },
     )
+    if (showLyricsPicker) {
+        LyricsSourceDialog(
+            currentSource = null,
+            currentProvider = lyricsProviderId
+                ?.let(LyricsProvider::fromId)
+                ?.takeIf { it != LyricsProvider.AUTO }
+                ?: LyricsProvider.AUTO,
+            onSelectProvider = { provider ->
+                lyricsProviderId = provider.id
+                    .takeIf { provider != LyricsProvider.AUTO }
+                showLyricsPicker = false
+            },
+            onTryAnotherSource = { showLyricsPicker = false },
+            onDismiss = { showLyricsPicker = false },
+        )
+    }
 }

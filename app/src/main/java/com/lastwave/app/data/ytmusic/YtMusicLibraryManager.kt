@@ -188,7 +188,11 @@ class YtMusicLibraryManager @Inject constructor(
         _libraryReady.value = true
     }
 
-    suspend fun refresh() = refreshMutex.withLock {
+    suspend fun refresh(): Unit = InnerTubeMusicApi.withBackgroundSync {
+        refreshInternal()
+    }
+
+    private suspend fun refreshInternal() = refreshMutex.withLock {
         withContext(Dispatchers.IO) {
             if (!auth.connection.value.isConnected) return@withContext
             lastRefreshAtMs.set(System.currentTimeMillis())
@@ -838,4 +842,5 @@ internal fun YouTubeMusicTrack.toGeneratedTrack() = GeneratedTrack(
     album = album,
     artworkUrl = artworkUrl,
     url = "https://music.youtube.com/watch?v=$videoId",
+    isExplicit = isExplicit,
 )

@@ -16,6 +16,7 @@ import com.lastwave.app.data.local.SettingsPreferences
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ln
+import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +61,7 @@ class AudioEffectsEngine @Inject constructor(
     @Volatile private var systemEffectsActive = false
     @Volatile private var loudnessMode: LoudnessMode = LoudnessMode.OFF
     @Volatile private var loudnessPreampDb = 0f
+    @Volatile private var audioBoostPercent = 100
     @Volatile private var replayGainTags: ReplayGainTags? = null
     @Volatile private var loudnessGainDb = 0f
     @Volatile private var spatialContent = false
@@ -89,6 +91,7 @@ class AudioEffectsEngine @Inject constructor(
             loudnessPrefs?.settings?.collect { settings ->
                 loudnessMode = settings.mode
                 loudnessPreampDb = settings.preampDb
+                audioBoostPercent = settings.boostPercent
                 refreshLoudnessGain()
                 requestApply()
             }
@@ -177,9 +180,11 @@ class AudioEffectsEngine @Inject constructor(
         // Dolby/spatial decodes reach this path (multichannel skips the native
         // DSP) mastered around -18 LKFS, far below stereo masters. The makeup
         // is applied always, not only with normalization on.
+        val boostDb = 20f * log10((audioBoostPercent.coerceIn(100, 125) / 100f))
         val outputGainDb = (
             (if (loudnessMode != LoudnessMode.OFF) loudnessGainDb else 0f) +
-                (if (spatialContent) SPATIAL_MAKEUP_GAIN_DB else 0f)
+                (if (spatialContent) SPATIAL_MAKEUP_GAIN_DB else 0f) +
+                boostDb
             ).coerceIn(-LOUDNESS_GAIN_CLAMP_DB, LOUDNESS_GAIN_CLAMP_DB)
         val needsTone = userEqEnabled || studioClarityEnabled || outputGainDb != 0f
         if (needsTone) {

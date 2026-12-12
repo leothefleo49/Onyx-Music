@@ -868,10 +868,10 @@
     <string name="set_discord_title">Discord Rich Presence</string>
     <string name="set_discord_on">Attivo • brano, qualità e copertina compaiono sul profilo Discord</string>
     <string name="set_discord_off">Disattivo • Onyx Music non compare sul profilo Discord</string>
-    <string name="set_tg_sub">Unisciti a @clashprojects su Telegram</string>
+    <string name="set_tg_sub">Report bugs &amp; request features on GitHub</string>
     <string name="set_discord_support">Supporto Discord</string>
-    <string name="set_discord_support_sub">Entra nella community Discord</string>
-    <string name="set_more_apps_sub">Unisciti a @MaterialYouApp su Telegram</string>
+    <string name="set_discord_support_sub">Open an issue on GitHub</string>
+    <string name="set_more_apps_sub">View the latest Onyx Music releases</string>
     <string name="toast_no_browser_tg">Nessun browser o app Telegram compatibile disponibile</string>
     <string name="toast_no_browser">Nessun browser compatibile disponibile</string>
     <string name="toast_no_browser_plain">Nessun browser disponibile</string>

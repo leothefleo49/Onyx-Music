@@ -42,6 +42,7 @@ data class GeneratedTrack(
     val isrc: String? = null,
     val spotifyId: String? = null,
     val previewUrl: String? = null,
+    val isExplicit: Boolean = false,
 ) {
     /**
      * Normalized identity: trimmed, inner whitespace collapsed, lowercased.
@@ -255,6 +256,7 @@ data class StoredTrack(
     val isrc: String? = null,
     val spotifyId: String? = null,
     val previewUrl: String? = null,
+    val isExplicit: Boolean = false,
 )
 
 fun GeneratedTrack.toStored() = StoredTrack(
@@ -271,6 +273,7 @@ fun GeneratedTrack.toStored() = StoredTrack(
     isrc = isrc,
     spotifyId = spotifyId,
     previewUrl = previewUrl,
+    isExplicit = isExplicit,
 )
 
 fun StoredTrack.toGenerated() = GeneratedTrack(
@@ -287,6 +290,7 @@ fun StoredTrack.toGenerated() = GeneratedTrack(
     isrc = isrc,
     spotifyId = spotifyId,
     previewUrl = previewUrl,
+    isExplicit = isExplicit,
 )
 
 fun GeneratedTrack.youtubeVideoIdOrNull(): String? {

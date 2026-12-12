@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -140,6 +141,7 @@ fun HomeScreen(
                             onOpenListeningStats,
                         )
                         HeaderActionIcon(Icons.Filled.Search, "Search", onOpenSearch)
+                        HeaderActionIcon(Icons.Filled.Refresh, "Refresh", viewModel::refresh)
                         HeaderActionIcon(Icons.Filled.Settings, "Settings", onOpenSettings)
                     },
                 )

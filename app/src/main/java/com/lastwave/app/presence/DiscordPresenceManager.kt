@@ -62,6 +62,7 @@ class DiscordPresenceManager @Inject constructor(
     private var lastAttemptMs = 0L
     private var lastKey = ""
     private var lastPushMs = 0L
+    @Volatile private var clearedSinceStart = false
     private val deferredArtwork = DeferredArtworkLookup(
         scope = applicationScope,
         source = "discord",
@@ -130,6 +131,25 @@ class DiscordPresenceManager @Inject constructor(
                 clearQuiet()
                 return
             }
+            // Discord has no "paused" activity state. Omitting timestamps from
+            // a replacement activity leaves the previous elapsed timer running
+            // on the profile, so explicitly clear the card while paused. The
+            // next play/resume republishes it from a fresh timestamp.
+            if (!DiscordPresence.isPlayingForPresence(state)) {
+                deferredArtwork.cancel()
+                if (lastKey.isNotEmpty()) {
+                    clearQuiet()
+                } else if (!clearedSinceStart) {
+                    // A previous process may have left a "Listening" card and
+                    // its elapsed timer on Discord. Clear it once after launch
+                    // even though this process has no lastKey yet.
+                    val active = ensureConnected(now) ?: return
+                    runCatching { active.clearActivity() }
+                        .onFailure { Log.d(TAG, "Discord stale clear ignored", it) }
+                    clearedSinceStart = true
+                }
+                return
+            }
             // The track's own http(s) art is exact; otherwise take whatever
             // the multi-provider pipeline (Apple -> Tidal -> Deezer ->
             // Spotify -> YouTube) has resolved for this title+artist. Either
@@ -175,6 +195,7 @@ class DiscordPresenceManager @Inject constructor(
             }
             lastKey = key
             lastPushMs = now
+            clearedSinceStart = true
             // One line per frame actually handed to Discord: a card that never
             // appears is then diagnosable as "no pushes at all" (observer /
             // heartbeat dead), "pushes but refused" (WARN above), or "pushes
@@ -212,6 +233,7 @@ class DiscordPresenceManager @Inject constructor(
         val active = transport ?: return
         runCatching { active.clearActivity() }
             .onFailure { Log.d(TAG, "Discord presence clear ignored", it) }
+        clearedSinceStart = true
     }
 
     /** Best-effort clear + release. Never throws. */

@@ -473,6 +473,30 @@ class SyncedVideoViewModel @Inject constructor(
         }
     }
 
+    /** Manual YouTube search when every automatic candidate is wrong. */
+    fun searchVideoCandidates(query: String) {
+        val request = videoPickerRequest ?: return
+        val cleaned = query.trim()
+        if (cleaned.isBlank()) return
+        videoSearchJob?.cancel()
+        _videoPickerState.value = VideoPickerUiState.Loading
+        videoSearchJob = viewModelScope.launch {
+            val candidates = runCatching {
+                videoRepository.searchVideoCandidatesByQuery(cleaned)
+            }.getOrElse { error ->
+                if (videoPickerRequest == request) {
+                    _videoPickerState.value = VideoPickerUiState.Error(error.message ?: "Could not search videos")
+                }
+                return@launch
+            }
+            if (videoPickerRequest != request || _videoPickerState.value != VideoPickerUiState.Loading) return@launch
+            _videoPickerState.value = VideoPickerUiState.Results(
+                candidates = candidates,
+                savedVideoId = savedVideoOverride(request.title, request.artist),
+            )
+        }
+    }
+
     fun dismissVideoPicker() {
         videoSearchJob?.cancel()
         videoSearchJob = null

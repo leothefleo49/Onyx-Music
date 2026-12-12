@@ -187,6 +187,7 @@ internal fun MusicPlayer.restorePlaybackSession(): Boolean {
             repeatMode = session.repeatMode,
             speed = session.speed,
             pitch = session.pitch,
+            playlistEnded = session.playlistEnded,
         ).withSubsystemStateFrom(live) }
         // Seed playhead so the very first ticker tick preserves the restored position
         // instead of seeing a key mismatch and wiping positionMs back to 0:00.
@@ -300,6 +301,7 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
             append(snapshot.repeatMode).append('|')
             append(snapshot.speed).append('|')
             append(snapshot.pitch).append('|')
+            append(snapshot.playlistEnded).append('|')
             append(persistedShuffleOrder.hashCode())
         }
         if (!immediate && signature == lastPersistedSignature) return
@@ -318,6 +320,7 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
             pitch = snapshot.pitch,
             durationMs = currentDuration,
             shuffleOrder = persistedShuffleOrder,
+            playlistEnded = snapshot.playlistEnded,
         )
         lastPersistedSignature = signature
         val generation = ++persistenceGeneration

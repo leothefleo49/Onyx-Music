@@ -1494,7 +1494,7 @@ object SettingsSearchIndex {
                 SettingsEntry(
                     id = "about.telegram_support",
                     title = "Report a Bug / Request a Feature",
-                    subtitle = "Submit issues & feedback directly on GitHub (leothefleo49/Onyx-Music)",
+                    subtitle = "Submit issues & feedback on GitHub",
                     keywords = listOf(
                         "bug", "report", "issue", "support", "feedback", "github", "help",
                         "feature request", "onyx"
@@ -1511,7 +1511,7 @@ object SettingsSearchIndex {
                 SettingsEntry(
                     id = "about.more_apps",
                     title = "GitHub Releases & Changelogs",
-                    subtitle = "View all releases at github.com/leothefleo49/Onyx-Music/releases",
+                    subtitle = "View the latest Onyx Music releases",
                     keywords = listOf(
                         "releases", "changelog", "github", "downloads", "apk", "versions"
                     ),
@@ -1552,23 +1552,6 @@ object SettingsSearchIndex {
                     icon = Icons.Filled.CloudDownload,
                     iconContainer = { MaterialTheme.colorScheme.primaryContainer },
                     iconTint = { MaterialTheme.colorScheme.onPrimaryContainer },
-                    parentTab = SettingsTab.ABOUT,
-                    section = "About & Support",
-                    type = EntryType.ACTION,
-                )
-            )
-            add(
-                SettingsEntry(
-                    id = "about.source_code",
-                    title = "Source Code",
-                    subtitle = "View repository at github.com/leothefleo49/Onyx-Music",
-                    keywords = listOf(
-                        "source code", "github", "open source", "repository", "gpl", "license",
-                        "contribute", "git", "onyx"
-                    ),
-                    icon = Icons.Filled.Code,
-                    iconContainer = { MaterialTheme.colorScheme.secondaryContainer },
-                    iconTint = { MaterialTheme.colorScheme.onSecondaryContainer },
                     parentTab = SettingsTab.ABOUT,
                     section = "About & Support",
                     type = EntryType.ACTION,

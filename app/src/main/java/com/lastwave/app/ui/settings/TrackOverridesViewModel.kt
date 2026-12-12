@@ -136,6 +136,11 @@ class TrackOverridesViewModel @Inject constructor(
             if (override.canvasDisabled) add("canvas off")
             if (override.animationsDisabled) add("reduced motion")
             if (!override.preferredArtworkUrl.isNullOrBlank()) add("custom cover")
+            override.lyricsProviderId
+                ?.let { com.lastwave.app.data.local.LyricsProvider.fromId(it) }
+                ?.takeIf { it != com.lastwave.app.data.local.LyricsProvider.AUTO }
+                ?.let { add("lyrics: ${it.title}") }
+            override.explicitPreference?.let { add("explicit: ${it.title.lowercase()}") }
         }.joinToString(", ").ifBlank { "defaults" }
 
         fun albumSettingLabel(override: AlbumOverride): String = buildList {

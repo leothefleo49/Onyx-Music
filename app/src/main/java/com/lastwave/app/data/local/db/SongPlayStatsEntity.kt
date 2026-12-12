@@ -49,6 +49,10 @@ interface SongPlayStatsDao {
     @Query("SELECT * FROM song_play_stats ORDER BY totalPlayTimeMs DESC LIMIT :limit")
     fun observeTopPlayed(limit: Int): Flow<List<SongPlayStatsEntity>>
 
+    /** Emits whenever any play/skip counter changes; used for live Hub sync. */
+    @Query("SELECT COALESCE(SUM(playCount), 0) FROM song_play_stats")
+    fun observeTotalPlays(): Flow<Long>
+
     @Query("SELECT trackKey FROM song_play_stats")
     suspend fun getAllTrackKeys(): List<String>
 

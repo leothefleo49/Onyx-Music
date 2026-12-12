@@ -3068,6 +3068,11 @@ class InnerTubeMusicApi @Inject constructor(
                 .header("X-YouTube-Client-Name", CLIENT_IDS[clientName] ?: clientName)
                 .header("X-YouTube-Client-Version", clientVersion)
                 .apply {
+                    if (isBackgroundSyncActive) {
+                        header("X-Onyx-Background-Sync", "1")
+                    }
+                }
+                .apply {
                     val (hl, gl) = if (cleanContextRetry) "en" to "US" else getEffectiveHlGl()
                     header("Accept-Language", "$hl-$gl,$hl;q=0.9,en;q=0.8")
                 }
@@ -3349,6 +3354,26 @@ class InnerTubeMusicApi @Inject constructor(
     }
 
     companion object {
+        /**
+         * Playlist reconciliation runs in the background after a sync pull.
+         * Its InnerTube reads must not be mistaken for an abandoned feed that
+         * is hammering YouTube. The network gate allows requests carrying the
+         * header set while this counter is non-zero.
+         */
+        private val backgroundSyncDepth = java.util.concurrent.atomic.AtomicInteger(0)
+
+        internal val isBackgroundSyncActive: Boolean
+            get() = backgroundSyncDepth.get() > 0
+
+        suspend fun <T> withBackgroundSync(block: suspend () -> T): T {
+            backgroundSyncDepth.incrementAndGet()
+            return try {
+                block()
+            } finally {
+                backgroundSyncDepth.decrementAndGet()
+            }
+        }
+
         /** Continuation pages followed for a full artist release grid. */
         const val ARTIST_RELEASE_MAX_PAGES = 10
         /** Whole-word "EP" — a bare substring would also match "Reprise". */

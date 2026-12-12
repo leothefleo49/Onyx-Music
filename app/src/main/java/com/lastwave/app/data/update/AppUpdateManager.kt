@@ -129,6 +129,8 @@ class AppUpdateManager @Inject constructor(
     @Volatile private var pendingOwnershipClaimAfterPermission = false
     @Volatile private var pendingManualInstallAfterPermission = false
     @Volatile private var stagedVersion: String? = null
+    @Volatile private var finalizeStartedVersion: String? =
+        prefs.getString(KEY_FINALIZE_STARTED_VERSION, null)
     @Volatile private var manualSessionAwaitingCallback = false
     @Volatile private var dialogDismissedByUser = false
     @Volatile private var installerHandoffStartedAtMs = 0L
@@ -356,6 +358,26 @@ class AppUpdateManager @Inject constructor(
                 )
             }
             return
+        }
+
+        // Once the user has pressed Finalize for a version, Android owns that
+        // install. Showing the same Finalize button again a second later is
+        // what made the update flow look like it restarted itself.
+        val finalizedVersion = finalizeStartedVersion
+            ?: prefs.getString(KEY_FINALIZE_STARTED_VERSION, null)
+        if (!finalizedVersion.isNullOrBlank()) {
+            if (!isNewerVersion(finalizedVersion, getCurrentVersion())) {
+                clearFinalizeStarted()
+            } else {
+                _updateInfo.update {
+                    it.copy(
+                        showDialog = false,
+                        isStagedReady = true,
+                        installMessage = "Android is installing v$finalizedVersion…",
+                    )
+                }
+                return
+            }
         }
 
         // A verified update APK was pre-downloaded silently in the background. Show ONLY Onyx's
@@ -725,7 +747,22 @@ class AppUpdateManager @Inject constructor(
 
     fun showDialog() {
         dialogDismissedByUser = false
+        // Opening the update UI is the explicit retry path if a previous
+        // Android installer attempt was backed out of.
+        clearFinalizeStarted()
         _updateInfo.update { it.copy(showDialog = true) }
+    }
+
+    private fun markFinalizeStarted(version: String) {
+        val clean = version.removePrefix("v").removePrefix("V").trim()
+        if (clean.isBlank()) return
+        finalizeStartedVersion = clean
+        prefs.edit().putString(KEY_FINALIZE_STARTED_VERSION, clean).apply()
+    }
+
+    private fun clearFinalizeStarted() {
+        finalizeStartedVersion = null
+        prefs.edit().remove(KEY_FINALIZE_STARTED_VERSION).apply()
     }
 
     fun hideDialog() {
@@ -823,6 +860,7 @@ class AppUpdateManager @Inject constructor(
     fun launchPendingConfirmation(hostContext: Context): Boolean {
         val pending = pendingConfirmationIntent ?: return false
         val target = (hostContext as? Activity) ?: AppVisibility.resumedActivity
+        markFinalizeStarted(_updateInfo.value.latestVersion)
         beginInstallerHandoff("Confirm the update in Android's installer…")
         return runCatching {
             if (target != null && !target.isFinishing) {
@@ -864,6 +902,7 @@ class AppUpdateManager @Inject constructor(
         }
         deferredCommitWatcher?.cancel()
         val targetVer = stagedVersion ?: current.latestVersion
+        markFinalizeStarted(targetVer)
         // Flip the UI before the coroutine starts: preparing the session can
         // take several seconds on Samsung, and that was the window where the
         // dialog stayed tappable and looked like nothing had happened.
@@ -925,6 +964,7 @@ class AppUpdateManager @Inject constructor(
         if (_updateInfo.value.isInstalling) return
 
         val targetVersion = info.latestVersion.ifBlank { "latest" }
+        if (!silentBackground) markFinalizeStarted(targetVersion)
         val existingStaged = stagedApkFile(targetVersion)
             .takeIf { it.isFile && it.length() > MIN_APK_BYTES && verifyApkAndSignature(it) }
         if (existingStaged != null) {
@@ -1551,6 +1591,7 @@ class AppUpdateManager @Inject constructor(
         internal const val KEY_JUST_AUTO_UPDATED_TO = "just_auto_updated_to"
         internal const val KEY_LAST_NOTIFIED_VERSION = "last_notified_version"
         internal const val KEY_PROMPTED_ON_OPEN_VERSION = "prompted_on_open_version"
+        internal const val KEY_FINALIZE_STARTED_VERSION = "finalize_started_version"
         internal const val UPDATES_DIR_NAME = "updates"
         internal const val STAGED_APK_PREFIX = "onyx_staged_update_"
         internal const val UPDATE_CHANNEL_ID = "onyx_updates_v1"

@@ -199,6 +199,6 @@ class LastWaveLyricsApi @Inject constructor(
     }
 
     companion object {
-        private const val USER_AGENT = "LastWave-Android/1.0"
+        private const val USER_AGENT = "OnyxMusic-Android/1.0"
     }
 }

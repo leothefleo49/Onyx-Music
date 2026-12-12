@@ -476,6 +476,7 @@ fun SettingsScreen(
     var showAutoEq by remember { mutableStateOf(false) }
     var showSeekbarStyleDialog by remember { mutableStateOf(false) }
     var showPreviousNavDialog by remember { mutableStateOf(false) }
+    var showExplicitHandlingDialog by remember { mutableStateOf(false) }
     var showAmbienceDialog by remember { mutableStateOf(false) }
     var showLyricsProviderDialog by remember { mutableStateOf(false) }
     var showLyricsSettingsSheet by remember { mutableStateOf(false) }
@@ -1192,6 +1193,24 @@ fun SettingsScreen(
                                             },
                                             checked = misc.autoplaySimilarEnabled,
                                             onCheckedChange = viewModel::setAutoplaySimilarEnabled,
+                                            position = position,
+                                        )
+                                    }
+                                    add { position ->
+                                        SettingsActionCard(
+                                            icon = Icons.Filled.Block,
+                                            iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            title = "Explicit music",
+                                            subtitle = when (misc.explicitHandling) {
+                                                com.lastwave.app.data.local.ExplicitHandling.PLAY_EXPLICIT ->
+                                                    "Play explicit; clean only when a song has its own clean pick"
+                                                com.lastwave.app.data.local.ExplicitHandling.PREFER_CLEAN ->
+                                                    "Prefer the clean version when one is found, otherwise explicit"
+                                                com.lastwave.app.data.local.ExplicitHandling.CLEAN_ONLY ->
+                                                    "Only clean versions; hold explicit songs that have none"
+                                            },
+                                            onClick = { showExplicitHandlingDialog = true },
                                             position = position,
                                         )
                                     }
@@ -2735,7 +2754,9 @@ fun SettingsScreen(
 
                     SettingsTab.DEVELOPER -> {
                         item {
-                            DeveloperOptionsContent()
+                            DeveloperOptionsContent(
+                                onOpenPlaylistDiagnostics = viewModel::openDiagnosticSheet,
+                            )
                         }
                     }
 
@@ -2795,7 +2816,7 @@ fun SettingsScreen(
                                 iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 title = "Report a Bug / Request a Feature",
-                                subtitle = "Submit issues & feedback directly on GitHub (leothefleo49/Onyx-Music)",
+                                subtitle = "Submit issues & feedback on GitHub",
                                 onClick = {
                                     val issueIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/leothefleo49/Onyx-Music/issues/new"))
                                     if (!startActivitySafely(context, issueIntent)) {
@@ -2810,7 +2831,7 @@ fun SettingsScreen(
                                 iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
                                 title = "GitHub Releases & Changelogs",
-                                subtitle = "View all releases at github.com/leothefleo49/Onyx-Music/releases",
+                                subtitle = "View the latest Onyx Music releases",
                                 onClick = {
                                     val releasesIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/leothefleo49/Onyx-Music/releases"))
                                     if (!startActivitySafely(context, releasesIntent)) {
@@ -3009,23 +3030,6 @@ fun SettingsScreen(
                                 position = position,
                             )
                         }
-                        add { position ->
-                            SettingsActionCard(
-                                icon = Icons.Filled.Code,
-                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                title = stringResource(R.string.settings_source_code),
-                                subtitle = "github.com/leothefleo49/Onyx-Music",
-                                onClick = {
-                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/leothefleo49/Onyx-Music"))
-                                    if (!startActivitySafely(context, intent)) {
-                                        viewModel.showToast(context.getString(R.string.toast_no_browser_plain))
-                                    }
-                                },
-                                position = position,
-                                isHighlighted = (highlightedSettingId == "about.source_code" || highlightedSettingId == "about.desktop_app"),
-                            )
-                        }
                     }
 
                     SettingsGroup(rowCount = updateAboutRows.size) { index, position ->
@@ -3039,7 +3043,7 @@ fun SettingsScreen(
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(
-                                        "By default Onyx Music auto-updates from leothefleo49/Onyx-Music. Enter any GitHub repo (owner/repo or URL) signed with the same key to switch feeds, or leave blank to reset.",
+                                        "Onyx Music auto-updates from its signed GitHub release feed. Enter a different repo (owner/repo or URL) only if you run your own signed builds, or leave blank to reset.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -3048,7 +3052,7 @@ fun SettingsScreen(
                                         onValueChange = { customFeedDraft = it },
                                         singleLine = true,
                                         label = { Text("owner/repo or GitHub Releases API URL") },
-                                        placeholder = { Text("leothefleo49/Onyx-Music") },
+                                        placeholder = { Text("owner/repo") },
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                 }
@@ -3724,6 +3728,49 @@ fun SettingsScreen(
                 showPreviousNavDialog = false
             },
             onDismiss = { showPreviousNavDialog = false },
+        )
+    }
+
+    // -- Explicit music: global default; per-song prefs still win --
+    if (showExplicitHandlingDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showExplicitHandlingDialog = false },
+            title = { Text("Explicit music") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    com.lastwave.app.data.local.ExplicitHandling.entries.forEach { handling ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.setExplicitHandling(handling)
+                                    showExplicitHandlingDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = misc.explicitHandling == handling,
+                                onClick = {
+                                    viewModel.setExplicitHandling(handling)
+                                    showExplicitHandlingDialog = false
+                                },
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(handling.title, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    handling.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExplicitHandlingDialog = false }) { Text("Done") }
+            },
         )
     }
 

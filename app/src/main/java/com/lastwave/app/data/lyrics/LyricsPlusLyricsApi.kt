@@ -267,7 +267,7 @@ class LyricsPlusLyricsApi @Inject constructor(
     }
 
     companion object {
-        private const val USER_AGENT = "LastWave-Android/1.0 (https://github.com/clash-projects/lastwave)"
+        private const val USER_AGENT = "OnyxMusic-Android/1.0"
         private const val MIRROR_ERROR_BACKOFF_MS = 10 * 60_000L
         private const val MIRROR_TLS_BACKOFF_MS = 60 * 60_000L
 

@@ -21,4 +21,5 @@ internal fun PlayableTrack.toGeneratedTrack() = GeneratedTrack(
         LocalAudioFormats.importedPathOrNull(playbackUrl)
             ?: "https://music.youtube.com/watch?v=$videoId"
     },
+    isExplicit = isExplicit,
 )

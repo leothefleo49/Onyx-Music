@@ -181,6 +181,7 @@ class MusicPlayer @Inject constructor(
     internal val offlineLicense: com.lastwave.app.data.plugin.ModuleOfflineLicense,
     private val segBridge: SegmentedDashBridge,
     internal val settingsPreferences: SettingsPreferences,
+    private val trackOverridesRepository: com.lastwave.app.data.local.TrackOverridesRepository,
     internal val equalizerPreferences: EqualizerPreferences,
     private val discoverRepository: DiscoverRepository,
     private val playlistRepository: PlaylistRepository,
@@ -686,6 +687,8 @@ class MusicPlayer @Inject constructor(
     private var appVolumePersistJob: Job? = null
     private var retryMediaId: String? = null
     internal val losslessBypassMediaIds = ConcurrentHashMap.newKeySet<String>()
+    /** Per-song explicit/clean and presentation overrides, read on the main thread. */
+    private val trackOverrides = ConcurrentHashMap<String, com.lastwave.app.data.local.TrackOverride>()
     // Written by the settings collector, read on the main thread.
     @Volatile
     internal var bitPerfectEnabled = false
@@ -874,6 +877,10 @@ class MusicPlayer @Inject constructor(
      *  headphone/car resume continues the same song instead of its successor. */
     @Volatile private var lastPausedMediaId: String? = null
     @Volatile private var lastPausedPositionMs = 0L
+    /** External Play can make ExoPlayer emit a transient ENDED while A2DP wakes. */
+    @Volatile private var resumeGraceUntilMs = 0L
+    @Volatile private var resumeGracePositionMs = 0L
+    @Volatile private var resumeGraceMediaId: String? = null
     /** Set when the active network changed (e.g. Cellular in car -> Home Wi-Fi) while playback was paused. */
     @Volatile private var networkChangedWhilePaused = false
     /** Tracks frozen STATE_BUFFERING / isLoading stalls where neither playhead nor buffer advances. */
@@ -3067,6 +3074,12 @@ class MusicPlayer @Inject constructor(
         }
 
         applicationScope.launch {
+            trackOverridesRepository.overrides.collect { overrides ->
+                trackOverrides.clear()
+                trackOverrides.putAll(overrides)
+            }
+        }
+        applicationScope.launch {
             settingsPreferences.settings.collect { settings ->
                 val previousPlaybackSettings = latestPlaybackSettings
                 latestPlaybackSettings = settings
@@ -3588,6 +3601,7 @@ class MusicPlayer @Inject constructor(
                 durationMs = selectedTrack.durationMs ?: findKnownDuration(selectedTrack) ?: 0L,
                 shuffleEnabled = startShuffled,
                 repeatMode = live.repeatMode,
+                playlistEnded = false,
             ).withSubsystemStateFrom(live) }
             durationOwnerMediaId = selectedTrack.mediaIdKey()
             persistPlaybackSession()
@@ -4075,6 +4089,21 @@ class MusicPlayer @Inject constructor(
     }
 
     fun resume(fromExternalController: Boolean = false) = onMain {
+        if (_state.value.playlistEnded) {
+            _state.update { it.copy(playlistEnded = false) }
+        }
+        // A Bluetooth/car resume can surface a transient ENDED while the
+        // AudioTrack is re-anchored. Hold the same song through the wake-up
+        // instead of auto-advancing to the next track.
+        resumeGraceUntilMs = SystemClock.elapsedRealtime() + 4_000L
+        resumeGracePositionMs = _state.value.positionMs.coerceAtLeast(0L)
+        resumeGraceMediaId = runCatching {
+            if (playerDelegate.isInitialized()) {
+                player.currentMediaItem?.mediaId ?: _state.value.current?.videoId
+            } else {
+                _state.value.current?.videoId
+            }
+        }.getOrNull()
         outputRouteMonitor.refresh()
         val currentOutput = outputRouteMonitor.activeOutput.value
         val onBluetoothOutput = currentOutput.routeKind == AudioRouteKind.BLUETOOTH
@@ -4221,7 +4250,10 @@ class MusicPlayer @Inject constructor(
             )
             return@onMain
         }
-        val shouldReanchorSink = shouldReanchorAudioTrackOnResume(
+        // Local files are already decoded from disk; a same-position seek only
+        // adds an audible gap. Route changes still go through the output
+        // monitor/audio sink, so keep the fast path for downloaded songs.
+        val shouldReanchorSink = !isLocalTrack && shouldReanchorAudioTrackOnResume(
             routeChangedWhilePaused = routeChangedWhilePaused,
             fromExternalController = fromExternalController,
             onBluetoothOutput = onBluetoothOutput,
@@ -6652,6 +6684,37 @@ class MusicPlayer @Inject constructor(
      * YouTube. No YouTube-only shortcut lives on this path.
      */
     @MainThread
+    /**
+     * End of queue with autoplay off: stop on the first song of the order the
+     * user actually played, paused. The existing code left the player parked
+     * on the last song, so reopening the app looked like a finished queue but
+     * pressing Play restarted from the end (or silently reshuffled).
+     */
+    private fun parkQueueAtStartAfterPlaylistEnd() {
+        val stateFirst = _state.value.queue.firstOrNull()
+        val firstIndex = if (player.mediaItemCount > 0) 0 else if (stateFirst != null) 0 else C.INDEX_UNSET
+        val firstTrack = firstIndex.takeIf { it != C.INDEX_UNSET }?.let { index ->
+            if (player.mediaItemCount > 0) player.getMediaItemAt(index).toPlayableTrack() else stateFirst
+        }
+        runCatching { player.pause() }
+        if (firstIndex != C.INDEX_UNSET && player.mediaItemCount > 0) {
+            runCatching { player.seekTo(firstIndex, 0L) }
+        }
+        resetPlayhead(0L, firstTrack?.playheadKey() ?: _state.value.current?.playheadKey())
+        _state.update {
+            it.copy(
+                current = firstTrack ?: it.current,
+                currentIndex = firstIndex.takeIf { index -> index != C.INDEX_UNSET } ?: it.currentIndex,
+                positionMs = 0L,
+                isPlaying = false,
+                isBuffering = false,
+                playlistEnded = true,
+                error = null,
+            )
+        }
+        persistPlaybackSession(immediate = true)
+    }
+
     private fun handleNaturalTrackEnd() {
         if (isCasting) return
         if (!playerDelegate.isInitialized()) return
@@ -6670,6 +6733,35 @@ class MusicPlayer @Inject constructor(
         // never auto-advance or skip past it.
         if (currentUriScheme == "lastwave") return
         if (mediaId != null && resolvingMediaIds.containsKey(mediaId)) return
+        // Tesla/Bluetooth Play -> A2DP wake can report ENDED for a fraction of
+        // a second while the sink re-opens. Never treat that as "song over":
+        // rewind to the position the user resumed from and keep playing.
+        val graceNow = SystemClock.elapsedRealtime()
+        if (mediaId != null &&
+            mediaId == resumeGraceMediaId &&
+            graceNow < resumeGraceUntilMs
+        ) {
+            val pos = runCatching { player.currentPosition }.getOrDefault(0L)
+            val playerDur = runCatching { player.duration }.getOrDefault(0L)
+            val atRealEnd = playerDur > 0L && pos >= playerDur - 3_000L
+            if (!atRealEnd) {
+                val target = resumeGracePositionMs.coerceAtLeast(pos)
+                android.util.Log.i(
+                    "MusicPlayer",
+                    "Ignoring transient ENDED during external resume for '$mediaId' at ${pos}ms; holding ${target}ms",
+                )
+                lastSeekTargetMs = target
+                lastSeekAtElapsedMs = graceNow
+                runCatching {
+                    player.seekTo(currentIndex, target)
+                    player.prepare()
+                    player.play()
+                }
+                resetPlayhead(target, mediaId)
+                resetRenderWatchdog()
+                return
+            }
+        }
         // Car/Bluetooth -> phone speaker is not a natural end. Android can
         // deliver STATE_ENDED while the output is disappearing; hold the song
         // until the user (or a new headphone/car route) resumes it.
@@ -6805,9 +6897,11 @@ class MusicPlayer @Inject constructor(
                 _state.update { it.copy(positionMs = 0L, isPlaying = true) }
                 return
             } else if (isRepeatAll && player.mediaItemCount > 0) {
+                // Repeat-all replays the order the user already chose. The old
+                // path reshuffled on every wrap, which looked like the playlist
+                // randomly restarted in a different order.
                 nextIndex = if (player.shuffleModeEnabled) {
-                    (timeline.getFirstWindowIndex(true).takeIf { it != C.INDEX_UNSET } ?: 0)
-                        .also { if (player.mediaItemCount > 2) reshuffleFrom(it) }
+                    timeline.getFirstWindowIndex(true).takeIf { it != C.INDEX_UNSET } ?: 0
                 } else {
                     0
                 }
@@ -6819,8 +6913,7 @@ class MusicPlayer @Inject constructor(
                     startRadioQueue(currentTrack, resumePlaybackImmediately = true)
                     return
                 }
-                _state.update { it.copy(isPlaying = false, isBuffering = false) }
-                persistPlaybackSession()
+                parkQueueAtStartAfterPlaylistEnd()
                 return
             }
         }
@@ -7515,6 +7608,54 @@ class MusicPlayer @Inject constructor(
     private fun cleanTrackArtist(raw: String): String =
         raw.split(Regex("""(?i)\s*(,|&|feat\.|ft\.|/|with)\s*""")).firstOrNull()?.trim() ?: raw.trim()
 
+    /**
+     * Applies the global/per-song explicit preference. Returns null only for
+     * "clean only" when no clean upload has been configured for the song.
+     */
+    internal fun explicitHandlingFor(
+        track: com.lastwave.app.playback.PlayableTrack,
+    ): com.lastwave.app.data.local.ExplicitHandling =
+        trackOverrides[
+            com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+        ]?.explicitPreference ?: latestPlaybackSettings.explicitHandling
+
+    internal fun pinnedCleanVideoIdFor(
+        track: com.lastwave.app.playback.PlayableTrack,
+    ): String? = trackOverrides[
+        com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+    ]?.cleanVideoId?.takeIf { it.isNotBlank() }
+
+    internal fun applyExplicitPreference(
+        track: com.lastwave.app.playback.PlayableTrack,
+    ): com.lastwave.app.playback.PlayableTrack? {
+        if (!track.isExplicit) return track
+        val handling = explicitHandlingFor(track)
+        if (handling == com.lastwave.app.data.local.ExplicitHandling.PLAY_EXPLICIT) return track
+        val cleanId = pinnedCleanVideoIdFor(track)
+        if (cleanId != null) {
+            return track.copy(
+                videoId = cleanId,
+                internalTrackId = cleanId,
+                isExplicit = false,
+            )
+        }
+        return if (handling == com.lastwave.app.data.local.ExplicitHandling.CLEAN_ONLY) null else track
+    }
+
+    /**
+     * Punctuation-insensitive comparison for download rows. Curly quotes and
+     * featured-artist suffixes are common between a library row and the row
+     * written by the downloader; they must not hide a local file.
+     */
+    private fun normalizeMatchText(raw: String): String =
+        raw.lowercase()
+            .replace('’', '\'')
+            .replace('‘', '\'')
+            .replace('“', '"')
+            .replace('”', '"')
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+
     private fun sanitizeFilename(title: String): String =
         title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "track" }
 
@@ -7738,10 +7879,62 @@ class MusicPlayer @Inject constructor(
         val downloadFolder = runCatching {
             com.lastwave.app.data.local.sanitizeDownloadFolderName(settingsPreferences.settings.first().downloadFolder)
         }.getOrDefault(com.lastwave.app.data.local.DEFAULT_DOWNLOAD_FOLDER)
-        val downloadDirs = listOf(downloadFolder, com.lastwave.app.data.local.DEFAULT_DOWNLOAD_FOLDER)
+        val downloadDirs = listOf(
+            downloadFolder,
+            com.lastwave.app.data.local.DEFAULT_DOWNLOAD_FOLDER,
+            com.lastwave.app.data.local.LEGACY_DOWNLOAD_FOLDER,
+        )
             .distinct()
             .map { File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), it) }
         val appMusicDir = appContext.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+
+        // 1b. Fast direct lookup in the known organized folders. This is much
+        // cheaper than walking the whole Music tree and catches files whose
+        // Room path is a stale content:// URI or has not been indexed yet.
+        val directExtensions = listOf("opus", "m4a", "flac", "mp3", "ogg", "webm", "wav")
+        val directBases = listOf(
+            "$artist - $title",
+            "$cleanArtist - $cleanTitle",
+            "$artist - $cleanTitle",
+            title,
+            cleanTitle,
+        ).map(::sanitizeFilename).distinct()
+        val expectedDurationMs = track.durationMs ?: 0L
+        for (dir in downloadDirs) {
+            for (base in directBases) {
+                for (extension in directExtensions) {
+                    val name = "$base.$extension"
+                    for (file in listOf(File(File(dir, "track"), name), File(dir, name))) {
+                        if (!file.isFile) continue
+                        val measuredMs = localAudioDurationMs(file.absolutePath)
+                        if (expectedDurationMs > 5_000L && measuredMs > 0L &&
+                            expectedDurationMs - measuredMs > 2_500L
+                        ) {
+                            android.util.Log.w(
+                                "MusicPlayer",
+                                "Skipping short direct download '${file.name}': " +
+                                    "$measuredMs of $expectedDurationMs ms",
+                            )
+                            continue
+                        }
+                        val resolved = checkAndBuildLocalStream(
+                            targetUrl = file.absolutePath,
+                            displayTitle = title,
+                            displayArtist = artist,
+                            fallbackMime = track.playbackMimeType,
+                            knownDurationMs = measuredMs.takeIf { it > 0L } ?: expectedDurationMs,
+                        )
+                        if (resolved != null) {
+                            android.util.Log.i(
+                                "MusicPlayer",
+                                "[LOCAL DOWNLOAD] using ${file.absolutePath}",
+                            )
+                            return resolved
+                        }
+                    }
+                }
+            }
+        }
 
         // 2. Query Room database with multiple fallbacks
         val dao = runCatching { downloadedTrackDao.get() }.getOrNull()
@@ -7754,15 +7947,23 @@ class MusicPlayer @Inject constructor(
                     ?: dao.findByTitleAndArtist(title, artist)
                     ?: (if (cleanKey != key) dao.findByTrackKey(cleanKey) else null)
                     ?: (if (cleanTitle != title || cleanArtist != artist) dao.findByTitleAndArtist(cleanTitle, cleanArtist) else null)
-                    ?: (if (!deepScan) null else dao.getAllList().firstOrNull { entity ->
+                    // A metadata mismatch must not turn a downloaded song into
+                    // a stream. The Room list only contains download rows, so
+                    // always try the fuzzy scan off-main; only the filesystem
+                    // walk below stays gated by deepScan.
+                    ?: dao.getAllList().firstOrNull { entity ->
                         val eTitle = entity.title.trim()
                         val eArtist = entity.artist.trim()
-                        eTitle.equals(title, ignoreCase = true) && eArtist.equals(artist, ignoreCase = true) ||
-                            cleanTrackTitle(eTitle).equals(cleanTitle, ignoreCase = true) &&
-                            (cleanTrackArtist(eArtist).equals(cleanArtist, ignoreCase = true) ||
-                             eArtist.contains(cleanArtist, ignoreCase = true) ||
-                             cleanArtist.contains(eArtist, ignoreCase = true))
-                    })
+                        val titleMatches = eTitle.equals(title, ignoreCase = true) ||
+                            normalizeMatchText(cleanTrackTitle(eTitle)) == normalizeMatchText(cleanTitle) ||
+                            normalizeMatchText(eTitle) == normalizeMatchText(title)
+                        val artistMatches = eArtist.equals(artist, ignoreCase = true) ||
+                            normalizeMatchText(cleanTrackArtist(eArtist)) ==
+                            normalizeMatchText(cleanArtist) ||
+                            eArtist.contains(cleanArtist, ignoreCase = true) ||
+                            cleanArtist.contains(eArtist, ignoreCase = true)
+                        titleMatches && artistMatches
+                    }
             }.getOrNull()
         }
 
@@ -8059,6 +8260,22 @@ class MusicPlayer @Inject constructor(
         miscSnapshot: MiscSettings,
         requestedQuality: Int,
     ): ResolvedStream = coroutineScope {
+        // A downloaded copy always wins, even when the track also carries a
+        // remote playbackUrl (provider/module tracks). Checking the URL first
+        // used to hand a stale remote stream to ExoPlayer before the download
+        // was consulted, so a downloaded song could still start over the
+        // network and stall when Wi-Fi dropped.
+        if (allowLocalDownloads) {
+            resolveLocalDownloadedAudioStream(track, deepScan = false)?.let { local ->
+                if (claimPlayback) {
+                    PlaybackStartupLog.sourceSelected(
+                        "local-download",
+                        "key=${local.cacheKey.substringBefore(':')}",
+                    )
+                }
+                return@coroutineScope local
+            }
+        }
         // Audius and similar providers hand the player a complete remote
         // audio file. Play it directly instead of trying to rematch it to
         // YouTube (which has no identity for this track).
@@ -8080,9 +8297,6 @@ class MusicPlayer @Inject constructor(
                 durationMs = track.durationMs,
                 expiresAtEpochMs = System.currentTimeMillis() + 2 * 60 * 60 * 1000L,
             )
-        }
-        if (allowLocalDownloads) {
-            resolveLocalDownloadedAudioStream(track, deepScan = false)?.let { return@coroutineScope it }
         }
         val wantProvider = allowLossless && miscSnapshot.preferLosslessStreaming &&
             requestedQuality != LosslessMusicApi.QUALITY_YOUTUBE &&
@@ -9778,7 +9992,16 @@ class MusicPlayer @Inject constructor(
                 if (i == currentIdx) continue
                 val item = live.getMediaItemAt(i)
                 val uri = item.localConfiguration?.uri ?: continue
-                if (uri.scheme != "lastwave" && !item.mediaId.startsWith("local:")) {
+                val cacheKey = item.localConfiguration?.customCacheKey
+                val isLocalOrOffline = cacheKey?.startsWith("local:") == true ||
+                    cacheKey?.startsWith("offline:") == true ||
+                    uri.scheme == "file" || uri.scheme == "content" ||
+                    item.mediaId.startsWith("local:")
+                // Network changes must never invalidate a local file or an
+                // offline module stream. Replacing those with placeholders was
+                // causing the next downloaded track to re-resolve (and
+                // potentially re-stream) right when Wi-Fi was turned off.
+                if (!isLocalOrOffline && uri.scheme != "lastwave") {
                     val trk = item.toPlayableTrack()
                     consumePendingQuality(item.mediaId)
                     trk.videoId?.let(::consumePendingQuality)
@@ -11874,6 +12097,7 @@ class MusicPlayer @Inject constructor(
             samplingRateKHz = previous.samplingRateKHz.takeIf { hasExplicitPrevious } ?: streamForCurrent?.samplingRateKHz,
             sleepTimerRemainingMs = sleepTimerDeadlineMs?.minus(SystemClock.elapsedRealtime())?.coerceAtLeast(0),
             error = if (isPlayingState) null else previous.error,
+            playlistEnded = previous.playlistEnded,
         )
         // automix telemetry is written from another thread, take it from the
         // current value instead of `previous` so we don't write back a stale one
@@ -12339,6 +12563,7 @@ internal fun PlayableTrack.toMediaItem(resolved: MusicPlayer.ResolvedStream? = n
                         isrc?.takeIf { it.isNotBlank() }?.let { putString("isrc", it) }
                         spotifyId?.takeIf { it.isNotBlank() }?.let { putString("spotifyId", it) }
                         previewUrl?.takeIf { it.isNotBlank() }?.let { putString("previewUrl", it) }
+                        putBoolean("isExplicit", isExplicit)
                     }
                 )
                 .build(),
@@ -12434,6 +12659,7 @@ internal fun MediaItem.toPlayableTrack(): PlayableTrack {
         isrc = mediaMetadata.extras?.getString("isrc"),
         spotifyId = mediaMetadata.extras?.getString("spotifyId"),
         previewUrl = mediaMetadata.extras?.getString("previewUrl"),
+        isExplicit = mediaMetadata.extras?.getBoolean("isExplicit") == true,
     )
 }
 
@@ -12452,6 +12678,7 @@ fun GeneratedTrack.toPlayableTrack(): PlayableTrack {
             isrc = isrc,
             spotifyId = spotifyId,
             previewUrl = previewUrl,
+            isExplicit = isExplicit,
         )
     }
     val videoId = youtubeVideoIdOrNull()
@@ -12466,6 +12693,7 @@ fun GeneratedTrack.toPlayableTrack(): PlayableTrack {
         isrc = isrc,
         spotifyId = spotifyId,
         previewUrl = previewUrl,
+        isExplicit = isExplicit,
     )
 }
 
@@ -12477,6 +12705,7 @@ fun YouTubeMusicTrack.toPlayableTrack(): PlayableTrack =
         artworkUrl = artworkUrl,
         videoId = videoId.takeIf(String::isNotBlank),
         durationMs = durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+        isExplicit = isExplicit,
     )
 
 internal fun PlayableTrack.queueKey(): String =

@@ -98,7 +98,14 @@ object Diagnostics {
         if (watchdog != null) return
         val started = AnrWatchdog { stalledMillis, mainStack ->
             runCatching {
-                AppLog.e(TAG, "Main thread stalled for ${stalledMillis}ms")
+                AppLog.e(
+                    TAG,
+                    buildString {
+                        appendLine("Main thread stalled for ${stalledMillis}ms")
+                        appendLine("--- main thread stack ---")
+                        mainStack.forEach { appendLine("  at $it") }
+                    },
+                )
                 FlightRecorder.recordError("AnrWatchdog", "Main thread stalled for ${stalledMillis}ms")
                 CrashRecorder.record(
                     type = CrashType.ANR,

@@ -608,6 +608,15 @@ fun PlayerHost(
             }
         }
     }
+    LaunchedEffect(playbackState.playlistEnded, playbackState.current?.videoId, playbackState.current?.title) {
+        if (playbackState.playlistEnded && !playbackState.isPlaying) {
+            android.widget.Toast.makeText(
+                context.applicationContext,
+                "Playlist ended · press play to start again",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
     LaunchedEffect(viewModel) {
         viewModel.snackbarEvent.collect { msg ->
             snackbarHostState.showSnackbar(

@@ -850,6 +850,11 @@ class SettingsViewModel @Inject constructor(
         settingsPreferences.setAutoplaySimilarEnabled(enabled)
     }
 
+    fun setExplicitHandling(handling: com.lastwave.app.data.local.ExplicitHandling) =
+        launchSettingsAction("update explicit handling") {
+            settingsPreferences.setExplicitHandling(handling)
+        }
+
     fun setPreviousNavigationMode(mode: com.lastwave.app.data.local.PreviousNavigationMode) =
         launchSettingsAction("update previous navigation") {
             settingsPreferences.setPreviousNavigationMode(mode)
@@ -1623,8 +1628,9 @@ class SettingsViewModel @Inject constructor(
             )
         }
         // Scan on open so the Auto Fix plan is ready instead of hiding behind
-        // a separate step the user had to find.
-        if (_diagnosticState.value.report == null) runDiagnosticScan()
+        // a separate step the user had to find. Never start a second scan over
+        // one that kept running after the sheet was dismissed.
+        if (_diagnosticState.value.report == null && diagnosticJob?.isActive != true) runDiagnosticScan()
     }
 
     fun dismissDiagnosticSheet() {
@@ -1654,6 +1660,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun runDiagnosticScan() {
+        diagnosticJob?.cancel()
         diagnosticJob = viewModelScope.launch {
             _diagnosticState.update {
                 it.copy(isBusy = true, progressMessage = "Starting multi-service scan…", statusMessage = null, errorMessage = null)

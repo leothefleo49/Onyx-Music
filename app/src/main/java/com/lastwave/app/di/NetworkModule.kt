@@ -52,11 +52,13 @@ object NetworkModule {
             }
         }
 
-        // Generous concurrency so parallel playlist pages, stream resolution, and
-        // metadata enrichment never queue behind one another on a 24-slot bottleneck.
+        // Playback stability beats raw metadata throughput. The old 64/16
+        // dispatcher let feed, artwork, lyrics and recommendation calls stampede
+        // the CPU/GC while a song was starting. Stream bytes use a separate
+        // client, so this cap only affects API/metadata work.
         val dispatcher = Dispatcher().apply {
-            maxRequests = 64
-            maxRequestsPerHost = 16
+            maxRequests = 16
+            maxRequestsPerHost = 4
         }
 
         val cacheDir = File(context.cacheDir, "lfm_http_cache")
@@ -126,40 +128,93 @@ object NetworkModule {
      * Priority is inferred from the host. Playback requests are not delayed.
      */
     private class TrafficPriorityInterceptor : Interceptor {
+        // All metadata/API work shares a small global lane. Audio stream hosts
+        // bypass it so playback never queues behind search, feeds, artwork or
+        // lyrics. Four at a time keeps the phone responsive on a bad network.
+        private val metadataSlots = java.util.concurrent.Semaphore(4, true)
+        @Volatile private var lastVisibleAt = SystemClock.elapsedRealtime()
+
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
-            val started = SystemClock.elapsedRealtime()
+            val host = request.url.host
+            val isAudioStream = host.contains("googlevideo", ignoreCase = true) ||
+                host.contains("audio-ssl.itunes.apple.com", ignoreCase = true)
+            val isMetadata = !isAudioStream
+            // Background playlist reconciliation marks its own InnerTube calls.
+            // Those are paced by the sync manager, so let them through while
+            // still blocking abandoned feed/search requests from the UI.
+            val backgroundSync = request.header("X-Onyx-Background-Sync") != null
+            if (com.lastwave.app.util.AppVisibility.isVisible) {
+                lastVisibleAt = SystemClock.elapsedRealtime()
+            } else if (isMetadata &&
+                !backgroundSync &&
+                SystemClock.elapsedRealtime() - lastVisibleAt > 3_000L &&
+                isHeavyBackgroundMetadata(request)
+            ) {
+                // A search or feed that was left open used to keep hammering
+                // Spotify/Apple/YouTube for minutes after the app went to the
+                // background. Pause that work; stream/player calls stay allowed.
+                throw java.io.IOException("Onyx metadata paused while app is in background")
+            }
+            if (isMetadata) metadataSlots.acquire()
             try {
-                val response = chain.proceed(request)
-                val elapsed = SystemClock.elapsedRealtime() - started
-                val isSuppressedAuthCooldown = response.code == 403 && response.message == "Last.fm auth cooldown"
-                if (!isSuppressedAuthCooldown) {
-                    log(request, elapsed, response.code)
+                val started = SystemClock.elapsedRealtime()
+                try {
+                    val response = chain.proceed(request)
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    val isSuppressedAuthCooldown = response.code == 403 && response.message == "Last.fm auth cooldown"
+                    if (!isSuppressedAuthCooldown) {
+                        log(request, elapsed, response.code)
+                        if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
+                            com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
+                                method = request.method,
+                                host = request.url.host,
+                                path = request.url.encodedPath,
+                                code = response.code,
+                                durationMs = elapsed,
+                            )
+                        }
+                    }
+                    return response
+                } catch (error: Exception) {
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    log(request, elapsed, 0)
                     if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
                         com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
                             method = request.method,
                             host = request.url.host,
                             path = request.url.encodedPath,
-                            code = response.code,
+                            code = null,
                             durationMs = elapsed,
+                            error = "${error.javaClass.simpleName}: ${error.message}",
                         )
                     }
+                    throw error
                 }
-                return response
-            } catch (error: Exception) {
-                val elapsed = SystemClock.elapsedRealtime() - started
-                log(request, elapsed, 0)
-                if (com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) {
-                    com.lastwave.app.diagnostics.FlightRecorder.recordNetwork(
-                        method = request.method,
-                        host = request.url.host,
-                        path = request.url.encodedPath,
-                        code = null,
-                        durationMs = elapsed,
-                        error = "${error.javaClass.simpleName}: ${error.message}",
-                    )
-                }
-                throw error
+            } finally {
+                if (isMetadata) metadataSlots.release()
+            }
+        }
+
+        private fun isHeavyBackgroundMetadata(request: Request): Boolean {
+            val host = request.url.host.lowercase()
+            val path = request.url.encodedPath
+            return when {
+                host == "music.youtube.com" || host == "www.youtube.com" ||
+                    host == "youtubei.googleapis.com" ->
+                    path.startsWith("/youtubei/v1/search") ||
+                        path.startsWith("/youtubei/v1/browse") ||
+                        path.startsWith("/youtubei/v1/get_transcript")
+                host.contains("api-partner.spotify.com") ||
+                    host.contains("itunes.apple.com") ||
+                    host.contains("api.deezer.com") ||
+                    host.contains("amp-api.music.apple.com") ||
+                    host.contains("mzstatic.com") ||
+                    host.contains("lrclib") ||
+                    host.contains("musixmatch") ||
+                    host.contains("genius") ||
+                    host.contains("lyrics") -> true
+                else -> false
             }
         }
 
@@ -181,7 +236,7 @@ object NetworkModule {
                 ?: ""
             Log.i(
                 TAG,
-                "source=$host videoId=$videoId priority=$priority elapsedMs=$elapsedMs status=$status",
+                "method=${request.method} source=$host path=${request.url.encodedPath} videoId=$videoId priority=$priority elapsedMs=$elapsedMs status=$status",
             )
         }
 

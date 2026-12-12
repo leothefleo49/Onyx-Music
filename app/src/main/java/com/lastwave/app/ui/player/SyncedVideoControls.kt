@@ -160,6 +160,7 @@ internal fun VideoCandidatePickerDialog(
 ) {
     val state by viewModel.videoPickerState.collectAsStateWithLifecycle()
     var videoLink by remember(track.title, track.artist) { mutableStateOf("") }
+    var videoQuery by remember(track.title, track.artist) { mutableStateOf("") }
     when (val picker = state) {
         VideoPickerUiState.Hidden -> Unit
         VideoPickerUiState.Loading -> AlertDialog(
@@ -199,6 +200,12 @@ internal fun VideoCandidatePickerDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
+                    VideoSearchInput(
+                        query = videoQuery,
+                        onQueryChange = { videoQuery = it },
+                        onSearch = { viewModel.searchVideoCandidates(videoQuery) },
+                    )
+                    Spacer(Modifier.height(6.dp))
                     VideoLinkInput(
                         videoLink = videoLink,
                         onVideoLinkChange = { videoLink = it },
@@ -207,7 +214,7 @@ internal fun VideoCandidatePickerDialog(
                     Spacer(Modifier.height(4.dp))
                     if (picker.candidates.isEmpty()) {
                         Text(
-                            "No likely matches found. Paste the exact YouTube link above.",
+                            "No likely matches. Search YouTube above with a different title, or paste the exact link.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     } else {
@@ -281,6 +288,29 @@ internal fun VideoLinkInput(
             enabled = pastedVideoId != null,
             modifier = Modifier.align(Alignment.End),
         ) { Text("Use this link") }
+    }
+}
+
+@Composable
+internal fun VideoSearchInput(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text("Search YouTube") },
+            placeholder = { Text("Title, artist, uploader…") },
+        )
+        TextButton(
+            onClick = onSearch,
+            enabled = query.isNotBlank(),
+            modifier = Modifier.align(Alignment.End),
+        ) { Text("Search") }
     }
 }
 

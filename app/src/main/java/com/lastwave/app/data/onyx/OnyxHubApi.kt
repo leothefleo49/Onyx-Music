@@ -14,6 +14,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -21,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -178,6 +180,51 @@ class OnyxHubApi @Inject constructor(
         decode = { json.decodeFromString<OnyxSessionDto>(it) },
     )
 
+    /**
+     * Quick Pair only works over LAN. To pair from anywhere, the Hub publishes
+     * its public HTTPS address under the temporary 8-digit code. Poll the
+     * rendezvous a few times because the Hub's publish and the phone's lookup
+     * can race.
+     */
+    suspend fun resolvePairServer(code: String): List<String> = withContext(Dispatchers.IO) {
+        val clean = code.filter(Char::isDigit)
+        if (clean.length != 8) return@withContext emptyList()
+        repeat(3) { attempt ->
+            val urls = runCatching { fetchPairRendezvous(clean) }.getOrDefault(emptyList())
+            if (urls.isNotEmpty()) return@withContext urls
+            if (attempt < 2) delay(1_200L)
+        }
+        emptyList()
+    }
+
+    private suspend fun fetchPairRendezvous(code: String): List<String> = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("https://ntfy.sh/onyx-pair-$code/json?poll=1")
+            .header("User-Agent", userAgent)
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use emptyList()
+            val body = response.body?.string().orEmpty()
+            body.lineSequence()
+                .mapNotNull { line ->
+                    runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull()
+                }
+                .filter { it["event"]?.jsonPrimitive?.contentOrNull == "message" }
+                .flatMap { obj ->
+                    obj["message"]?.jsonPrimitive?.contentOrNull
+                        ?.lineSequence()
+                        ?.map(String::trim)
+                        ?.filter { it.startsWith("http://") || it.startsWith("https://") }
+                        ?: emptySequence()
+                }
+                .map(::normalizeBaseUrl)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .toList()
+        }
+    }
+
     suspend fun claimPair(
         baseUrl: String,
         code: String,
@@ -226,6 +273,17 @@ class OnyxHubApi @Inject constructor(
         body = json.encodeToString(OnyxPushRequest(docs)),
         decode = { json.decodeFromString<OnyxPushResponse>(it) },
     )
+
+    /** Fire-and-forget live playback beacon; the Hub keeps it in memory only. */
+    suspend fun postNowPlaying(baseUrl: String, token: String, payload: String) {
+        post(
+            baseUrl = baseUrl,
+            path = "/api/v1/playback/now",
+            token = token,
+            body = payload,
+            decode = { },
+        )
+    }
 
     suspend fun startPairing(baseUrl: String, token: String): OnyxPairCodeResponse = post(
         baseUrl = baseUrl,

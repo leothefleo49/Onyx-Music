@@ -38,13 +38,22 @@ data class TrackOverride(
     val animationsDisabled: Boolean = false,
     val defaultPlayMode: DefaultPlayerMode = DefaultPlayerMode.FOLLOW_GLOBAL,
     val preferredArtworkUrl: String? = null,
+    /** [LyricsProvider.id], or null to follow the global provider. */
+    val lyricsProviderId: String? = null,
+    /** Per-song override; INHERIT uses the global explicit setting. */
+    val explicitPreference: ExplicitHandling? = null,
+    /** YouTube video id of the clean upload selected for this song. */
+    val cleanVideoId: String? = null,
 ) {
     val isActive: Boolean
         get() = videoDisabled ||
             canvasDisabled ||
             animationsDisabled ||
             defaultPlayMode != DefaultPlayerMode.FOLLOW_GLOBAL ||
-            !preferredArtworkUrl.isNullOrBlank()
+            !preferredArtworkUrl.isNullOrBlank() ||
+            !lyricsProviderId.isNullOrBlank() ||
+            explicitPreference != null ||
+            !cleanVideoId.isNullOrBlank()
 }
 
 /** Whole-album overrides applied to every track belonging to the album. */

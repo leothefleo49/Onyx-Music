@@ -21,6 +21,7 @@ import com.lastwave.app.data.local.db.SavedPlaylistDao
 import com.lastwave.app.data.local.db.SavedPlaylistEntity
 import com.lastwave.app.data.local.db.SongPlayStatsDao
 import com.lastwave.app.data.local.db.SongPlayStatsEntity
+import com.lastwave.app.data.playlist.PlaylistRepository
 import com.lastwave.app.playback.automix.api.autoMixDataStore
 import com.lastwave.app.playback.loudnessDataStore
 import com.lastwave.app.playback.usb.internalDirectDataStore
@@ -37,9 +38,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -82,6 +87,11 @@ private data class LocalDoc(
     val hash: String,
 )
 
+private data class CachedPlaylistDoc(
+    val fingerprint: String,
+    val localDoc: LocalDoc,
+)
+
 private data class UploadSource(
     val file: File,
     val cleanup: () -> Unit,
@@ -121,6 +131,7 @@ class OnyxSyncManager @Inject constructor(
     private val accountStore: OnyxAccountStore,
     private val api: OnyxHubApi,
     private val playlistDao: SavedPlaylistDao,
+    private val playlistRepository: PlaylistRepository,
     private val exclusionDao: RecommendationExclusionDao,
     private val downloadDao: DownloadedTrackDao,
     private val statsDao: SongPlayStatsDao,
@@ -135,21 +146,55 @@ class OnyxSyncManager @Inject constructor(
     private val pullMutex = Mutex()
     private val meta = ConcurrentHashMap<String, OnyxDocMeta>()
     private val blobMap = ConcurrentHashMap<String, String>()
+    private val playlistDocCache = ConcurrentHashMap<Long, CachedPlaylistDoc>()
+    private val pushRequests = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     private val pendingDownloads = ConcurrentHashMap<String, RemoteDownload>()
     private val downloadSignal = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile
     private var activeState: OnyxAccountState? = null
 
+    @Volatile
+    private var reauthStarted = false
+
+    @Volatile
+    private var lastAutoPairAttemptMs = 0L
+
+    @Volatile
+    private var loggedLikedPlaylist = false
+
     fun start() = restart()
 
+    @OptIn(kotlinx.coroutines.FlowPreview::class)
     fun restart() {
         job?.cancel()
         job = scope.launch {
-            val state = accountStore.state.first()
+            var state = accountStore.state.first()
+            activeState = state
+            if (!state.enabled) {
+                _status.value = OnyxSyncStatus(running = false)
+                return@launch
+            }
+            if (!state.isSignedIn) {
+                _status.value = OnyxSyncStatus(
+                    running = false,
+                    message = "Looking for your PC…",
+                )
+                if (!autoPairNearby()) {
+                    _status.value = OnyxSyncStatus(
+                        running = false,
+                        message = "Pair this phone to sync",
+                    )
+                    return@launch
+                }
+                state = accountStore.state.first()
+            }
             activeState = state
             loadPersistedState(state)
-            if (!state.enabled || !state.isSignedIn) {
+            if (!state.isSignedIn) {
                 _status.value = OnyxSyncStatus(running = false)
                 return@launch
             }
@@ -163,9 +208,67 @@ class OnyxSyncManager @Inject constructor(
                 launch { pullLoop() }
                 launch { eventLoop() }
                 launch { downloadLoop() }
+                // Likes, playlist edits and external YouTube/Spotify imports
+                // arrive as playlist changes; push them without waiting for the
+                // periodic fallback tick.
+                launch {
+                    playlistRepository.changes.collect { pushRequests.tryEmit(Unit) }
+                }
+                launch {
+                    statsDao.observeTotalPlays().collect { pushRequests.tryEmit(Unit) }
+                }
+                launch {
+                    // A burst of likes / imports / play counts must become one
+                    // library rebuild, not a queue of full 1 MB liked-list hashes.
+                    pushRequests
+                        .debounce(900L)
+                        .collect {
+                            activeState?.let { live ->
+                                runCatching { pushOnce(live) }.onFailure(::setError)
+                            }
+                        }
+                }
                 if (state.syncMusic) launch { audioUploadLoop() }
             }
         }
+    }
+
+    /**
+     * First run on the home Wi-Fi should not require opening Settings. Quick
+     * Pair is one UDP probe; if the PC is nearby, claim its short-lived code
+     * and persist the session. Away-from-home pairing still uses the 8-digit
+     * code entered in Onyx Account & Sync.
+     */
+    private suspend fun autoPairNearby(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoPairAttemptMs < 30_000L) return false
+        lastAutoPairAttemptMs = now
+        val hub = runCatching { api.discoverNearby() }.getOrNull() ?: return false
+        if (!hub.pair || hub.code.isBlank()) return false
+        val urls = hub.urls
+            .map(api::normalizeBaseUrl)
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (urls.isEmpty()) return false
+        val ordered = urls.sortedWith(
+            compareBy(
+                { if (it.startsWith("https://")) 0 else 1 },
+                ::serverUrlPriority,
+            ),
+        )
+        val name = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            .filter { it.isNotBlank() && !it.equals("unknown", ignoreCase = true) }
+            .joinToString(" ")
+            .ifBlank { "Android phone" }
+        for (baseUrl in ordered) {
+            if (!api.isReachable(baseUrl)) continue
+            val session = runCatching {
+                api.claimPair(baseUrl, hub.code, name)
+            }.getOrNull() ?: continue
+            accountStore.saveSession(baseUrl, session, urls)
+            return true
+        }
+        return false
     }
 
     fun syncNow() {
@@ -245,7 +348,9 @@ class OnyxSyncManager @Inject constructor(
             if (state != null && state.enabled) {
                 runCatching { pushOnce(state) }.onFailure { setError(it) }
             }
-            delay(4_000)
+            // Event-driven pushes handle likes, playlist edits and stats.
+            // This slower tick is only the safety net for settings/external writers.
+            delay(15_000)
         }
     }
 
@@ -334,7 +439,7 @@ class OnyxSyncManager @Inject constructor(
                                 if (result.updatedAt >= (meta[sent.key]?.updatedAt ?: 0L)) {
                                     applyRemote(state, serverDoc)
                                     meta[sent.key] = OnyxDocMeta(
-                                        hash = serverPayload.toString(),
+                                        hash = hashPayload(serverPayload),
                                         updatedAt = result.updatedAt,
                                     )
                                 }
@@ -364,7 +469,7 @@ class OnyxSyncManager @Inject constructor(
                 if (doc.deviceId == state.session?.device?.id) {
                     // Our own write coming back; never re-apply it.
                     meta[key] = OnyxDocMeta(
-                        hash = (doc.payload?.toString() ?: "null"),
+                        hash = hashPayload(doc.payload),
                         updatedAt = doc.updatedAt,
                     )
                     continue
@@ -373,7 +478,7 @@ class OnyxSyncManager @Inject constructor(
                 if (previous != null && doc.updatedAt < previous.updatedAt) continue
                 applyRemote(state, doc)
                 meta[key] = OnyxDocMeta(
-                    hash = (doc.payload?.toString() ?: "null"),
+                    hash = hashPayload(doc.payload),
                     updatedAt = doc.updatedAt,
                 )
                 pulled++
@@ -389,6 +494,10 @@ class OnyxSyncManager @Inject constructor(
         }
     }
 
+    /** Must match the hash used by [buildLocalDocs] for change detection. */
+    private fun hashPayload(payload: JsonElement?): String =
+        (payload?.toString() ?: "null").encodeUtf8().sha256().hex()
+
     private suspend fun buildLocalDocs(): Map<String, LocalDoc> = withContext(Dispatchers.IO) {
         val out = LinkedHashMap<String, LocalDoc>()
         val now = System.currentTimeMillis()
@@ -396,7 +505,13 @@ class OnyxSyncManager @Inject constructor(
         fun add(collection: String, id: String, payload: JsonElement) {
             val key = "$collection/$id"
             val encoded = payload.toString()
-            if (encoded.length > 512_000) return
+            if (encoded.length > 4_000_000) {
+                android.util.Log.w(
+                    "OnyxSync",
+                    "Skipping oversized sync document $key (${encoded.length} bytes)",
+                )
+                return
+            }
             val hash = encoded.encodeUtf8().sha256().hex()
             val previous = meta[key]
             val updatedAt = if (previous != null && previous.hash == hash) {
@@ -432,7 +547,40 @@ class OnyxSyncManager @Inject constructor(
             }
         }
 
-        playlistDao.getAll().forEach { playlist ->
+        val allPlaylists = playlistDao.getAll()
+        if (!loggedLikedPlaylist) {
+            val liked = allPlaylists.firstOrNull {
+                it.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
+            }
+            if (liked == null) {
+                android.util.Log.w("OnyxSync", "No Liked Songs playlist in local DB")
+            } else {
+                android.util.Log.i(
+                    "OnyxSync",
+                    "Liked playlist ${liked.id}: ${liked.tracksJson.length} chars, " +
+                        "${liked.tracksJson.count { it == '{' }} track objects",
+                )
+            }
+            loggedLikedPlaylist = true
+        }
+        allPlaylists.forEach { playlist ->
+            val key = "playlist/${playlist.id}"
+            val fingerprint = buildString {
+                append(playlist.title).append('|')
+                append(playlist.subtitle).append('|')
+                append(playlist.mode).append('|')
+                append(playlist.tracksJson.length).append('|')
+                append(playlist.tracksJson.hashCode()).append('|')
+                append(playlist.createdAtMillis).append('|')
+                append(playlist.discoverSignature.orEmpty()).append('|')
+                append(playlist.customCoverUri.orEmpty()).append('|')
+                append(playlist.isPinned)
+            }
+            val cached = playlistDocCache[playlist.id]
+            if (cached != null && cached.fingerprint == fingerprint) {
+                out[key] = cached.localDoc
+                return@forEach
+            }
             add(
                 "playlist",
                 playlist.id.toString(),
@@ -448,6 +596,7 @@ class OnyxSyncManager @Inject constructor(
                     put("isPinned", playlist.isPinned)
                 },
             )
+            out[key]?.let { playlistDocCache[playlist.id] = CachedPlaylistDoc(fingerprint, it) }
         }
 
         exclusionDao.getAll().forEach { exclusion ->
@@ -799,6 +948,33 @@ class OnyxSyncManager @Inject constructor(
     }
 
     private fun setError(error: Throwable) {
+        // A 401 means the Hub no longer recognizes this device (for example
+        // after its database was reset). Do not leave the user staring at a
+        // dead account card: drop the stale session so the Pair this phone
+        // screen appears. Pairing is the only required setup step.
+        if (error is OnyxHubException && error.statusCode == 401) {
+            _status.update {
+                it.copy(
+                    running = false,
+                    syncing = false,
+                    lastError = "This phone needs to be paired again",
+                    message = "Open Onyx Account & Sync and tap Quick pair",
+                )
+            }
+            if (!reauthStarted) {
+                reauthStarted = true
+                scope.launch {
+                    runCatching { accountStore.clearSession() }
+                    activeState = null
+                    _status.value = OnyxSyncStatus(
+                        running = false,
+                        message = "Pair this phone to reconnect",
+                    )
+                    reauthStarted = false
+                }
+            }
+            return
+        }
         val message = error.message?.takeIf { it.isNotBlank() } ?: "Onyx Hub is unreachable"
         _status.update {
             it.copy(
@@ -875,6 +1051,12 @@ class OnyxSyncManager @Inject constructor(
             "lw_storage_cache_last_clear_at",
             "lw_storage_cache_last_clear_freed_bytes",
             "lw_scrobbler_history_reset",
+            "lw_now_playing",
+            "ytm_last_sync_at",
+            "ytm_playlist_mappings",
+            "ytm_library_playlist_cache",
+            "yt_liked_songs_journal_v1",
+            "lw_clarity_preset",
         )
         val blockedSettingParts = listOf(
             "token",

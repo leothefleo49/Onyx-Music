@@ -58,6 +58,41 @@ class JamPlaybackSync @Inject constructor(
     private var liveAtMs = 0L
     private var livePlaying = false
 
+    /**
+     * A listener can stay in the room without making sound (for example when
+     * the phone controls the queue but the PC speakers are the only output).
+     * Playback events are still recorded so unmuting can join at the live
+     * position instead of restarting the song.
+     */
+    @Volatile
+    private var outputMuted = false
+
+    fun setOutputMuted(muted: Boolean) {
+        if (outputMuted == muted) return
+        outputMuted = muted
+        if (muted) {
+            musicPlayer.pause()
+        } else {
+            resumeAtLivePosition()
+        }
+    }
+
+    private fun resumeAtLivePosition() {
+        val session = jamRepository.sessionState.value as? JamSessionState.Active ?: return
+        val track = liveTrack ?: session.currentTrack
+        val elapsed = if (livePlaying) {
+            (SystemClock.elapsedRealtime() - liveAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val target = (livePosMs + elapsed).coerceAtLeast(0L)
+        if (track != null) {
+            applyTrackChange(track, target, livePlaying)
+        } else if (livePlaying) {
+            musicPlayer.resume()
+        }
+    }
+
     init {
         start()
     }
@@ -73,6 +108,7 @@ class JamPlaybackSync @Inject constructor(
                     lastBroadcastPositionMs = 0L; lastBroadcastAtElapsed = 0L
                     loadingTrackId = null
                     quietUntilMs = 0L
+                    outputMuted = false
                 } else {
                     Log.d(TAG, "Jam session active (${session.roomCode}), host=${session.isHost}")
                     if (session.isHost) {
@@ -151,6 +187,9 @@ class JamPlaybackSync @Inject constructor(
 
                 noteLive(event, session)
 
+                // Still remember the live position while muted; only skip audio.
+                if (outputMuted) return@collect
+
                 // Inbound events from other peers should never be dropped by quietUntilMs,
                 // otherwise play/seek events immediately following a track change get discarded.
                 handleRemoteEvent(event, session)
@@ -164,6 +203,7 @@ class JamPlaybackSync @Inject constructor(
                 .distinctUntilChanged()
                 .collect { snapshot ->
                     val session = jamRepository.sessionState.value as? JamSessionState.Active ?: return@collect
+                    if (outputMuted) return@collect
 
                     // Only host or collaborative participants can control playback
                     val canControl = session.isHost || session.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
@@ -241,6 +281,7 @@ class JamPlaybackSync @Inject constructor(
         scope.launch {
             musicPlayer.progressState.collect { progress ->
                 val session = jamRepository.sessionState.value as? JamSessionState.Active ?: return@collect
+                if (outputMuted) return@collect
                 val canControl = session.isHost || session.roomMode == JamProtocolConstants.MODE_COLLABORATIVE
                 if (!canControl) return@collect
                 val now = SystemClock.elapsedRealtime()

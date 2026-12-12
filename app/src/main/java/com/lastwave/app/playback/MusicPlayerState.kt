@@ -175,6 +175,8 @@ data class PlayableTrack(
     val isrc: String? = null,
     val spotifyId: String? = null,
     val previewUrl: String? = null,
+    /** Explicit content; the UI shows an E badge and clean preferences use it. */
+    val isExplicit: Boolean = false,
 )
 
 @Serializable
@@ -192,6 +194,8 @@ internal data class PersistedPlaybackSession(
     val durationMs: Long = 0L,
     /** Exact shuffle play order (queue indices), so a restart never reshuffles. */
     val shuffleOrder: List<Int> = emptyList(),
+    /** The queue ran out with autoplay off: parked at the first song, paused. */
+    val playlistEnded: Boolean = false,
 )
 
 @androidx.compose.runtime.Immutable
@@ -229,6 +233,8 @@ data class MusicPlayerState(
     val isCasting: Boolean = false,
     /** Incremented whenever the active play order changes (reshuffle, play-next, drag-reorder). */
     val playOrderVersion: Long = 0L,
+    /** True after the queue ends with autoplay off; the player is parked at track 1. */
+    val playlistEnded: Boolean = false,
 )
 
 

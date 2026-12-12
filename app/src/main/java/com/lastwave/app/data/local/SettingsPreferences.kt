@@ -86,6 +86,19 @@ enum class LyricsProvider(val id: String, val title: String, val subtitle: Strin
     }
 }
 
+/** What to do when the selected recording is explicit. */
+enum class ExplicitHandling(val id: String, val title: String, val subtitle: String) {
+    PLAY_EXPLICIT("play_explicit", "Play explicit", "Keep the explicit version unless a song has its own clean pick"),
+    PREFER_CLEAN("prefer_clean", "Prefer clean", "Use the clean version when one is known; otherwise play explicit"),
+    CLEAN_ONLY("clean_only", "Clean only", "Only play a clean version; hold explicit songs that have none"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): ExplicitHandling =
+            entries.firstOrNull { it.id == id } ?: PLAY_EXPLICIT
+    }
+}
+
 enum class RecommendationSource(val id: String, val titleRes: Int, val subtitleRes: Int) {
     YOUTUBE_MUSIC(
         "youtube_music",
@@ -327,6 +340,8 @@ data class MiscSettings(
     val crossfadeEnabled: Boolean = false,
     /** When the queue runs out, keep playing similar songs (radio). Off = stop at the end. */
     val autoplaySimilarEnabled: Boolean = true,
+    /** Default treatment of explicit recordings; per-song overrides win. */
+    val explicitHandling: ExplicitHandling = ExplicitHandling.PLAY_EXPLICIT,
     /** How Previous resolves a played user-queued track (ask / queue / context). */
     val previousNavigationMode: PreviousNavigationMode = PreviousNavigationMode.ASK,
     /** Crossfade length in seconds; kept within the native settings slider range. */
@@ -583,8 +598,11 @@ enum class DownloadFolderStructure(val id: String, val titleRes: Int, val exampl
     }
 }
 
-/** Default subfolder under Music/ for offline tracks (Music/LastWave). */
-const val DEFAULT_DOWNLOAD_FOLDER = "LastWave"
+/** Default subfolder under Music/ for offline tracks (Music/Onyx Music). */
+const val DEFAULT_DOWNLOAD_FOLDER = "Onyx Music"
+
+/** Legacy folder kept readable so downloads made before the rename keep playing. */
+const val LEGACY_DOWNLOAD_FOLDER = "LastWave"
 
 /** Sanitize a user-entered download folder to a safe single path segment:
  *  no separators, no traversal, max 40 chars, fallback to default. */
@@ -651,6 +669,7 @@ class SettingsPreferences @Inject constructor(
         val APP_VOLUME_CAST_FIX_DONE = booleanPreferencesKey("lw_app_volume_cast_fix_done")
         val CROSSFADE_ENABLED = booleanPreferencesKey("lw_crossfade_enabled")
         val AUTOPLAY_SIMILAR_ENABLED = booleanPreferencesKey("lw_autoplay_similar_enabled")
+        val EXPLICIT_HANDLING = stringPreferencesKey("lw_explicit_handling")
         val PREVIOUS_NAVIGATION_MODE = stringPreferencesKey("lw_previous_navigation_mode")
         val EDGE_GLOW_ENABLED = booleanPreferencesKey("lw_edge_glow_enabled")
         val EDGE_GLOW_MODE = stringPreferencesKey("lw_edge_glow_mode")
@@ -812,6 +831,7 @@ class SettingsPreferences @Inject constructor(
                 lyricsCentered = p.readSafely(Keys.LYRICS_CENTERED) ?: false,
                 crossfadeEnabled = p.readSafely(Keys.CROSSFADE_ENABLED) ?: false,
                 autoplaySimilarEnabled = p.readSafely(Keys.AUTOPLAY_SIMILAR_ENABLED) ?: true,
+                explicitHandling = ExplicitHandling.fromId(p.readSafely(Keys.EXPLICIT_HANDLING)),
                 previousNavigationMode = PreviousNavigationMode.fromId(p.readSafely(Keys.PREVIOUS_NAVIGATION_MODE)),
                 crossfadeSeconds = (p.readSafely(Keys.CROSSFADE_SECONDS) ?: 5).coerceIn(1, 12),
                 lyricsStyle = LyricsStyle.fromId(p.readSafely(Keys.LYRICS_STYLE)),
@@ -1336,6 +1356,10 @@ class SettingsPreferences @Inject constructor(
 
     suspend fun setAutoplaySimilarEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.AUTOPLAY_SIMILAR_ENABLED] = enabled }
+    }
+
+    suspend fun setExplicitHandling(handling: ExplicitHandling) {
+        dataStore.edit { it[Keys.EXPLICIT_HANDLING] = handling.id }
     }
 
     suspend fun setPreviousNavigationMode(mode: PreviousNavigationMode) {

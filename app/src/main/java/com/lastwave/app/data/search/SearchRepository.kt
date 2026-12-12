@@ -130,9 +130,13 @@ class SearchRepository @Inject constructor(
                 ((json.parseToJsonElement(body) as? JsonArray)?.getOrNull(1) as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.content }
             }.getOrNull()
-            if (!parsed.isNullOrEmpty()) return@withContext parsed
+            if (!parsed.isNullOrEmpty()) {
+                return@withContext (personalizedSuggestionTerms(trimmed) + parsed)
+                    .distinctBy { it.lowercase() }
+                    .take(10)
+            }
         }
-        emptyList()
+        personalizedSuggestionTerms(trimmed)
     }
 
     /**
@@ -191,14 +195,17 @@ class SearchRepository @Inject constructor(
                         .map { it.copy(resultType = SearchResultType.LOCAL) }
                         .toList()
                 }
-                composeAllResults(
-                    query = trimmed,
-                    tracks = ytSongsDeferred.await(),
-                    local = localDeferred.await(),
-                    artists = ytArtistsDeferred.await(),
-                    albums = ytAlbumsDeferred.await(),
-                    playlists = emptyList(),
-                    podcasts = emptyList(),
+                personalize(
+                    composeAllResults(
+                        query = trimmed,
+                        tracks = ytSongsDeferred.await(),
+                        local = localDeferred.await(),
+                        artists = ytArtistsDeferred.await(),
+                        albums = ytAlbumsDeferred.await(),
+                        playlists = emptyList(),
+                        podcasts = emptyList(),
+                    ),
+                    trimmed,
                 )
             }
             SearchTab.TRACKS -> coroutineScope {
@@ -221,7 +228,7 @@ class SearchRepository @Inject constructor(
                     .take(12)
                     .map { it.copy(resultType = SearchResultType.LOCAL) }
                     .forEach(::add)
-                out.values.toList()
+                personalize(out.values.toList(), trimmed)
             }
             SearchTab.LOCAL -> providerOrNull { searchLocal(trimmed) }.orEmpty()
                 .map { it.copy(resultType = SearchResultType.LOCAL) }
@@ -596,28 +603,61 @@ class SearchRepository @Inject constructor(
      * by a tab the user never chose.
      */
     private suspend fun searchAll(query: String): List<SearchResultItem> = coroutineScope {
-        val tracksDeferred = async { providerOrNull { search(SearchTab.TRACKS, query) }.orEmpty() }
-        val localDeferred = async { providerOrNull { search(SearchTab.LOCAL, query) }.orEmpty() }
-        val artistsDeferred = async { providerOrNull { search(SearchTab.ARTISTS, query) }.orEmpty() }
-        val albumsDeferred = async { providerOrNull { search(SearchTab.ALBUMS, query) }.orEmpty() }
-        val playlistsDeferred = async { providerOrNull { search(SearchTab.PLAYLISTS, query) }.orEmpty() }
-        val podcastsDeferred = async { providerOrNull { search(SearchTab.PODCASTS, query) }.orEmpty() }
+        // The ALL tab is the default. It used to fan out to YouTube, Spotify,
+        // Deezer, Apple, Audius, lyrics and podcast providers at once for every
+        // keystroke — dozens of requests and multi-second main-thread stalls.
+        // Keep the default fast with YouTube Music + the local library; the
+        // dedicated tabs still run the rich multi-provider search.
+        val songsDeferred = async {
+            providerOrNull { innerTube.searchSongs(query, limit = 16) }
+                .orEmpty()
+                .map { it.toSearchItem() }
+        }
+        val artistsDeferred = async {
+            providerOrNull { innerTube.searchArtists(query, limit = 3) }
+                .orEmpty()
+                .map { artist ->
+                    SearchResultItem(
+                        name = artist.name,
+                        artworkUrl = artist.artworkUrl,
+                        subtitle = artist.subtitle?.takeIf { it.isNotBlank() } ?: "Artist",
+                        entityId = artist.browseId,
+                        resultType = SearchResultType.ARTIST,
+                    )
+                }
+        }
+        val albumsDeferred = async {
+            providerOrNull { innerTube.searchAlbums(query, limit = 4) }
+                .orEmpty()
+                .map { album ->
+                    SearchResultItem(
+                        name = album.name,
+                        artist = album.artist,
+                        artworkUrl = album.artworkUrl,
+                        subtitle = album.subtitle?.takeIf { it.isNotBlank() } ?: "Album",
+                        entityId = album.browseId,
+                        resultType = SearchResultType.ALBUM,
+                    )
+                }
+        }
+        val localDeferred = async { providerOrNull { searchLocal(query) }.orEmpty() }
 
-        val tracks = personalize(tracksDeferred.await(), query)
-        val local = localDeferred.await()
+        val tracks = personalize(songsDeferred.await(), query)
         val artists = personalize(artistsDeferred.await(), query)
         val albums = personalize(albumsDeferred.await(), query)
-        val playlists = personalize(playlistsDeferred.await(), query)
-        val podcasts = podcastsDeferred.await()
+        val local = localDeferred.await()
 
-        return@coroutineScope composeAllResults(
-            query = query,
-            tracks = tracks,
-            local = local,
-            artists = artists,
-            albums = albums,
-            playlists = playlists,
-            podcasts = podcasts,
+        return@coroutineScope personalize(
+            composeAllResults(
+                query = query,
+                tracks = tracks,
+                local = local,
+                artists = artists,
+                albums = albums,
+                playlists = emptyList(),
+                podcasts = emptyList(),
+            ),
+            query,
         )
     }
 
@@ -702,28 +742,43 @@ class SearchRepository @Inject constructor(
      */
     private suspend fun personalize(items: List<SearchResultItem>, query: String): List<SearchResultItem> {
         if (items.size < 2) return items
-        val snapshot = personalizationSnapshot()
-        val stats = snapshot.first
-        val history = snapshot.second
-        if (stats.isEmpty() && history.isEmpty()) return items
+        val profile = personalizationSnapshot()
+        if (profile.stats.isEmpty() && profile.liked.isEmpty() &&
+            profile.downloaded.isEmpty() && profile.history.isEmpty()
+        ) return items
 
-        val statByKey = stats.associateBy { "${it.title.trim().lowercase()}|${it.artist.trim().lowercase()}" }
-        val artistAffinity = HashMap<String, Int>(stats.size)
-        stats.forEach { stat ->
-            val artist = stat.artist.trim().lowercase()
+        fun norm(raw: String?): String = TextMatch.normalize(raw.orEmpty())
+        fun matchKey(title: String, artist: String): String = "${norm(title)}|${norm(artist)}"
+
+        val statByKey = profile.stats.associateBy { matchKey(it.title, it.artist) }
+        val likedByKey = profile.liked.associateBy { matchKey(it.name, it.artist) }
+        val downloadedByKey = profile.downloaded.associateBy { matchKey(it.title, it.artist) }
+        val artistAffinity = HashMap<String, Int>(profile.stats.size + profile.liked.size)
+        profile.stats.forEach { stat ->
+            val artist = norm(stat.artist)
             if (artist.isNotBlank()) {
                 artistAffinity[artist] = (artistAffinity[artist] ?: 0) + 20 +
                     (stat.playCount.coerceAtMost(20) * 4) +
                     if (System.currentTimeMillis() - stat.lastPlayedAtMillis < 30L * 24 * 60 * 60 * 1000) 10 else 0
             }
         }
-        val normQuery = TextMatch.normalize(query)
-        val historyTexts = history.map { TextMatch.normalize(it) }.filter { it.isNotBlank() }
+        // A like is a much stronger statement than a play. Downloads are a
+        // deliberate save too, so both shape the artist and track boosts.
+        profile.liked.forEach { track ->
+            val artist = norm(track.artist)
+            if (artist.isNotBlank()) artistAffinity[artist] = (artistAffinity[artist] ?: 0) + 55
+        }
+        profile.downloaded.forEach { track ->
+            val artist = norm(track.artist)
+            if (artist.isNotBlank()) artistAffinity[artist] = (artistAffinity[artist] ?: 0) + 35
+        }
+        val normQuery = norm(query)
+        val historyTexts = profile.history.map(::norm).filter { it.isNotBlank() }
 
         return items.withIndex()
             .map { (index, item) ->
-                val name = TextMatch.normalize(item.name)
-                val artist = TextMatch.normalize(item.artist.orEmpty())
+                val name = norm(item.name)
+                val artist = norm(item.artist.orEmpty())
                 var score = 0
                 if (name == normQuery) score += 700
                 else if (normQuery.isNotBlank() && name.startsWith(normQuery)) score += 260
@@ -731,14 +786,19 @@ class SearchRepository @Inject constructor(
                 if (artist.isNotBlank() && artist == normQuery) score += 650
                 else if (artist.isNotBlank() && normQuery.isNotBlank() && artist.contains(normQuery)) score += 200
 
-                val stat = statByKey["${item.name.trim().lowercase()}|${item.artist.orEmpty().trim().lowercase()}"]
-                if (stat != null) {
+                val key = matchKey(item.name, item.artist.orEmpty())
+                statByKey[key]?.let { stat ->
                     score += 230 + (stat.playCount.coerceAtMost(30) * 8) -
                         (stat.skipCount.coerceAtMost(20) * 3)
                 }
+                if (likedByKey.containsKey(key)) score += 420
+                if (downloadedByKey.containsKey(key)) score += 240
                 if (artist.isNotBlank()) {
                     score += artistAffinity.entries
-                        .filter { (recentArtist, _) -> recentArtist.isNotBlank() && (artist.contains(recentArtist) || recentArtist.contains(artist)) }
+                        .filter { (knownArtist, _) ->
+                            knownArtist.isNotBlank() &&
+                                (artist.contains(knownArtist) || knownArtist.contains(artist))
+                        }
                         .maxOfOrNull { it.value } ?: 0
                 }
                 historyTexts.forEach { old ->
@@ -750,21 +810,69 @@ class SearchRepository @Inject constructor(
             .map { items[it.second] }
     }
 
+    private data class PersonalizationProfile(
+        val stats: List<com.lastwave.app.data.local.db.SongPlayStatsEntity>,
+        val liked: List<GeneratedTrack>,
+        val downloaded: List<com.lastwave.app.data.local.db.DownloadedTrackEntity>,
+        val history: List<String>,
+    )
+
     private data class CachedPersonalization(
         val atMs: Long,
-        val stats: List<com.lastwave.app.data.local.db.SongPlayStatsEntity>,
-        val history: List<String>,
+        val profile: PersonalizationProfile,
     )
 
     @Volatile private var personalizationCache: CachedPersonalization? = null
 
-    private suspend fun personalizationSnapshot(): Pair<List<com.lastwave.app.data.local.db.SongPlayStatsEntity>, List<String>> {
+    private suspend fun personalizationSnapshot(): PersonalizationProfile {
         val now = System.currentTimeMillis()
-        personalizationCache?.takeIf { now - it.atMs < 10_000L }?.let { return it.stats to it.history }
-        val stats = runCatching { songPlayStatsDao.recentlyPlayed(120) }.getOrDefault(emptyList())
-        val history = searchHistoryRepository.history.value.take(12)
-        personalizationCache = CachedPersonalization(now, stats, history)
-        return stats to history
+        personalizationCache?.takeIf { now - it.atMs < 10_000L }?.let { return it.profile }
+        val recent = runCatching { songPlayStatsDao.recentlyPlayed(200) }.getOrDefault(emptyList())
+        val top = runCatching {
+            songPlayStatsDao.mostPlayedSince(now - 180L * 24 * 60 * 60 * 1000, 200)
+        }.getOrDefault(emptyList())
+        val stats = (recent + top).distinctBy { it.trackKey }
+        val liked = runCatching { playlistRepository.getLikedSongs()?.tracks.orEmpty() }
+            .getOrDefault(emptyList())
+        val downloaded = runCatching { downloadedTrackDao.getAllList() }.getOrDefault(emptyList())
+        val history = searchHistoryRepository.history.value.take(20)
+        val profile = PersonalizationProfile(stats, liked, downloaded, history)
+        personalizationCache = CachedPersonalization(now, profile)
+        return profile
+    }
+
+    /**
+     * Search-box suggestions drawn from the listener's own artists, likes and
+     * downloads, not just Google's global autocomplete.
+     */
+    private suspend fun personalizedSuggestionTerms(query: String): List<String> {
+        val profile = personalizationSnapshot()
+        val normQuery = TextMatch.normalize(query)
+        if (normQuery.isBlank()) return emptyList()
+        val candidates = LinkedHashMap<String, Int>()
+        fun offer(value: String, weight: Int) {
+            val clean = value.trim()
+            if (clean.isBlank()) return
+            val norm = TextMatch.normalize(clean)
+            if (norm.isBlank() || !norm.contains(normQuery) || norm == normQuery) return
+            candidates[clean] = maxOf(candidates[clean] ?: 0, weight)
+        }
+        profile.stats.forEach {
+            offer(it.artist, 30 + it.playCount)
+            offer(it.title, 20 + it.playCount)
+        }
+        profile.liked.forEach {
+            offer(it.artist, 70)
+            offer(it.name, 60)
+        }
+        profile.downloaded.forEach {
+            offer(it.artist, 50)
+            offer(it.title, 45)
+        }
+        return candidates.entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(4)
     }
 
     private suspend fun searchLocal(query: String): List<SearchResultItem> {

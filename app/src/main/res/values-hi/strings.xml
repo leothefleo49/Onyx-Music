@@ -35,7 +35,7 @@
     <string name="settings_downloads_title">डाउनलोड और ऑफ़लाइन संगीत</string>
 
     <string name="settings_section_appearance">दिखावट</string>
-    <string name="settings_lastwave_theme">लास्टवेव सिग्नेचर थीम</string>
+    <string name="settings_lastwave_theme">Onyx Music सिग्नेचर थीम</string>
     <string name="settings_lastwave_theme_sub">लोगो आइकन के रंगों पर आधारित स्पेशल थीम • इलेक्ट्रिक लाइम और टील</string>
     <string name="settings_amoled">AMOLED मोड</string>
     <string name="settings_amoled_sub">शुद्ध काली पृष्ठभूमि</string>
@@ -818,10 +818,10 @@
     <string name="set_discord_title">कलह समृद्ध उपस्थिति</string>
     <string name="set_discord_on">• आपका ट्रैक, गुणवत्ता और कवर आपके डिस्कॉर्ड प्रोफ़ाइल पर दिखाई देता है</string>
     <string name="set_discord_off">बंद • Onyx Music आपकी डिस्कॉर्ड प्रोफ़ाइल से दूर रहता है</string>
-    <string name="set_tg_sub">टेलीग्राम पर @clashprojects से जुड़ें</string>
+    <string name="set_tg_sub">Report bugs &amp; request features on GitHub</string>
     <string name="set_discord_support">कलह समर्थन</string>
-    <string name="set_discord_support_sub">हमारे डिस्कोर्ड समुदाय में शामिल हों</string>
-    <string name="set_more_apps_sub">टेलीग्राम पर @MaterialYouApp से जुड़ें</string>
+    <string name="set_discord_support_sub">Open an issue on GitHub</string>
+    <string name="set_more_apps_sub">View the latest Onyx Music releases</string>
     <string name="toast_no_browser_tg">कोई संगत ब्राउज़र या टेलीग्राम ऐप उपलब्ध नहीं है</string>
     <string name="toast_no_browser">कोई संगत ब्राउज़र उपलब्ध नहीं है</string>
     <string name="toast_no_browser_plain">कोई ब्राउज़र उपलब्ध नहीं है</string>

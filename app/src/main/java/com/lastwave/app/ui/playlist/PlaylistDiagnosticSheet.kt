@@ -120,9 +120,9 @@ internal fun PlaylistDiagnosticSheet(
     }
 
     BackHandler(enabled = state.isVisible) {
-        // Back always works now: cancel any running task and leave instead of
-        // trapping the user inside a full-screen popup.
-        onCancelWork()
+        // Back hides the sheet but lets an in-flight scan finish in the
+        // background. The result is waiting when the sheet is reopened, and
+        // an explicit Cancel still stops the work.
         onDismiss()
     }
     Surface(
@@ -133,10 +133,7 @@ internal fun PlaylistDiagnosticSheet(
             ExpressiveHeader(
                 title = "Playlist Sync Diagnostics",
                 subtitle = "Scan, back up and auto-fix playlists",
-                onBack = {
-                    onCancelWork()
-                    onDismiss()
-                },
+                onBack = onDismiss,
             )
             Column(
                 modifier = Modifier

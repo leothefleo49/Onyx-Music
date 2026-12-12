@@ -1763,7 +1763,9 @@ fun FeedScreen(
 
     miniTrayTrack?.let { tray ->
         TrackMiniTraySheet(
-            data = tray,
+            // Feed shelves are recommendations; keep the exclusion option here
+            // and only here (search / playlists / stats are user intent).
+            data = tray.copy(isRecommendation = true),
             onDismiss = { miniTrayTrack = null },
         )
     }

@@ -995,10 +995,10 @@
     <string name="set_discord_title">Discord Rich Presence</string>
     <string name="set_discord_on">Bật • bài hát, chất lượng và ảnh bìa hiển thị trên hồ sơ Discord của bạn</string>
     <string name="set_discord_off">Tắt • Onyx Music không hiển thị trên hồ sơ Discord của bạn</string>
-    <string name="set_tg_sub">Tham gia @clashprojects trên Telegram</string>
+    <string name="set_tg_sub">Report bugs &amp; request features on GitHub</string>
     <string name="set_discord_support">Hỗ trợ Discord</string>
-    <string name="set_discord_support_sub">Tham gia cộng đồng Discord của chúng tôi</string>
-    <string name="set_more_apps_sub">Tham gia @MaterialYouApp trên Telegram</string>
+    <string name="set_discord_support_sub">Open an issue on GitHub</string>
+    <string name="set_more_apps_sub">View the latest Onyx Music releases</string>
     <string name="toast_no_browser_tg">Không có trình duyệt hoặc ứng dụng Telegram tương thích</string>
     <string name="toast_no_browser">Không có trình duyệt tương thích</string>
     <string name="toast_no_browser_plain">Không có trình duyệt nào</string>

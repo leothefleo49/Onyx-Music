@@ -110,7 +110,7 @@ class OnyxAccountViewModel @Inject constructor(
                     it.copy(
                         busy = false,
                         notice = null,
-                        error = "No nearby Onyx Hub. Keep the PC and phone on the same Wi-Fi, or use the address and code.",
+                        error = "No nearby Onyx Hub. Keep both on the same Wi-Fi, or on the PC open Onyx Desktop → Settings → Integrations → Onyx Account & Sync → Pair another device, then enter its 100.x Tailscale address and code here.",
                     )
                 }
                 return@launch
@@ -120,32 +120,52 @@ class OnyxAccountViewModel @Inject constructor(
                     it.copy(
                         busy = false,
                         notice = null,
-                        error = "Onyx Hub is nearby, but it has no account yet. Create your account in Onyx Desktop → Settings → Integrations → Onyx Account & Sync.",
+                        // Pairing is the account. A Hub on a fresh data
+                        // directory provisions its owner automatically, so this
+                        // is only a brief startup race, never a signup prompt.
+                        error = "Onyx Hub is still starting up. Tap Quick pair again in a moment, or use the PC's address and Pair with code.",
                     )
                 }
                 return@launch
             }
             val urls = hub.urls
-            val baseUrl = urls.firstOrNull { serverUrlPriority(it) <= 2 }
-                ?: urls.firstOrNull { serverUrlPriority(it) < 9 }
-                ?: urls.firstOrNull()
-            if (baseUrl == null) {
+                .map { api.normalizeBaseUrl(it) }
+                .filter { it.isNotBlank() }
+                .distinct()
+            if (urls.isEmpty()) {
                 _ui.update { it.copy(busy = false, error = "Onyx Hub replied without an address") }
                 return@launch
             }
-            runCatching {
-                api.claimPair(baseUrl, hub.code, deviceName())
-            }.onSuccess { session ->
-                store.saveSession(baseUrl, session, urls)
-                syncManager.restart()
-                _ui.update {
-                    it.copy(
-                        busy = false,
-                        notice = "Quick-paired with ${hub.accountName.ifBlank { "Onyx Hub" }}",
-                    )
+            // Away from home the first address is usually the unreachable LAN
+            // one. Try every advertised address (LAN, virtual, Tailscale) and
+            // keep the first that actually answers.
+            var lastError: Throwable? = null
+            var paired = false
+            for (baseUrl in urls.sortedBy(::serverUrlPriority)) {
+                if (!api.isReachable(baseUrl)) continue
+                val result = runCatching {
+                    api.claimPair(baseUrl, hub.code, deviceName())
                 }
-            }.onFailure { error ->
-                _ui.update { it.copy(busy = false, error = friendly(error)) }
+                result.onSuccess { session ->
+                    store.saveSession(baseUrl, session, urls)
+                    syncManager.restart()
+                    paired = true
+                    _ui.update {
+                        it.copy(
+                            busy = false,
+                            notice = "Quick-paired with ${hub.accountName.ifBlank { "Onyx Hub" }}",
+                        )
+                    }
+                }
+                if (paired) return@launch
+                lastError = result.exceptionOrNull() ?: lastError
+            }
+            _ui.update {
+                it.copy(
+                    busy = false,
+                    error = lastError?.let(::friendly)
+                        ?: "Onyx Hub answered, but none of its addresses are reachable from this phone. Use the PC's 100.x Tailscale address and Pair with code.",
+                )
             }
         }
     }
@@ -163,22 +183,64 @@ class OnyxAccountViewModel @Inject constructor(
 
     fun pair(rawUrl: String, code: String) {
         if (_ui.value.busy) return
-        val baseUrl = api.normalizeBaseUrl(rawUrl)
         val cleanCode = code.filter(Char::isDigit)
-        if (baseUrl.isBlank() || cleanCode.length != 8) {
-            _ui.update { it.copy(error = "Enter the Hub address and the 8-digit code from Onyx Desktop") }
+        if (cleanCode.length != 8) {
+            _ui.update { it.copy(error = "Enter the 8-digit code from Onyx Desktop") }
             return
         }
+        val supplied = api.normalizeBaseUrl(rawUrl)
         viewModelScope.launch {
             _ui.update { it.copy(busy = true, error = null, notice = null) }
-            runCatching {
-                api.claimPair(baseUrl, cleanCode, deviceName())
-            }.onSuccess { session ->
-                store.saveSession(baseUrl, session)
-                syncManager.restart()
-                _ui.update { it.copy(busy = false, notice = "This phone is paired with Onyx Hub") }
-            }.onFailure { error ->
-                _ui.update { it.copy(busy = false, error = friendly(error)) }
+            // The address is optional. Without it, the code resolves the Hub's
+            // public HTTPS address through the pairing rendezvous, so pairing
+            // works on cellular or any other Wi-Fi.
+            val candidates = buildList {
+                if (supplied.isNotBlank()) add(supplied)
+                addAll(api.resolvePairServer(cleanCode))
+            }
+                .map(api::normalizeBaseUrl)
+                .filter { it.isNotBlank() }
+                .distinct()
+            if (candidates.isEmpty()) {
+                _ui.update {
+                    it.copy(
+                        busy = false,
+                        error = "No Hub found for that code. Check the 8-digit code, or enter the Hub address from Onyx Desktop.",
+                    )
+                }
+                return@launch
+            }
+            // Prefer the public HTTPS address: it works on home Wi-Fi and away
+            // from home. LAN/Tailscale are fallbacks.
+            val ordered = candidates.sortedWith(
+                compareBy(
+                    { if (it.startsWith("https://")) 0 else 1 },
+                    ::serverUrlPriority,
+                ),
+            )
+            var lastError: Throwable? = null
+            for (baseUrl in ordered) {
+                if (!api.isReachable(baseUrl)) continue
+                val result = runCatching {
+                    api.claimPair(baseUrl, cleanCode, deviceName())
+                }
+                val session = result.getOrNull()
+                if (session != null) {
+                    store.saveSession(baseUrl, session, candidates)
+                    syncManager.restart()
+                    _ui.update {
+                        it.copy(busy = false, notice = "This phone is paired with Onyx Hub")
+                    }
+                    return@launch
+                }
+                lastError = result.exceptionOrNull() ?: lastError
+            }
+            _ui.update {
+                it.copy(
+                    busy = false,
+                    error = lastError?.let(::friendly)
+                        ?: "Onyx Hub was found for that code, but none of its addresses are reachable. Try the Hub address from Onyx Desktop.",
+                )
             }
         }
     }

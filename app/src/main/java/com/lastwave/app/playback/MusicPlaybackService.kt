@@ -214,6 +214,8 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     internal var sessionQueueSignature = ""
     internal var carBrowseQueueSignature = ""
     @Volatile internal var isPlaybackForeground = false
+    /** startForeground() was called once, even if the rich notification is not built yet. */
+    @Volatile private var foregroundClaimed = false
     internal var artworkRequestKey = ""
     internal var notificationPalette = NotificationPalette.default()
     internal var wavePlaylistShortcuts: List<WavePlaylistShortcut> = emptyList()
@@ -250,6 +252,31 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         )?.apply { setReferenceCounted(false) }
 
         createNotificationChannel()
+        // Android gives a startForegroundService() caller only ~5 s. Media
+        // session, artwork and Hilt setup can exceed that on a cold or
+        // memory-pressured start (observed as
+        // ForegroundServiceDidNotStartInTimeException when pressing Play).
+        // Claim the foreground slot with a minimal notification before the
+        // expensive setup; promoteForPlayback() upgrades it afterwards.
+        val startupTrack = runCatching { musicPlayer.state.value.current }.getOrNull()
+        if (startupTrack != null) {
+            val claimed = runCatching {
+                val notification = minimalPlaybackNotification(
+                    title = startupTrack.title,
+                    text = startupTrack.artist,
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            }.isSuccess
+            if (claimed) foregroundClaimed = true
+        }
         runCatching {
             val mbrComponent = android.content.ComponentName(
                 this,
@@ -499,6 +526,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                     )
                     updateWakeLocks(state)
                     requestArtwork(state.current)
+                    PlaybackBeacon.update(state)
                     publishSystemState(state)
                     publishNotification(state)
                     publishWidget(state)
@@ -508,6 +536,20 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                     detectTransition(state)
                     themeRepository.updateNowPlayingArtwork(state.current?.title, state.current?.artist, state.current?.artworkUrl)
                 }
+        }
+        // Keep the cross-device beacon fresh even when no notification-level
+        // state change is emitted: the distinct filter deliberately ignores
+        // position ticks, but the beacon needs the live playhead every second.
+        scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val state = musicPlayer.state.value
+                if (state.current != null) {
+                    PlaybackBeacon.update(
+                        state.copy(positionMs = musicPlayer.progressState.value.positionMs),
+                    )
+                }
+            }
         }
         scope.launch {
             artworkRepository.resolved.collect { map ->
@@ -802,6 +844,20 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
+    private fun minimalPlaybackNotification(title: String, text: String): Notification {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        }
+        return builder
+            .setSmallIcon(R.drawable.ic_lastwave_logo_mono)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
     internal fun promoteForPlayback(): Boolean {
         if (isPlaybackForeground) return true
         // Browse-only Android Auto connections stay notification-free. A
@@ -820,15 +876,10 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         }.onFailure { firstError ->
             android.util.Log.w("MusicPlaybackService", "Rich startup notification rejected; retrying minimal", firstError)
         }.recoverCatching {
-            val minimal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(this, CHANNEL_ID)
-            } else {
-                @Suppress("DEPRECATION") Notification.Builder(this)
-            }.setSmallIcon(R.drawable.ic_lastwave_logo_mono)
-             .setContentTitle(musicPlayer.state.value.current?.title ?: "Onyx Music")
-             .setContentText(musicPlayer.state.value.current?.artist ?: "Music player")
-             .setOnlyAlertOnce(true)
-             .build()
+            val minimal = minimalPlaybackNotification(
+                title = musicPlayer.state.value.current?.title ?: "Onyx Music",
+                text = musicPlayer.state.value.current?.artist ?: "Music player",
+            )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -840,6 +891,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
             }
         }.isSuccess
         isPlaybackForeground = promoted
+        if (promoted) foregroundClaimed = true
         if (!promoted) {
             android.util.Log.w("MusicPlaybackService", "Foreground promotion refused by system")
         }
@@ -896,6 +948,11 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
             ACTION_REPEAT, ACTION_TOGGLE_REPEAT -> musicPlayer.cycleRepeatMode()
             ACTION_STOP -> musicPlayer.stopAndClear()
         }
+        // Any service start is also a repair point for a media notification the
+        // user or an OEM cleaner removed while playback kept running.
+        if (musicPlayer.state.value.current != null) {
+            publishNotification(musicPlayer.state.value, force = true)
+        }
         if (loggedAction != null) {
             com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
                 action = "media_action_result",
@@ -950,10 +1007,11 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         artworkJob?.cancel()
         spotifySilentMirrorManager.detach()
         WaveWidgetUpdater.setPlaybackServiceActive(false)
-        if (isPlaybackForeground) {
+        if (isPlaybackForeground || foregroundClaimed) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
             else @Suppress("DEPRECATION") stopForeground(true)
             isPlaybackForeground = false
+            foregroundClaimed = false
         }
         getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
         val releasedToken = platformSessionToken

@@ -290,7 +290,7 @@ fun DiscoverScreen(onBack: () -> Unit = {}, viewModel: DiscoverViewModel = hiltV
 
     miniTrayTrack?.let { tray ->
         TrackMiniTraySheet(
-            data = tray,
+            data = tray.copy(isRecommendation = true),
             onDismiss = { miniTrayTrack = null },
         )
     }

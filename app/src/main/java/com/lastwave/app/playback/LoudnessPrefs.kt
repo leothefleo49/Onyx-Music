@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -33,6 +34,8 @@ internal val Context.loudnessDataStore: DataStore<Preferences> by preferencesDat
 data class LoudnessSettings(
     val mode: LoudnessMode = LoudnessMode.OFF,
     val preampDb: Float = 0f,
+    /** 100 = untouched, up to 125 = +1.94 dB before the safety limiter. */
+    val boostPercent: Int = 100,
 )
 
 /**
@@ -48,6 +51,7 @@ class LoudnessPrefs @Inject constructor(
     private object Keys {
         val MODE = stringPreferencesKey("lw_loudness_mode")
         val PREAMP_DB = floatPreferencesKey("lw_loudness_preamp_db")
+        val BOOST_PERCENT = intPreferencesKey("lw_audio_boost_percent")
     }
 
     private val data: Flow<Preferences> = context.loudnessDataStore.data
@@ -61,6 +65,7 @@ class LoudnessPrefs @Inject constructor(
             LoudnessSettings(
                 mode = LoudnessMode.fromId(prefs[Keys.MODE]),
                 preampDb = sanitizePreamp(prefs[Keys.PREAMP_DB]),
+                boostPercent = sanitizeBoost(prefs[Keys.BOOST_PERCENT]),
             )
         }
         .stateIn(applicationScope, SharingStarted.Eagerly, LoudnessSettings())
@@ -73,6 +78,10 @@ class LoudnessPrefs @Inject constructor(
         .map { prefs -> sanitizePreamp(prefs[Keys.PREAMP_DB]) }
         .stateIn(applicationScope, SharingStarted.Eagerly, 0f)
 
+    val boostPercent: StateFlow<Int> = data
+        .map { prefs -> sanitizeBoost(prefs[Keys.BOOST_PERCENT]) }
+        .stateIn(applicationScope, SharingStarted.Eagerly, 100)
+
     suspend fun setMode(mode: LoudnessMode) {
         context.loudnessDataStore.edit { it[Keys.MODE] = mode.id }
     }
@@ -81,12 +90,19 @@ class LoudnessPrefs @Inject constructor(
         context.loudnessDataStore.edit { it[Keys.PREAMP_DB] = sanitizePreamp(preampDb) }
     }
 
+    suspend fun setBoostPercent(percent: Int) {
+        context.loudnessDataStore.edit { it[Keys.BOOST_PERCENT] = sanitizeBoost(percent) }
+    }
+
     private fun sanitizePreamp(value: Float?): Float =
         if (value != null && value.isFinite()) {
             value.coerceIn(-LOUDNESS_PREAMP_MAX_DB, LOUDNESS_PREAMP_MAX_DB)
         } else {
             0f
         }
+
+    private fun sanitizeBoost(value: Int?): Int =
+        (value ?: 100).coerceIn(100, 125)
 
     private companion object {
         const val TAG = "LoudnessPrefs"

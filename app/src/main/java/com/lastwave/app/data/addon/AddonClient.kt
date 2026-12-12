@@ -214,10 +214,10 @@ class AddonClient(
             val useStreamIntent = !isDownload || atmos || quality.equals("atmos", ignoreCase = true)
             if (useStreamIntent) {
                 reqBuilder.header("X-LW-Intent", "stream")
-                reqBuilder.header("User-Agent", "LastWave-Player/1.0")
+                reqBuilder.header("User-Agent", "OnyxMusic-Player/1.0")
             } else {
                 reqBuilder.header("X-LW-Intent", "download")
-                reqBuilder.header("User-Agent", "LastWave-Downloader/1.0")
+                reqBuilder.header("User-Agent", "OnyxMusic-Downloader/1.0")
             }
             signRequest(url, "GET", reqBuilder)
             val req = reqBuilder.build()

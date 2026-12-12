@@ -814,10 +814,10 @@
     <string name="set_discord_title">Богатое присутствие Discord</string>
     <string name="set_discord_on">Включите • ваш трек, качество и обложку в вашем профиле Discord.</string>
     <string name="set_discord_off">Выкл. • Onyx Music остается вне вашего профиля Discord.</string>
-    <string name="set_tg_sub">Присоединяйтесь к @clashprojects в Telegram</string>
+    <string name="set_tg_sub">Report bugs &amp; request features on GitHub</string>
     <string name="set_discord_support">Поддержка Дискорда</string>
-    <string name="set_discord_support_sub">Присоединяйтесь к нашему сообществу Discord</string>
-    <string name="set_more_apps_sub">Присоединяйтесь к @MaterialYouApp в Telegram</string>
+    <string name="set_discord_support_sub">Open an issue on GitHub</string>
+    <string name="set_more_apps_sub">View the latest Onyx Music releases</string>
     <string name="toast_no_browser_tg">Совместимый браузер или приложение Telegram недоступны.</string>
     <string name="toast_no_browser">Совместимый браузер не доступен</string>
     <string name="toast_no_browser_plain">Браузер недоступен</string>

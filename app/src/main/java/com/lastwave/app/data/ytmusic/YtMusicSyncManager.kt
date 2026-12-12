@@ -116,7 +116,10 @@ class YtMusicSyncManager @Inject constructor(
      * One full reconcile pass. Returns false when skipped (not connected /
      * sync disabled / already running) or when it failed outright.
      */
-    suspend fun syncNow(reason: String = "manual"): Boolean = preferences.playlistSyncMutex.withLock {
+    suspend fun syncNow(reason: String = "manual"): Boolean =
+        InnerTubeMusicApi.withBackgroundSync { syncNowInternal(reason) }
+
+    private suspend fun syncNowInternal(reason: String): Boolean = preferences.playlistSyncMutex.withLock {
         if (reason == "periodic" && isHeapUnderPressure()) {
             Log.d(TAG, "Skipping periodic YT sync under high heap pressure")
             return false

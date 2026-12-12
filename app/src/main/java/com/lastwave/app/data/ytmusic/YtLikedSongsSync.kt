@@ -8,6 +8,7 @@ import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.generate.StoredTrack
 import com.lastwave.app.data.generate.distinctSongs
 import com.lastwave.app.data.generate.isLocalFile
+import com.lastwave.app.data.generate.sameSongAs
 import com.lastwave.app.data.generate.toGenerated
 import com.lastwave.app.data.generate.toStored
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
@@ -107,7 +108,16 @@ internal fun reconcileLikedTracks(
     pending: List<PendingYouTubeLike>,
 ): List<GeneratedTrack> {
     val replaced = pending.flatMapTo(mutableSetOf()) { it.track.toGenerated().likedMarkers() }
-    val preservedLocal = local.filter { it.youtubeVideoIdOrNull() == null || !it.spotifyId.isNullOrBlank() }
+    // The same recording can be reported under a different YouTube upload
+    // (official video vs. album upload, region variant, re-upload). Comparing
+    // only video ids made the local heart look "removed" on every remote pull.
+    // Keep a local row when the remote snapshot contains the same song under
+    // another id; a genuinely absent song still propagates its removal.
+    val preservedLocal = local.filter { localTrack ->
+        localTrack.youtubeVideoIdOrNull() == null ||
+            !localTrack.spotifyId.isNullOrBlank() ||
+            remote.any { it.sameSongAs(localTrack) }
+    }
     return ((preservedLocal + remote).filterNot { it.isLikedIn(replaced) } +
         pending.filter { it.liked }.map { it.track.toGenerated() }).distinctSongs()
 }
@@ -246,7 +256,12 @@ class YtLikedSongsSync @Inject constructor(
             }
         }
 
-    internal suspend fun syncNow(respectRemoteCooldown: Boolean = false) = withContext(Dispatchers.IO) {
+    internal suspend fun syncNow(respectRemoteCooldown: Boolean = false): Unit =
+        InnerTubeMusicApi.withBackgroundSync {
+            syncNowInternal(respectRemoteCooldown)
+        }
+
+    private suspend fun syncNowInternal(respectRemoteCooldown: Boolean) = withContext(Dispatchers.IO) {
         syncMutex.withLock sync@ {
             val connection = auth.awaitLoadedConnection()
             val account = connection.likeAccountKey()

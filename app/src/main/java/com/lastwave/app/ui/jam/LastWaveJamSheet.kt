@@ -57,6 +57,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -108,6 +109,7 @@ fun LastWaveJamSheet(
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val cooldownUntil by viewModel.cooldownUntilMs.collectAsStateWithLifecycle()
     val roomCounts by viewModel.roomCounts.collectAsStateWithLifecycle()
+    val outputMuted by viewModel.outputMuted.collectAsStateWithLifecycle()
     val locked = cooldownUntil > 0L
     LaunchedEffect(uiState.isConnected) {
         while (!uiState.isConnected) {
@@ -676,6 +678,35 @@ fun LastWaveJamSheet(
                             }
                         }
                     }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Play sound on this device",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            if (outputMuted) {
+                                "Muted — following the room. Turn on to join the audio at the live position."
+                            } else {
+                                "Audio output is on. Turn off to keep this device silent while staying in sync."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = !outputMuted,
+                        onCheckedChange = { viewModel.setOutputMuted(!it) },
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))

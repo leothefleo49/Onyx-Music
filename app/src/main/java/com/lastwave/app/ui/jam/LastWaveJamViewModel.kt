@@ -87,6 +87,15 @@ class LastWaveJamViewModel @Inject constructor(
     /** Live listener counts for the always-on rooms, keyed by room code. */
     val roomCounts: StateFlow<Map<String, Int>> = _roomCounts.asStateFlow()
 
+    private val _outputMuted = MutableStateFlow(false)
+    /** False while this device follows the room silently (no speaker output). */
+    val outputMuted: StateFlow<Boolean> = _outputMuted.asStateFlow()
+
+    fun setOutputMuted(muted: Boolean) {
+        _outputMuted.value = muted
+        jamPlaybackSync.setOutputMuted(muted)
+    }
+
     fun refreshRoomCounts() {
         viewModelScope.launch {
             val counts = jamRepository.fetchRoomCounts()
@@ -201,6 +210,15 @@ class LastWaveJamViewModel @Inject constructor(
     )
 
     init {
+        // A muted follower returns to normal the moment the room ends.
+        viewModelScope.launch {
+            jamRepository.sessionState.collect { session ->
+                if (session !is JamSessionState.Active && _outputMuted.value) {
+                    _outputMuted.value = false
+                    jamPlaybackSync.setOutputMuted(false)
+                }
+            }
+        }
         // Hydrate saved preferences
         viewModelScope.launch {
             settingsPreferences.settings.collect { settings ->

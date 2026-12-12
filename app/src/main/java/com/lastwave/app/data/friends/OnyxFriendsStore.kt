@@ -109,7 +109,7 @@ class OnyxFriendsStore @Inject constructor(
 
     fun buildInviteMessage(): String {
         val p = _profile.value
-        return "Add me on Onyx Music! My friend code is ${p.friendCode} (@${p.handle}).\nGet Onyx Music: https://github.com/leothefleo49/Onyx-Music/releases/latest"
+        return "Add me on Onyx Music! My friend code is ${p.friendCode} (@${p.handle})."
     }
 
     fun setPendingInviteFromUri(uri: Uri) {

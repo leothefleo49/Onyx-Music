@@ -78,6 +78,9 @@ data class TrackMiniTrayData(
     val sourceLabel: String = "Onyx",
     val onPlay: (() -> Unit)? = null,
     val durationMs: Long? = null,
+    /** Only mixes/radio/feed rows get "Don't recommend again"; search, stats,
+     *  playlists and downloaded/library rows are user-intent, not suggestions. */
+    val isRecommendation: Boolean = false,
 ) {
     fun toPlayable(): PlayableTrack = PlayableTrack(
         title = title,
@@ -271,11 +274,14 @@ fun TrackMiniTraySheet(
                         }
                     }
                 }
-                // 8. Don't recommend again
-                add { pos ->
-                    MiniTrayRow(Icons.Filled.Block, "Don't recommend again", position = pos) {
-                        exclusionViewModel.exclude(playable)
-                        onDismiss()
+                // 8. Don't recommend again (suggestions only; never a song the
+                // user searched for or already keeps in a playlist).
+                if (data.isRecommendation) {
+                    add { pos ->
+                        MiniTrayRow(Icons.Filled.Block, "Don't recommend again", position = pos) {
+                            exclusionViewModel.exclude(playable)
+                            onDismiss()
+                        }
                     }
                 }
             }

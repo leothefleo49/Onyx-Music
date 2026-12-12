@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.6.18] - 2026-12-11
+
+### Playback
+* **No more 5-second foreground-service crash** (`MusicPlaybackService`): the service claims its foreground notification in `onCreate` before the media session/artwork/Hilt setup, so pressing Play from Home cannot trip `ForegroundServiceDidNotStartInTimeException`.
+* **Downloaded songs resume instantly** (`MusicPlayer`): local files no longer go through the Bluetooth re-anchor seek on resume, and a transient `ENDED` during an external (Tesla/Bluetooth) Play is held at the resumed position instead of advancing a track.
+* **Playlist end is explicit** (`MusicPlayer`): with autoplay off the queue now parks on the first song of the played order, paused, and persists a `Playlist ended` state across restarts instead of leaving the player on the last song.
+* **Audio boost** (`LoudnessStage`, `AudioEffectsEngine`): a bounded 100–125% output boost with peak safety, exposed in the player audio sheet.
+
+### Library & lyrics
+* **Likes survive aliases** (`YtLikedSongsSync`): a remote snapshot no longer drops a local heart when the same recording is reported under another YouTube upload id.
+* **Per-song lyrics source** (`TrackOverride`, `PlayerViewModel`): the source chosen in the lyrics sheet is saved for that song and restored on every play.
+* **Per-song explicit handling** (`TrackOverride`, `MusicPlayer`): Default / Play explicit / Prefer clean / Clean only, with E badges and automatic clean-version lookup.
+* **Recommendation exclusions are scoped** (`TrackMiniTraySheet`, `FullPlayer`): "Don't recommend again" only appears for feed/radio/discovery suggestions, never for search results, playlists or stats.
+
+### Video & diagnostics
+* **Manual video search in the picker** (`SyncedVideoRepository`, `SyncedVideoViewModel`): when automatic matches miss, search YouTube from the picker without pasting a link.
+* **Diagnostics keep scanning** (`PlaylistDiagnosticSheet`, `SettingsViewModel`): backing out of the sheet no longer cancels an in-flight scan; the result is waiting when it is reopened. The playlist diagnostic entry also appears under Developer Options.
+
+## [1.6.10] - 2026-12-09
+
+### Stops the repeated full-library upload
+* **One hash for change detection** (`OnyxSyncManager`): own-write, remote-apply and conflict paths stored the raw JSON payload in the sync hash field while the push path compared a SHA-256 hash. The mismatch made every document look changed and re-upload it every few seconds. All paths now use the same `hashPayload()` helper.
+* **Hub compaction**: 152,342 duplicate change rows were reduced to the latest 545 documents (360 MB → 2.6 MB). Devices that are behind still receive the latest version of every document.
+
+### Pairing identity
+* **PC self-claim reuses the host device** (`handlePairClaim`): a Windows claim from the Hub PC itself updates the stable host identity instead of inserting a second Windows device.
+* **Host-session lockdown** (`isLocalRequest`): loopback-only host adoption now rejects requests carrying public-proxy forwarding headers, so Tailscale Funnel traffic cannot adopt the host token.
+
+### Background YouTube Music sync
+* **Sync requests bypass the background metadata pause**: `YtMusicSyncManager`, `YtLikedSongsSync` and `YtMusicLibraryManager` mark their InnerTube calls, so playlist reconciliation and Liked Music browse no longer fail with `Onyx metadata paused while app is in background`.
+* Abandoned feed/search/transcript requests from the UI still pause after 3 seconds in the background.
+
 ## [1.6.1.3] - 2026-12-08
 
 ### Stops the 24/7 background sync storm

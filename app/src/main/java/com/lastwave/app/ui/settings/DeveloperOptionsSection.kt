@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -66,7 +67,9 @@ import kotlinx.coroutines.withContext
  *  - 1-tap Share or Save `.zip` debug bundle to send directly for debugging.
  */
 @Composable
-internal fun DeveloperOptionsContent() {
+internal fun DeveloperOptionsContent(
+    onOpenPlaylistDiagnostics: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -250,6 +253,17 @@ internal fun DeveloperOptionsContent() {
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
+            }
+        }
+
+        onOpenPlaylistDiagnostics?.let { openDiagnostics ->
+            FilledTonalButton(
+                onClick = openDiagnostics,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Playlist scan, exact backup & reversible fix")
             }
         }
 

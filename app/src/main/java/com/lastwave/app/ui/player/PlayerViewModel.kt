@@ -668,7 +668,14 @@ class PlayerViewModel @Inject constructor(
                     currentTrackLyricsKey = key
                     currentTrackLyricsSongIdentity = songIdentity
                     if (songChanged) {
-                        spotLyricsOverride = Pair(null, emptySet())
+                        // A per-song source chosen from the lyrics sheet is a
+                        // durable preference, not a one-session override.
+                        val savedProvider = track?.let { t ->
+                            val key = com.lastwave.app.data.local.trackOverrideKey(t.title, t.artist, t.videoId)
+                            trackOverridesRepository.overrides.first()[key]?.lyricsProviderId
+                        }?.let { com.lastwave.app.data.local.LyricsProvider.fromId(it) }
+                            ?.takeIf { it != com.lastwave.app.data.local.LyricsProvider.AUTO }
+                        spotLyricsOverride = Pair(savedProvider, emptySet())
                         probeLyricsJob?.cancel()
                         _lyricsProviderStatuses.value = emptyMap()
                     }
@@ -811,6 +818,21 @@ class PlayerViewModel @Inject constructor(
         val track = player.state.value.current ?: return
         spotLyricsOverride = Pair(provider, emptySet())
         loadLyrics(track, forceRefresh = true, overrideProvider = provider, excludedProviders = emptySet())
+        viewModelScope.launch {
+            val key = com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+            val current = trackOverridesRepository.overrides.first()[key]
+                ?: com.lastwave.app.data.local.TrackOverride(
+                    id = key,
+                    title = track.title,
+                    artist = track.artist,
+                )
+            trackOverridesRepository.setOverride(
+                current.copy(
+                    lyricsProviderId = provider.id
+                        .takeIf { provider != com.lastwave.app.data.local.LyricsProvider.AUTO },
+                ),
+            )
+        }
     }
 
     fun tryAnotherLyricsSource() {

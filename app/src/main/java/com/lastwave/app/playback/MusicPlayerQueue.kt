@@ -371,6 +371,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
     forceReResolve: Boolean = false,
     allowLocalDownloads: Boolean = true,
     manualNavigation: Boolean = false,
+    allowCleanSearch: Boolean = true,
 ) {
         if (index !in 0 until player.mediaItemCount) {
             playPendingQueueItem(index, _state.value)
@@ -393,7 +394,89 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
         unavailableSkipJob?.cancel()
         unavailableSkipJob = null
         val mediaItem = player.getMediaItemAt(index)
-        val track = mediaItem.toPlayableTrack()
+        val originalTrack = mediaItem.toPlayableTrack()
+        val explicitHandling = explicitHandlingFor(originalTrack)
+        // No pinned clean id yet: look one up on the network before opening
+        // the explicit stream. Only explicit songs with a clean preference pay
+        // this extra search; everything else keeps the existing fast path.
+        if (allowCleanSearch &&
+            originalTrack.isExplicit &&
+            explicitHandling != com.lastwave.app.data.local.ExplicitHandling.PLAY_EXPLICIT &&
+            pinnedCleanVideoIdFor(originalTrack) == null &&
+            !originalTrack.isLocalTrack()
+        ) {
+            ensureForegroundService()
+            playRequest?.cancel()
+            val searchGeneration = playRequestGeneration.incrementAndGet()
+            playRequest = applicationScope.launch(Dispatchers.IO) {
+                val clean = runCatching {
+                    innerTube.findBestMatchOrNull(
+                        title = "${originalTrack.title} clean",
+                        artist = originalTrack.artist,
+                        prefetchStreams = false,
+                        expectedDurationMs = originalTrack.durationMs,
+                    )
+                }.getOrNull()
+                withContext(Dispatchers.Main.immediate) {
+                    if (searchGeneration != playRequestGeneration.get() ||
+                        index !in 0 until player.mediaItemCount
+                    ) {
+                        return@withContext
+                    }
+                    if (clean != null) {
+                        val cleanTrack = originalTrack.copy(
+                            videoId = clean.videoId,
+                            internalTrackId = clean.videoId,
+                            isExplicit = false,
+                        )
+                        replaceMediaItemPreservingShuffle(index, cleanTrack.toMediaItem())
+                        resolveAndPlayQueueItem(
+                            index = index,
+                            startPositionMs = startPositionMs,
+                            forceReResolve = true,
+                            allowLocalDownloads = allowLocalDownloads,
+                            manualNavigation = manualNavigation,
+                            allowCleanSearch = false,
+                        )
+                    } else if (explicitHandling == com.lastwave.app.data.local.ExplicitHandling.CLEAN_ONLY) {
+                        _state.update {
+                            it.copy(
+                                current = originalTrack,
+                                currentIndex = index,
+                                isPlaying = false,
+                                isBuffering = false,
+                                error = "No clean version found for \"${originalTrack.title}\"",
+                            )
+                        }
+                        persistPlaybackSession(immediate = true)
+                    } else {
+                        resolveAndPlayQueueItem(
+                            index = index,
+                            startPositionMs = startPositionMs,
+                            forceReResolve = forceReResolve,
+                            allowLocalDownloads = allowLocalDownloads,
+                            manualNavigation = manualNavigation,
+                            allowCleanSearch = false,
+                        )
+                    }
+                }
+            }
+            return
+        }
+        val track = applyExplicitPreference(originalTrack)
+        if (track == null) {
+            _state.update {
+                it.copy(
+                    current = originalTrack,
+                    currentIndex = index,
+                    isPlaying = false,
+                    isBuffering = false,
+                    error = "Clean version not available for \"${originalTrack.title}\"",
+                )
+            }
+            persistPlaybackSession(immediate = true)
+            return
+        }
         PlaybackStartupLog.begin(
             trackId = track.internalTrackId?.takeIf { it.isNotBlank() } ?: track.videoId.orEmpty(),
             youtubeVideoId = track.videoId,
@@ -487,6 +570,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                 isPlaying = true,
                 isBuffering = true,
                 error = null,
+                playlistEnded = false,
                 // New track owns its badge: clear quality so the pill never
                 // shows the previous song's format, and never lets a stale
                 // explicit badge shield a generic publish via the

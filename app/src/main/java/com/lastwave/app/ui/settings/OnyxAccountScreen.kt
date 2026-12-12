@@ -61,6 +61,8 @@ import com.lastwave.app.data.onyx.OnyxAccountState
 import com.lastwave.app.data.onyx.OnyxDeviceDto
 import com.lastwave.app.data.onyx.OnyxSyncStatus
 import com.lastwave.app.ui.common.safeDrawingBottomPadding
+import com.lastwave.app.ui.jam.LastWaveJamSheet
+import com.lastwave.app.ui.jam.LastWaveJamViewModel
 import com.lastwave.app.ui.player.LocalMiniPlayerScrollClearance
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -71,6 +73,7 @@ import java.util.Locale
 fun OnyxAccountScreen(
     onBack: () -> Unit,
     viewModel: OnyxAccountViewModel = hiltViewModel(),
+    jamViewModel: LastWaveJamViewModel = hiltViewModel(),
 ) {
     val account by viewModel.account.collectAsStateWithLifecycle()
     val status by viewModel.syncStatus.collectAsStateWithLifecycle()
@@ -82,8 +85,12 @@ fun OnyxAccountScreen(
     var password by rememberSaveable { mutableStateOf("") }
     var displayName by rememberSaveable { mutableStateOf("") }
     var createAccount by rememberSaveable { mutableStateOf(false) }
-    var pairMode by rememberSaveable { mutableStateOf(false) }
+    // Pairing is the primary setup path. Opening on the password form made a
+    // fresh install look like it required an account even though pairing is
+    // all a device needs.
+    var pairMode by rememberSaveable { mutableStateOf(true) }
     var pairCode by rememberSaveable { mutableStateOf("") }
+    var showJamSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(account.baseUrl) {
         if (server.isBlank() && account.baseUrl.isNotBlank()) server = account.baseUrl
@@ -222,6 +229,7 @@ fun OnyxAccountScreen(
                         onWifiOnly = viewModel::setWifiOnly,
                     )
                 }
+                item { PlaybackModesCard(onOpenJam = { showJamSheet = true }) }
                 item {
                     PairAnotherDeviceCard(
                         info = pairInfo,
@@ -244,6 +252,56 @@ fun OnyxAccountScreen(
                         Text("Sign out of Onyx Hub")
                     }
                 }
+            }
+        }
+    }
+
+    if (showJamSheet) {
+        LastWaveJamSheet(
+            viewModel = jamViewModel,
+            onDismiss = { showJamSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun PlaybackModesCard(onOpenJam: () -> Unit) {
+    Card(shape = RoundedCornerShape(24.dp)) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "Playback across devices",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                "Library sync is always on. Choose how the sound comes out:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "• Independent — each device plays its own queue and song.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "• Together — both devices play the same song, in sync.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "• One output — stay in sync, but mute one device's speaker.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "Open Onyx Jam, then use “Play sound on this device” to choose one output or both.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = onOpenJam,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Filled.Devices, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Open Onyx Jam")
             }
         }
     }
@@ -279,9 +337,9 @@ private fun SignInCard(
             )
             Text(
                 if (pairMode) {
-                    "On the PC, open Onyx Desktop → Settings → Integrations → Onyx Account & Sync → Phone setup. Type the 8-digit code here."
+                    "Enter the 8-digit code from Onyx Desktop → Settings → Integrations → Onyx Account & Sync. Leave the address blank and Onyx finds your Hub automatically — on this Wi-Fi or anywhere else."
                 } else {
-                    "On the PC, open Onyx Desktop → Settings → Integrations → Onyx Account & Sync to create the account and see the Hub address."
+                    "Advanced: use the Hub username and password only if you set them up yourself. Pairing is the normal setup path."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -296,7 +354,7 @@ private fun SignInCard(
                 Text("Quick pair on this Wi-Fi")
             }
             Text(
-                "Phone and PC nearby on the same Wi-Fi: tap once, no address or code needed. For other Wi-Fi networks, keep Tailscale on on your phone and Onyx will use the PC's Tailscale address automatically.",
+                "On the same Wi-Fi, Quick pair is one tap. Away from home, use the 8-digit code: the phone looks up the Hub's public HTTPS address automatically.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -304,8 +362,8 @@ private fun SignInCard(
             OutlinedTextField(
                 value = server,
                 onValueChange = onServerChange,
-                label = { Text("Onyx Hub address") },
-                placeholder = { Text("http://192.168.1.223:3769") },
+                label = { Text("Hub address (optional)") },
+                placeholder = { Text("Leave blank to find automatically") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
@@ -426,6 +484,7 @@ private fun SyncCard(
     onSyncNow: () -> Unit,
     onUpload: () -> Unit,
 ) {
+    var showTailscaleHelp by remember { mutableStateOf(false) }
     Card(shape = RoundedCornerShape(24.dp)) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -455,6 +514,31 @@ private fun SyncCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            TextButton(
+                onClick = { showTailscaleHelp = true },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+            ) {
+                Text("How to set up remote sync (Tailscale)")
+            }
+            if (showTailscaleHelp) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showTailscaleHelp = false },
+                    title = { Text("Remote sync with Tailscale") },
+                    text = {
+                        Text(
+                            "1. Install Tailscale on the PC and this phone, and sign in to the same tailnet.\n\n" +
+                                "2. On the PC, run 'tailscale ip -4' and copy the 100.x address.\n\n" +
+                                "3. Keep Onyx Desktop running, then pair this phone with that 100.x address and the short code from Settings → Integrations → Onyx Account & Sync → Pair another device.\n\n" +
+                                "4. Away from home, leave Tailscale connected. Onyx tries your home Wi-Fi first and falls back to the 100.x address.\n\n" +
+                                "No port forwarding is needed. If it still cannot connect, check that both devices show Connected in Tailscale and that the PC firewall allows the Onyx Hub port on the Tailscale adapter.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showTailscaleHelp = false }) { Text("Got it") }
+                    },
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = onSyncNow, modifier = Modifier.weight(1f)) {
                     Text("Sync now")

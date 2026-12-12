@@ -1209,9 +1209,13 @@ internal fun FullPlayer(
                             // True horizontal center across the full header width: displays the
                             // album name (never "NOW PLAYING" and never fading away), with smooth
                             // marquee scrolling when long.
-                            val albumOrSource = track.album?.takeIf { it.isNotBlank() }
-                                ?: state.sourceLabel.takeIf { it.isNotBlank() }
-                                ?: "Onyx"
+                            val albumOrSource = if (state.playlistEnded) {
+                                "Playlist ended · play to restart"
+                            } else {
+                                track.album?.takeIf { it.isNotBlank() }
+                                    ?: state.sourceLabel.takeIf { it.isNotBlank() }
+                                    ?: "Onyx"
+                            }
                             val headerText = when (currentTab) {
                                 FullPlayerTab.NOW_PLAYING -> albumOrSource
                                 FullPlayerTab.LYRICS -> "${track.title} • ${track.artist}"
@@ -1980,19 +1984,39 @@ internal fun FullPlayer(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Column(Modifier.weight(1f)) {
-                                            Text(
-                                                track.title,
-                                                style = MaterialTheme.typography.headlineSmall.copy(
-                                                    letterSpacing = (-0.35).sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                ),
-                                                color = Color.White,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .scrollMarquee(enabled = windowActive),
-                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    track.title,
+                                                    style = MaterialTheme.typography.headlineSmall.copy(
+                                                        letterSpacing = (-0.35).sp,
+                                                        fontWeight = FontWeight.ExtraBold,
+                                                    ),
+                                                    color = Color.White,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .scrollMarquee(enabled = windowActive),
+                                                )
+                                                if (track.isExplicit) {
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Surface(
+                                                        shape = RoundedCornerShape(5.dp),
+                                                        color = Color.White.copy(alpha = 0.18f),
+                                                    ) {
+                                                        Text(
+                                                            "E",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color.White,
+                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Spacer(Modifier.height(4.dp))
                                             val splitArtists = remember(track.artist) {
                                                 com.lastwave.app.util.ArtistHelper.splitArtists(track.artist)
@@ -2193,7 +2217,11 @@ internal fun FullPlayer(
             target = TrackMenuTarget.Track(track.title, track.artist, ""),
             capabilities = TrackMenuCapabilities(
                 showDeleteScrobble = false,
-                showRecommendationExclusion = true,
+                // Only a suggestion can be excluded. A playlist/search/album
+                // row is user intent and must never offer "Don't recommend".
+                showRecommendationExclusion = state.sourceLabel.trim().lowercase() in setOf(
+                    "", "onyx", "home", "discover", "feed", "radio",
+                ),
                 showPlayAction = false,
             ),
             playableTrack = track,

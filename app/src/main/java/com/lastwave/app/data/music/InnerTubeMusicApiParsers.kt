@@ -96,6 +96,20 @@ internal fun InnerTubeMusicApi.parseSongRenderers(root: JsonElement): List<YouTu
         return songs.distinctBy { it.videoId }.filter { it.videoId.isNotBlank() }
     }
 
+/**
+ * YouTube Music marks explicit uploads with a badge renderer rather than a
+ * boolean field. Keep the check on the badge subtree so a title that merely
+ * contains the word "explicit" cannot create a false E.
+ */
+private fun JsonObject.badgesSayExplicit(): Boolean {
+    val badges = array("badges") ?: return false
+    return badges.any { badge ->
+        val text = badge.toString()
+        text.contains("MUSIC_BADGE_LABEL_EXPLICIT", ignoreCase = true) ||
+            text.contains("\"label\":\"Explicit\"", ignoreCase = true)
+    }
+}
+
 internal fun InnerTubeMusicApi.parseVideoRenderer(renderer: JsonObject): YouTubeMusicTrack? {
         val videoId = renderer.string("videoId") ?: return null
         val title = renderer.obj("title")?.array("runs")?.joinToString("") { it.asObject()?.string("text").orEmpty() }
@@ -108,7 +122,10 @@ internal fun InnerTubeMusicApi.parseVideoRenderer(renderer: JsonObject): YouTube
             ?: renderer.string("lengthSeconds")?.toIntOrNull()
         val thumbnails = renderer.obj("thumbnail")?.array("thumbnails")
         val artwork = thumbnails?.lastOrNull()?.asObject()?.string("url")?.highResolutionArtwork()
-        return YouTubeMusicTrack(videoId, title, artist, null, artwork, duration)
+        return YouTubeMusicTrack(
+            videoId, title, artist, null, artwork, duration,
+            isExplicit = renderer.badgesSayExplicit(),
+        )
     }
 
     /** Home carousels use compact two-row cards. Only cards whose own
@@ -586,7 +603,10 @@ internal fun InnerTubeMusicApi.parseCardShelfSong(renderer: JsonObject): YouTube
         }?.string("text")
         val duration = subRuns.mapNotNull { it.string("text") }.firstNotNullOfOrNull(::parseDuration)
         val artwork = extractThumbnailsUrl(renderer)
-        return YouTubeMusicTrack(videoId, title, artist, album, artwork, duration)
+        return YouTubeMusicTrack(
+            videoId, title, artist, album, artwork, duration,
+            isExplicit = renderer.badgesSayExplicit(),
+        )
     }
 
 internal fun InnerTubeMusicApi.parseTwoRowSong(renderer: JsonObject): YouTubeMusicTrack? {
@@ -618,7 +638,10 @@ internal fun InnerTubeMusicApi.parseTwoRowSong(renderer: JsonObject): YouTubeMus
                 ?.lastOrNull()?.asObject()?.string("url")?.let {
                     if (it.startsWith("//")) "https:$it" else it
                 }?.highResolutionArtwork()
-        return YouTubeMusicTrack(videoId, title, artist, album, artwork, duration)
+        return YouTubeMusicTrack(
+            videoId, title, artist, album, artwork, duration,
+            isExplicit = renderer.badgesSayExplicit(),
+        )
     }
 
 internal fun InnerTubeMusicApi.parsePlaylistVideoRenderer(renderer: JsonObject): YouTubeMusicTrack? {
@@ -632,7 +655,10 @@ internal fun InnerTubeMusicApi.parsePlaylistVideoRenderer(renderer: JsonObject):
         val thumbnails = renderer.obj("thumbnail")?.array("thumbnails")
         val artwork = thumbnails?.lastOrNull()?.asObject()?.string("url")?.highResolutionArtwork()
             ?: extractThumbnailsUrl(renderer)
-        return YouTubeMusicTrack(videoId, title, artist, null, artwork, duration)
+        return YouTubeMusicTrack(
+            videoId, title, artist, null, artwork, duration,
+            isExplicit = renderer.badgesSayExplicit(),
+        )
     }
 
     /**
@@ -721,7 +747,10 @@ internal fun InnerTubeMusicApi.parsePlaylistPanelSong(renderer: JsonObject): You
                 ?.lastOrNull()?.asObject()?.string("url")?.let {
                     if (it.startsWith("//")) "https:$it" else it
                 }?.highResolutionArtwork()
-        return YouTubeMusicTrack(videoId, title, artist, album, artwork, duration)
+        return YouTubeMusicTrack(
+            videoId, title, artist, album, artwork, duration,
+            isExplicit = renderer.badgesSayExplicit(),
+        )
     }
 
 internal fun InnerTubeMusicApi.parseSong(renderer: JsonObject): YouTubeMusicTrack? {
@@ -765,7 +794,10 @@ internal fun InnerTubeMusicApi.parseSong(renderer: JsonObject): YouTubeMusicTrac
         val duration = allDetailRuns.mapNotNull { it.string("text") }.firstNotNullOfOrNull(::parseDuration)
             ?: renderer.string("lengthSeconds")?.toIntOrNull()
         val artwork = extractThumbnailsUrl(renderer)
-        return YouTubeMusicTrack(videoId, title, artist, album, artwork, duration)
+        return YouTubeMusicTrack(
+            videoId, title, artist, album, artwork, duration,
+            isExplicit = renderer.badgesSayExplicit(),
+        )
     }
 
 internal fun InnerTubeMusicApi.parseEntityRenderers(root: JsonElement, kind: YouTubeMusicEntityKind): List<YouTubeMusicEntity> {

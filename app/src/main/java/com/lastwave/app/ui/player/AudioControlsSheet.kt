@@ -360,6 +360,8 @@ internal fun AudioControlsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptics = LocalHapticFeedback.current
+    val boostViewModel: AudioBoostViewModel = hiltViewModel()
+    val boostPercent by boostViewModel.percent.collectAsStateWithLifecycle()
     var isLocked by remember { mutableStateOf(true) }
     var currentSpeed by remember(state.speed) { mutableFloatStateOf(state.speed) }
     var currentPitch by remember(state.pitch) { mutableFloatStateOf(state.pitch) }
@@ -546,6 +548,58 @@ internal fun AudioControlsSheet(
                         onVolumeChange = player::setAppVolume,
                         isTranslucent = false,
                         primaryColor = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            // 2b. Audio Boost: deliberately bounded. +1.94 dB at 125% and the
+            // native peak clamp are the safety rails, not a loudness-war tool.
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Audio Boost",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        ) {
+                            Text(
+                                text = "$boostPercent%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Slider(
+                        value = boostPercent.toFloat(),
+                        onValueChange = { boostViewModel.setPercent(it.roundToInt().coerceIn(100, 125)) },
+                        valueRange = 100f..125f,
+                        steps = 24,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                        ),
+                    )
+                    Text(
+                        text = "100% is unchanged. Higher settings can clip loud masters; use with caution and lower it if the audio distorts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
