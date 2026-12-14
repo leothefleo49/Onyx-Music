@@ -168,6 +168,9 @@ internal fun MusicPlayer.restorePlaybackSession(): Boolean {
             return false
         }
         val restoredIndex = session.currentIndex.coerceIn(restoredQueue.indices)
+        userQueuedKeys.clear()
+        val restoredKeys = restoredQueue.mapTo(mutableSetOf()) { it.mediaIdKey() }
+        userQueuedKeys.addAll(session.userQueuedKeys.filter { it in restoredKeys })
         discoverQueueActive = session.isEndlessQueue && session.sourceLabel == "Discover"
         radioQueueActive = session.isEndlessQueue && session.sourceLabel != "Discover" && autoplaySimilarEnabled
         val restoredDuration = session.durationMs.takeIf { it > 0L }
@@ -292,6 +295,9 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
         val posBucket = if (immediate) livePosMs else (livePosMs / POSITION_PERSIST_INTERVAL_MS)
         val signature = buildString {
             append(persistedQueue.size).append('|')
+            // Same-length reorder/replacement must still reach disk.
+            persistedQueue.forEach { append(it.mediaIdKey()).append('\u001f') }
+            append('|')
             append(persistedIndex).append('|')
             append(persistedQueue[persistedIndex].queueKey()).append('|')
             append(posBucket).append('|')
@@ -303,6 +309,7 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
             append(snapshot.pitch).append('|')
             append(snapshot.playlistEnded).append('|')
             append(persistedShuffleOrder.hashCode())
+            append('|').append(userQueuedKeys.sorted().joinToString("\u001f"))
         }
         if (!immediate && signature == lastPersistedSignature) return
         val currentDuration = snapshot.durationMs.takeIf { it > 0L }
@@ -321,6 +328,7 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
             durationMs = currentDuration,
             shuffleOrder = persistedShuffleOrder,
             playlistEnded = snapshot.playlistEnded,
+            userQueuedKeys = userQueuedKeys.filter { key -> persistedQueue.any { it.mediaIdKey() == key } },
         )
         lastPersistedSignature = signature
         val generation = ++persistenceGeneration

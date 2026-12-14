@@ -181,7 +181,7 @@ data class PlayableTrack(
 
 @Serializable
 internal data class PersistedPlaybackSession(
-    val version: Int = 2,
+    val version: Int = 3,
     val queue: List<PlayableTrack>,
     val currentIndex: Int,
     val positionMs: Long,
@@ -196,6 +196,8 @@ internal data class PersistedPlaybackSession(
     val shuffleOrder: List<Int> = emptyList(),
     /** The queue ran out with autoplay off: parked at the first song, paused. */
     val playlistEnded: Boolean = false,
+    /** Track keys in the explicit user-added queue block. */
+    val userQueuedKeys: List<String> = emptyList(),
 )
 
 @androidx.compose.runtime.Immutable

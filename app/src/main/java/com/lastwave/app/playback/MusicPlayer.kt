@@ -422,7 +422,7 @@ class MusicPlayer @Inject constructor(
      */
     internal val playJournal = PlayJournal()
     /** mediaIdKeys inserted by the user via play-next / add-to-queue this queue context. */
-    private val userQueuedKeys = mutableSetOf<String>()
+    internal val userQueuedKeys = mutableSetOf<String>()
     /** Guards the near-end late-preload so it fires once per upcoming item. */
     private var latePreloadKey: String? = null
     /** Last steady-state preload retry (elapsedRealtime); throttles the 30s ensure. */
@@ -3974,7 +3974,7 @@ class MusicPlayer @Inject constructor(
         }
     }
 
-    /** Appends multiple tracks to the active queue without stopping or restarting current playback. */
+    /** Adds multiple explicit tracks after the manual queue block, before the source playlist remainder. */
     fun appendTracksToQueue(tracks: List<PlayableTrack>) = onMain {
         if (tracks.isEmpty()) return@onMain
         val seenQueueKeys = (0 until player.mediaItemCount).mapTo(mutableSetOf()) {
@@ -3984,21 +3984,43 @@ class MusicPlayer @Inject constructor(
             track.title.isNotBlank() && track.artist.isNotBlank() && seenQueueKeys.add(track.queueKey())
         }
         if (fresh.isEmpty()) return@onMain
-        fresh.forEach { userQueuedKeys.add(it.mediaIdKey()) }
-
         if (isCasting) {
-            _state.update { it.copy(queue = it.queue + fresh) }
+            _state.update { snapshot ->
+                val queue = snapshot.queue.toMutableList()
+                var insertIndex = (snapshot.currentIndex + 1).coerceIn(0, queue.size)
+                while (insertIndex < queue.size && queue[insertIndex].mediaIdKey() in userQueuedKeys) {
+                    insertIndex++
+                }
+                fresh.forEach { userQueuedKeys.add(it.mediaIdKey()) }
+                queue.addAll(insertIndex, fresh)
+                snapshot.copy(queue = queue)
+            }
             persistPlaybackSession()
         } else {
             val wasEmpty = player.mediaItemCount == 0
             val wasEnded = player.playbackState == Player.STATE_ENDED
             val previousCount = player.mediaItemCount
-            appendToQueueEnd(fresh.map(PlayableTrack::toMediaItem))
-            refresh(player)
             val currentIndex = player.currentMediaItemIndex
+            var insertIndex = (currentIndex + 1).coerceIn(0, player.mediaItemCount)
+            while (insertIndex < player.mediaItemCount &&
+                player.getMediaItemAt(insertIndex).mediaId in userQueuedKeys
+            ) {
+                insertIndex++
+            }
+            fresh.forEach { userQueuedKeys.add(it.mediaIdKey()) }
+            player.addMediaItems(insertIndex, fresh.map(PlayableTrack::toMediaItem))
+            fresh.indices.forEach { offset ->
+                val insertedIndex = insertIndex + offset
+                placeInsertedIndexInShuffleOrder(
+                    index = insertedIndex,
+                    last = false,
+                    afterQueueIndex = if (offset == 0) (insertIndex - 1).coerceAtLeast(0) else insertedIndex - 1,
+                )
+            }
+            refresh(player)
             enrichUpcomingQueue(currentIndex.coerceAtLeast(0))
             if (wasEmpty || (wasEnded && currentIndex >= previousCount - 1)) {
-                player.seekToDefaultPosition(previousCount)
+                player.seekToDefaultPosition(insertIndex)
                 player.prepare()
                 player.play()
             }
@@ -5342,7 +5364,11 @@ class MusicPlayer @Inject constructor(
     }
     fun clearUpcoming() = onMain {
         if (isCasting) {
-            _state.update { it.copy(queue = it.queue.take(it.currentIndex + 1), isEndlessQueue = false) }
+            _state.update { snapshot ->
+                val queue = snapshot.queue.take(snapshot.currentIndex + 1)
+                userQueuedKeys.retainAll(queue.mapTo(mutableSetOf()) { it.mediaIdKey() })
+                snapshot.copy(queue = queue, isEndlessQueue = false)
+            }
             persistPlaybackSession()
             return@onMain
         }
@@ -5353,6 +5379,10 @@ class MusicPlayer @Inject constructor(
         if (current >= 0 && current + 1 < player.mediaItemCount) {
             player.removeMediaItems(current + 1, player.mediaItemCount)
         }
+        val remainingKeys = (0 until player.mediaItemCount)
+            .mapTo(mutableSetOf()) { player.getMediaItemAt(it).mediaId }
+        userQueuedKeys.retainAll(remainingKeys)
+        persistPlaybackSession()
     }
     /**
      * Stops playback and tears down the service.
@@ -5366,6 +5396,7 @@ class MusicPlayer @Inject constructor(
      *   time the app opens.
      */
     fun stopAndClear(clearSession: Boolean = true) = onMain {
+        userQueuedKeys.clear()
         zeroVolumePlaybackObserver.onManualAction()
         // Captured before the player is torn down: afterwards it reports 0.
         val stoppedAtMs = runCatching {
