@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.20] - 2026-12-14
+
+### Cross-device playback and sync
+* **Fewer live playback requests** (`NowPlayingPublisher`): Android publishes progress every two seconds while preserving immediate track/play-state updates.
+* **Less polling and less UI churn** (`remotePlaybackStore`): desktop refreshes remote playback every two seconds instead of once per second.
+* **Duplicate playlists stop bouncing between devices** (Onyx Hub): sync payloads are canonicalized across Android and Windows, identical snapshots no longer create new revisions, and the Hub retains only each document's latest change.
+* **Recovery after long offline periods stays complete**: compacted sync pages still contain the newest state and tombstone for every document.
+* **Quieter, safer Hub logs**: successful heartbeat/health/sync polls are not logged individually, slow requests and errors remain visible, and pairing codes/URLs are no longer written to logs.
+
+## [1.6.19] - 2026-12-14
+
+### Queue and search reliability
+* Manual queue entries and ordering persist across sessions and queue reorders.
+* Play Next and Add to Queue preserve the explicit queue block, and bulk queue changes no longer replace playlist remainder.
+* Search shows fresh local results while online enrichment is pending and no longer moves text suggestions under a tap.
+
 ## [1.6.18] - 2026-12-11
 
 ### Playback

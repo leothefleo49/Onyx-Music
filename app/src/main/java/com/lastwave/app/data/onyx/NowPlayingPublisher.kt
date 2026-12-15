@@ -66,13 +66,13 @@ class NowPlayingPublisher @Inject constructor(
                 .collect { publish() }
         }
 
-        // Live progress: one tiny beacon per second while audio is playing.
+        // Live progress: a small beacon every two seconds while audio is playing.
         scope.launch(Dispatchers.IO) {
             while (true) {
-                delay(1_000L)
+                delay(2_000L)
                 val state = player.state.value
                 val position = player.progressState.value.positionMs
-                if (state.isPlaying || kotlin.math.abs(position - lastPostedPositionMs) > 1_000L) {
+                if (state.isPlaying || kotlin.math.abs(position - lastPostedPositionMs) > 1_500L) {
                     postLive()
                 }
             }
