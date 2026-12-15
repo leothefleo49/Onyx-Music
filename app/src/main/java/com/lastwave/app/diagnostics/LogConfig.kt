@@ -48,11 +48,13 @@ object LogConfig {
             debuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
             val appContext = context.applicationContext ?: context
             prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            verbose = prefs?.getBoolean(KEY_VERBOSE, false) ?: false
-            // Default to debuggable-only so release builds skip per-touch View-hierarchy walks
-            // and 20-regex HTTP/event redaction passes unless explicitly opted in via Diagnostics.
-            flightRecorder = prefs?.getBoolean(KEY_FLIGHT_RECORDER, debuggable) ?: debuggable
-            autoBugDetector = prefs?.getBoolean(KEY_AUTO_BUG_DETECTOR, debuggable) ?: debuggable
+            // Detailed diagnostics are ON by default on every install (release
+            // included) so issues that happen once in the background are still
+            // on disk when the user exports a bundle. The toggles in Developer
+            // Options still turn each stream off explicitly.
+            verbose = prefs?.getBoolean(KEY_VERBOSE, true) ?: true
+            flightRecorder = prefs?.getBoolean(KEY_FLIGHT_RECORDER, true) ?: true
+            autoBugDetector = prefs?.getBoolean(KEY_AUTO_BUG_DETECTOR, true) ?: true
             bugToastAlerts = prefs?.getBoolean(KEY_BUG_TOAST_ALERTS, false) ?: false
         }
     }

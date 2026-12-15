@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.6.21] - 2026-12-15
+
+### Playback reliability (Bluetooth, skips, downloads)
+* **Bluetooth handoffs stop re-buffering** (`MusicPlayer`): a BT→BT route report (including route-key flaps for the same headset) no longer forces an unconditional same-position seek; the AudioSink is only re-anchored when audio is actually stalled.
+* **Noisy-pause auto-resume fixed** (`MusicPlayer`): `AUDIO_BECOMING_NOISY` stored a prefixed route key while the route collector compared bare device keys, so any later non-speaker route event could auto-resume onto the same device. Both paths now use the same key format.
+* **No phantom auto-advance after a pause** (`MusicPlayer.shouldAutoResumeAppendedQueue`): radio/Discover refills arriving after the last track reached its tail no longer start the next song if the user (or Bluetooth/focus loss) paused playback.
+* **Pause clears stale buffering** (`MusicPlayer.onPlayWhenReadyChanged`): system/Bluetooth pauses clear `isBuffering`, so Discord Rich Presence, remote now-playing and wake-locks stop believing a paused player is still playing.
+* **Downloads play from disk first** (`MusicPlayer.preloadNextTrack`): the next queued track now checks the downloaded copy before YouTube/lossless preloading, so a downloaded song that is next starts instantly instead of streaming.
+* **Skip diagnosis** (`MusicPlayer`): every auto-advance logs expected next track vs actual transition and why (ENDED / tail-pin watchdog / queue end), route-change resumes log confirmed vs silent outcome, and playback errors go to the persisted diagnostics log.
+
+### Cross-device sync and battery
+* **Ended the 20-second sync loop** (Onyx Hub 0.2.6 + Android + Desktop): no-op sync pushes no longer publish SSE events, own canonicalized echoes no longer overwrite local content hashes, and the Hub prunes change history per document key instead of scanning the whole log on every push.
+* **Less background radio/CPU**: Android caches the working Hub URL instead of probing `/health` on every tick, slows idle sync timers, stops sending playback beacons while paused, and uses a 1.5 s idle ticker/15 s AVRCP drift checks instead of waking the CPU every second.
+* **Desktop sync & updater**: fixed the stale `APP_VERSION` (1.6.18) that made auto-update reinstall 1.6.20 forever, fixed updater manifest asset matching, skipped device-local prefs and `flutter.*` aliases, stopped rewriting sync/prefs files on empty polls, and made remote playback polling visibility-aware with backoff.
+
+### Search, home and diagnostics
+* **Search in All now merges Spotify/Deezer catalog tracks** with YouTube results (playable YouTube row wins) and falls back to lyrics only when no strong title/artist match exists. Provider failures are recorded instead of looking like "no results".
+* **Diagnostics log what was expected and what actually happened** (`FlightRecorder.recordOutcome`): search queries/results/top hits, home feed shelves/counts/load time, download outcomes and Hub sync passes are recorded with duration and outcome.
+* **Detailed diagnostics default ON** (`LogConfig`): Flight Recorder, Automatic Bug Detector, and verbose disk logging stay enabled out of the box (still toggleable); Flight Recorder no longer rebuilds UI snapshots when nothing observes them.
+* **Swipe-to-queue clarity** (`SwipeToQueue`): the backdrop flips colour/icon and reads "Keep swiping…" → "Release to add to queue" once the trigger is crossed, alongside the existing arming haptic.
+
 ## [1.6.20] - 2026-12-14
 
 ### Cross-device playback and sync

@@ -166,6 +166,15 @@ class OnyxSyncManager @Inject constructor(
     @Volatile
     private var loggedLikedPlaylist = false
 
+    // The working Hub URL after the last successful probe. Re-probing every
+    // candidate (/api/health) on every push/pull/download tick cost extra radio
+    // wakeups and battery; re-check only after a failure or every few minutes.
+    @Volatile
+    private var verifiedUrl: String? = null
+
+    @Volatile
+    private var verifiedAtMs: Long = 0L
+
     fun start() = restart()
 
     @OptIn(kotlinx.coroutines.FlowPreview::class)
@@ -319,15 +328,23 @@ class OnyxSyncManager @Inject constructor(
             .distinct()
             .sortedBy(::serverUrlPriority)
         if (candidates.isEmpty()) return input
+        val base = input.baseUrl.trim().trimEnd('/')
+        val now = System.currentTimeMillis()
+        if (base.isNotBlank() && base == verifiedUrl && now - verifiedAtMs < VERIFY_WINDOW_MS) {
+            return input
+        }
         for (url in candidates) {
             if (!api.isReachable(url)) continue
-            if (url != input.baseUrl) {
+            verifiedUrl = url
+            verifiedAtMs = now
+            if (url != base) {
                 accountStore.setBaseUrl(url)
             }
             val next = input.copy(baseUrl = url)
             activeState = next
             return next
         }
+        verifiedUrl = null
         return input
     }
 
@@ -348,9 +365,10 @@ class OnyxSyncManager @Inject constructor(
             if (state != null && state.enabled) {
                 runCatching { pushOnce(state) }.onFailure { setError(it) }
             }
-            // Event-driven pushes handle likes, playlist edits and stats.
-            // This slower tick is only the safety net for settings/external writers.
-            delay(15_000)
+            // Event-driven pushes handle likes, playlist edits, stats and
+            // settings edits only need a low-frequency safety net. This tick
+            // rebuilds every local document, so keep it off the hot battery path.
+            delay(60_000)
         }
     }
 
@@ -360,7 +378,9 @@ class OnyxSyncManager @Inject constructor(
             if (state != null && state.enabled) {
                 runCatching { pullOnce(state) }.onFailure { setError(it) }
             }
-            delay(12_000)
+            // Saves and streamed SSE changes arrive through eventLoop; this is
+            // only the fallback when the stream is blocked by a proxy.
+            delay(60_000)
         }
     }
 
@@ -388,7 +408,7 @@ class OnyxSyncManager @Inject constructor(
             if (state != null && state.enabled) {
                 runCatching { flushRemoteDownloads(resolveState(state)) }.onFailure { setError(it) }
             }
-            delay(8_000)
+            delay(20_000)
         }
     }
 
@@ -406,14 +426,27 @@ class OnyxSyncManager @Inject constructor(
         val state = resolveState(input)
         if (!state.isSignedIn) return@withLock
         _status.update { it.copy(syncing = true, lastError = null) }
+        val startedAtMs = android.os.SystemClock.elapsedRealtime()
+        val host = state.baseUrl.substringAfter("://").substringBefore('/')
         try {
             val local = buildLocalDocs()
             val changed = local.values.filter { meta[it.key]?.hash != it.hash }
             if (changed.isEmpty()) {
                 _status.update { it.copy(syncing = false, message = "Up to date") }
+                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_IMPORT_SYNC,
+                    action = "hub.push",
+                    expected = "upload local changes to $host",
+                    actual = "0 changed docs (local docs=${local.size})",
+                    result = "noop",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - startedAtMs,
+                )
                 return@withLock
             }
             _status.update { it.copy(message = "Sending ${changed.size} changes…") }
+            var applied = 0
+            var conflicts = 0
+            var rejected = 0
             for (chunk in changed.chunked(200)) {
                 val response = api.push(
                     baseUrl = state.baseUrl,
@@ -425,10 +458,12 @@ class OnyxSyncManager @Inject constructor(
                     if (sent == null) continue
                     when (result.status) {
                         "applied" -> {
+                            applied++
                             val updated = maxOf(result.updatedAt, sent.doc.updatedAt)
                             meta[sent.key] = OnyxDocMeta(hash = sent.hash, updatedAt = updated)
                         }
                         "conflict" -> {
+                            conflicts++
                             val serverPayload = result.payload
                             if (serverPayload != null) {
                                 val serverDoc = sent.doc.copy(
@@ -445,14 +480,32 @@ class OnyxSyncManager @Inject constructor(
                                 }
                             }
                         }
+                        else -> rejected++
                     }
                 }
             }
             persistState()
             accountStore.setLastSync(System.currentTimeMillis())
             _status.update { it.copy(syncing = false, message = "Synced just now") }
+            com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                category = com.lastwave.app.diagnostics.FlightRecorder.CAT_IMPORT_SYNC,
+                action = "hub.push",
+                expected = "upload ${changed.size} changed docs to $host",
+                actual = "applied=$applied conflicts=$conflicts rejected=$rejected",
+                detail = "docs=${local.size} changed=${changed.size}",
+                result = if (rejected > 0) "partial" else "ok",
+                durationMs = android.os.SystemClock.elapsedRealtime() - startedAtMs,
+            )
         } catch (error: Exception) {
             setError(error)
+            com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                category = com.lastwave.app.diagnostics.FlightRecorder.CAT_IMPORT_SYNC,
+                action = "hub.push",
+                expected = "upload local changes to $host",
+                actual = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(120)}",
+                result = "err:${error.javaClass.simpleName}",
+                durationMs = android.os.SystemClock.elapsedRealtime() - startedAtMs,
+            )
             throw error
         }
     }
@@ -467,11 +520,17 @@ class OnyxSyncManager @Inject constructor(
             for (doc in response.changes) {
                 val key = "${doc.collection}/${doc.id}"
                 if (doc.deviceId == state.session?.device?.id) {
-                    // Our own write coming back; never re-apply it.
-                    meta[key] = OnyxDocMeta(
-                        hash = hashPayload(doc.payload),
-                        updatedAt = doc.updatedAt,
-                    )
+                    // Our own write coming back; never re-apply it. Keep the
+                    // local hash we stored when pushing: the Hub canonicalizes
+                    // payloads (sorted keys, normalized tracksJson), so replacing
+                    // the hash with the server copy made the next push look like
+                    // a change and re-uploaded the same documents forever.
+                    if (meta[key] == null) {
+                        meta[key] = OnyxDocMeta(
+                            hash = hashPayload(doc.payload),
+                            updatedAt = doc.updatedAt,
+                        )
+                    }
                     continue
                 }
                 val previous = meta[key]
@@ -492,11 +551,18 @@ class OnyxSyncManager @Inject constructor(
             accountStore.setLastSync(System.currentTimeMillis())
             _status.update { it.copy(message = "$pulled changes from your other devices") }
         }
+        com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+            category = com.lastwave.app.diagnostics.FlightRecorder.CAT_IMPORT_SYNC,
+            action = "hub.pull",
+            expected = "fetch remote changes since cursor",
+            actual = "pulled=$pulled cursor=$since",
+            result = if (pulled > 0) "ok" else "empty",
+        )
     }
 
     /** Must match the hash used by [buildLocalDocs] for change detection. */
     private fun hashPayload(payload: JsonElement?): String =
-        (payload?.toString() ?: "null").encodeUtf8().sha256().hex()
+        canonicalJson(payload ?: JsonNull).encodeUtf8().sha256().hex()
 
     private suspend fun buildLocalDocs(): Map<String, LocalDoc> = withContext(Dispatchers.IO) {
         val out = LinkedHashMap<String, LocalDoc>()
@@ -512,7 +578,7 @@ class OnyxSyncManager @Inject constructor(
                 )
                 return
             }
-            val hash = encoded.encodeUtf8().sha256().hex()
+            val hash = canonicalJson(payload).encodeUtf8().sha256().hex()
             val previous = meta[key]
             val updatedAt = if (previous != null && previous.hash == hash) {
                 previous.updatedAt
@@ -948,6 +1014,9 @@ class OnyxSyncManager @Inject constructor(
     }
 
     private fun setError(error: Throwable) {
+        // The cached Hub URL just failed; probe candidates again next time
+        // (LAN may have dropped, or a remote address may now be needed).
+        verifiedUrl = null
         // A 401 means the Hub no longer recognizes this device (for example
         // after its database was reset). Do not leave the user staring at a
         // dead account card: drop the stale session so the Pair this phone
@@ -1030,11 +1099,15 @@ class OnyxSyncManager @Inject constructor(
         if (name.isBlank()) return false
         if (name.startsWith("onyx_")) return false
         if (name in blockedSettingKeys) return false
+        if (name.startsWith("lw_lyrics_offset_")) return false
         val lower = name.lowercase()
+        if (lower.contains("auth") && !lower.contains("autohide")) return false
         return blockedSettingParts.none { lower.contains(it) }
     }
 
     private companion object {
+        const val VERIFY_WINDOW_MS = 5 * 60_000L
+
         val blockedSettingKeys = setOf(
             "state",
             "enabled",
@@ -1057,6 +1130,10 @@ class OnyxSyncManager @Inject constructor(
             "ytm_library_playlist_cache",
             "yt_liked_songs_journal_v1",
             "lw_clarity_preset",
+            "lw_playback_mode",
+            "lw_mini_pos_x",
+            "lw_mini_pos_y",
+            "lw_ignored_update_version",
         )
         val blockedSettingParts = listOf(
             "token",
@@ -1064,10 +1141,12 @@ class OnyxSyncManager @Inject constructor(
             "secret",
             "session",
             "apikey",
+            "api_key",
             "password",
             "credential",
             "sp_dc",
-            "auth",
+            "oauth",
+            "authorization",
             "device_id",
         )
     }
@@ -1084,3 +1163,19 @@ private fun JsonObject.int(name: String): Int =
 
 private fun JsonObject.boolean(name: String): Boolean =
     this[name]?.jsonPrimitive?.booleanOrNull ?: false
+
+/**
+ * Stable JSON text independent of map insertion order. The Hub canonicalizes
+ * payloads before storing/comparing them; hashing Kotlin's raw `toString()`
+ * meant field order (and `\u0026` escaping) could make identical data look
+ * changed and trigger repeat 1 MB playlist uploads.
+ */
+private fun canonicalJson(element: JsonElement): String = when (element) {
+    is JsonObject -> element.entries
+        .sortedBy { it.key }
+        .joinToString(prefix = "{", postfix = "}", separator = ",") { (key, value) ->
+            JsonPrimitive(key).toString() + ":" + canonicalJson(value)
+        }
+    is JsonArray -> element.joinToString(prefix = "[", postfix = "]", separator = ",") { canonicalJson(it) }
+    else -> element.toString()
+}

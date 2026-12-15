@@ -19,6 +19,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.lastwave.app.MainActivity
 import com.lastwave.app.R
+import com.lastwave.app.diagnostics.AppLog
+import com.lastwave.app.diagnostics.FlightRecorder
 import com.lastwave.app.data.local.db.DownloadedTrackDao
 import com.lastwave.app.data.local.db.DownloadedTrackEntity
 import com.lastwave.app.data.lyrics.LyricsRepository
@@ -709,6 +711,13 @@ class TrackDownloadManager @Inject constructor(
                     isWaitingForConnection = true,
                 ),
             )
+            FlightRecorder.record(
+                category = "DOWNLOAD",
+                action = "download.requested",
+                target = "$title - $artist",
+                detail = "videoId=${videoId.orEmpty()} durationMs=${durationMs ?: 0}",
+                result = "queued",
+            )
             val job = applicationScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 runDownloadJob(key, title, artist, album, artworkUrl, year, videoId, durationMs)
             }
@@ -727,6 +736,7 @@ class TrackDownloadManager @Inject constructor(
         videoId: String?,
         durationMs: Long?,
     ) {
+            val jobStartedAtMs = android.os.SystemClock.elapsedRealtime()
             // Bound the number of simultaneous downloads: each one holds
             // sockets, buffers and (during tagging) a decoded cover bitmap,
             // and unbounded overlap OOMed low-RAM devices after a few songs.
@@ -744,6 +754,15 @@ class TrackDownloadManager @Inject constructor(
                         title,
                         artist,
                         "Timed out waiting for another download; tap Retry",
+                    )
+                    FlightRecorder.recordOutcome(
+                        category = "DOWNLOAD",
+                        action = "download.done",
+                        expected = "save '$title' by '$artist'",
+                        actual = "timed out waiting for a download slot",
+                        target = "$title - $artist",
+                        result = "timeout",
+                        durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
                     )
                     return
                 }
@@ -2328,6 +2347,17 @@ class TrackDownloadManager @Inject constructor(
                 val completedBadge = if (missingExtras.isEmpty()) formatBadge else {
                     "$formatBadge • ${missingExtras.joinToString(" + ")}"
                 }
+                FlightRecorder.recordOutcome(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    expected = "save '$title' by '$artist'",
+                    actual = "saved '${File(finalPath).name}' badge='$formatBadge'" +
+                        if (missingExtras.isEmpty()) "" else " missing=${missingExtras.joinToString("+")}",
+                    target = "$finalTitle - $finalArtist",
+                    detail = "bytes=$bytesReadTotal",
+                    result = if (missingExtras.isEmpty()) "ok" else "ok_partial",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
+                )
                 runCatching { showCompletedNotification(notifId, finalTitle, finalArtist, completedBadge) }
             } catch (cancelled: CancellationException) {
                 // Cancelled by user — clean up partial file
@@ -2335,7 +2365,16 @@ class TrackDownloadManager @Inject constructor(
                 destinationFile?.let { runCatching { if (it.exists()) it.delete() } }
                 notificationManager?.cancel(notifId)
                 _downloads.update { it - key }
+                FlightRecorder.record(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    target = "$title - $artist",
+                    expected = "save '$title' by '$artist'",
+                    actual = "cancelled",
+                    result = "cancelled",
+                )
             } catch (oom: OutOfMemoryError) {
+                AppLog.e("TrackDownloadManager", "Out of memory downloading '$title' by '$artist'", oom)
                 // Memory pressure (parallel ranges + decoded cover art) used
                 // to escape as an uncaught Error and kill the whole process.
                 // Fail just this download instead so the app survives.
@@ -2359,7 +2398,26 @@ class TrackDownloadManager @Inject constructor(
                 runCatching {
                     showErrorNotification(notifId, key, title, artist, "Not enough memory — retry one song at a time")
                 }
+                FlightRecorder.recordOutcome(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    expected = "save '$title' by '$artist'",
+                    actual = "OutOfMemoryError while downloading",
+                    target = "$title - $artist",
+                    result = "oom",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
+                )
             } catch (error: Exception) {
+                AppLog.e("TrackDownloadManager", "Download failed for '$title' by '$artist'", error)
+                FlightRecorder.recordOutcome(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    expected = "save '$title' by '$artist'",
+                    actual = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(140)}",
+                    target = "$title - $artist",
+                    result = "err:${error.javaClass.simpleName}",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
+                )
                 destinationUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
                 destinationFile?.let { runCatching { if (it.exists()) it.delete() } }
                 updateProgress(

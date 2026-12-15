@@ -1,7 +1,10 @@
 package com.lastwave.app.ui.search
 
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
+import com.lastwave.app.diagnostics.AppLog
+import com.lastwave.app.diagnostics.FlightRecorder
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lastwave.app.data.generate.LocalAudioFormats
@@ -134,7 +137,9 @@ class SearchViewModel @Inject constructor(
         fastSearchJob = viewModelScope.launch {
             delay(160)
             val tab = _uiState.value.tab
+            val startedAt = SystemClock.elapsedRealtime()
             val fast = repository.searchFast(tab, trimmed)
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
             if (generation != searchGeneration ||
                 _uiState.value.query.trim() != trimmed ||
                 _uiState.value.tab != tab
@@ -147,6 +152,12 @@ class SearchViewModel @Inject constructor(
                         resultsQuery = trimmed,
                     )
                 }
+                FlightRecorder.recordResponse(
+                    action = "search.fast",
+                    detail = "tab=${tab.name} q='${trimmed.take(60)}' top=${describeTop(fast)}",
+                    result = "results:${fast.size}",
+                    durationMs = elapsed,
+                )
             }
         }
 
@@ -210,7 +221,9 @@ class SearchViewModel @Inject constructor(
         }
         fastSearchJob = viewModelScope.launch {
             val tab = _uiState.value.tab
+            val startedAt = SystemClock.elapsedRealtime()
             val fast = repository.searchFast(tab, trimmed)
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
             if (generation != searchGeneration ||
                 _uiState.value.query.trim() != trimmed ||
                 _uiState.value.tab != tab
@@ -219,6 +232,12 @@ class SearchViewModel @Inject constructor(
                 _uiState.update {
                     it.copy(status = SearchStatus.RESULTS, results = fast, resultsQuery = trimmed)
                 }
+                FlightRecorder.recordResponse(
+                    action = "search.fast",
+                    detail = "tab=${tab.name} q='${trimmed.take(60)}' top=${describeTop(fast)}",
+                    result = "results:${fast.size}",
+                    durationMs = elapsed,
+                )
             }
         }
         triggerSearch(trimmed, saveToHistory = true, generation = generation)
@@ -375,6 +394,7 @@ class SearchViewModel @Inject constructor(
     private suspend fun runSearch(query: String, saveToHistory: Boolean, generation: Int) {
         val tab = _uiState.value.tab
         if (generation != searchGeneration) return
+        val startedAt = SystemClock.elapsedRealtime()
         // When the fast pass already painted songs, keep them visible while
         // the remaining providers finish. A spinner replacing live results
         // was the "search looks stuck" symptom.
@@ -405,6 +425,22 @@ class SearchViewModel @Inject constructor(
                     resultsQuery = if (finalResults.isEmpty()) "" else query.trim(),
                 )
             }
+            // Log both the intent and the verified outcome: what we searched
+            // for, which tab, how many rows came back, and the first few rows
+            // (so a wrong-song top hit can be diagnosed from the bundle).
+            FlightRecorder.recordOutcome(
+                category = FlightRecorder.CAT_APP_RESPONSE,
+                action = "search.done",
+                expected = "ranked ${tab.name.lowercase()} results for '${query.take(60)}'",
+                actual = if (finalResults.isEmpty()) {
+                    "0 results"
+                } else {
+                    "${finalResults.size} results; top=${describeTop(finalResults)}"
+                },
+                detail = "tab=${tab.name} saved=${saveToHistory} keptPrevious=${keepCurrent && results.isEmpty()}",
+                result = if (finalResults.isEmpty()) "empty" else "ok",
+                durationMs = SystemClock.elapsedRealtime() - startedAt,
+            )
             if (tab == SearchTab.TRACKS || tab == SearchTab.ALL) {
                 // Warm only the first few visible songs, after the results have
                 // settled. Warming every row on every debounce competed with
@@ -424,11 +460,26 @@ class SearchViewModel @Inject constructor(
                 _uiState.value.query.trim() != query.trim() ||
                 _uiState.value.tab != tab
             ) return
+            AppLog.w("Search", "Search failed tab=${tab.name} q='${query.take(80)}' gen=$generation", e)
+            FlightRecorder.recordOutcome(
+                category = FlightRecorder.CAT_APP_RESPONSE,
+                action = "search.done",
+                expected = "ranked ${tab.name.lowercase()} results for '${query.take(60)}'",
+                actual = "exception ${e.javaClass.simpleName}: ${e.message.orEmpty().take(100)}",
+                result = "err:${e.javaClass.simpleName}",
+                durationMs = SystemClock.elapsedRealtime() - startedAt,
+            )
             if (_uiState.value.results.isEmpty()) {
                 _uiState.update { it.copy(status = SearchStatus.EMPTY) }
             }
         }
     }
+
+    private fun describeTop(items: List<SearchResultItem>, limit: Int = 3): String =
+        items.take(limit).joinToString(" | ") { item ->
+            val type = item.resultType?.name?.lowercase() ?: "row"
+            "$type:${item.name.take(30)}${if (item.artist.isNullOrBlank()) "" else " - ${item.artist.take(24)}"}"
+        }
 
     fun clearQuery() {
         searchGeneration++

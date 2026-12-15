@@ -17,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -85,14 +87,30 @@ class DiscordPresenceManager @Inject constructor(
         observer = applicationScope.launch(Dispatchers.Default) {
             try {
                 combine(
-                    musicPlayer.state,
+                    musicPlayer.state
+                        // The position ticker updates state many times a second.
+                        // Evaluate only when something the Discord card shows
+                        // (track, play intent, duration, artwork) can change,
+                        // instead of taking the mutex 16 times a second.
+                        .map { state ->
+                            PresenceSignal(
+                                currentKey = state.current?.let { "${it.videoId}|${it.title}|${it.artist}|${it.artworkUrl}|${it.durationMs}" },
+                                playing = DiscordPresence.isPlayingForPresence(state),
+                                durationMs = state.durationMs,
+                                titleKey = state.current?.let { "${it.title}|${it.artist}" },
+                            )
+                        }
+                        .distinctUntilChanged(),
                     preferences.enabled,
                     artworkRepository.resolved,
-                ) { state, on, resolved ->
-                    Triple(state, on, resolved)
-                }.collect { (state, on, resolved) ->
+                ) { signal, on, resolved ->
+                    Triple(signal, on, resolved)
+                }.collect { (signal, on, resolved) ->
                     enabled = on
-                    evaluate(state, resolved)
+                    // Always evaluate from the latest full snapshot so the card
+                    // has title/artist/artwork even though we only wake on
+                    // meaningful changes.
+                    evaluate(musicPlayer.state.value, resolved)
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -231,10 +249,27 @@ class DiscordPresenceManager @Inject constructor(
     private fun clearQuiet() {
         lastKey = ""
         val active = transport ?: return
-        runCatching { active.clearActivity() }
+        val cleared = runCatching { active.clearActivity() }
             .onFailure { Log.d(TAG, "Discord presence clear ignored", it) }
+            .getOrDefault(false)
+        if (!cleared) {
+            // The IPC transport died (Discord closed/restarted). Dropping it
+            // lets the next evaluation reconnect and clear the stale card
+            // instead of leaving "Listening..." stuck on the profile forever.
+            transport = null
+            lastAttemptMs = 0L
+            clearedSinceStart = false
+            return
+        }
         clearedSinceStart = true
     }
+
+    private data class PresenceSignal(
+        val currentKey: String?,
+        val playing: Boolean,
+        val durationMs: Long,
+        val titleKey: String?,
+    )
 
     /** Best-effort clear + release. Never throws. */
     suspend fun shutdown() {

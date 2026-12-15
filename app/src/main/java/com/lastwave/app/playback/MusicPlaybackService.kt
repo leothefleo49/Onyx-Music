@@ -122,6 +122,7 @@ internal fun sameServiceState(previous: MusicPlayerState, current: MusicPlayerSt
         previous.repeatMode == current.repeatMode &&
         previous.isCasting == current.isCasting &&
         previous.appVolume == current.appVolume &&
+        previous.error == current.error &&
         (previous.isPlaying || current.isPlaying || previous.positionMs == current.positionMs)
 
 /**
@@ -544,7 +545,11 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
             while (isActive) {
                 delay(1_000L)
                 val state = musicPlayer.state.value
-                if (state.current != null) {
+                // Paused/stopped playback does not need a per-second beacon
+                // refresh; state changes already reach PlaybackBeacon.update
+                // through the collector above. Skipping the wakeup here is a
+                // direct background battery win for a service that stays alive.
+                if (state.current != null && (state.isPlaying || state.isBuffering)) {
                     PlaybackBeacon.update(
                         state.copy(positionMs = musicPlayer.progressState.value.positionMs),
                     )
@@ -627,7 +632,11 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         avrcpSyncJob?.cancel()
         avrcpSyncJob = scope.launch {
             while (isActive) {
-                delay(AVRCP_DRIFT_CHECK_INTERVAL_MS)
+                // 3 s drift checks only matter while audio is actually moving;
+                // while paused, the state collector already publishes truth,
+                // so a 15 s confirmation cadence is plenty and saves wakeups.
+                val before = musicPlayer.state.value
+                delay(if (before.isPlaying || before.isBuffering) AVRCP_DRIFT_CHECK_INTERVAL_MS else 15_000L)
                 val st = musicPlayer.state.value
                 val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
                 val nowElapsed = SystemClock.elapsedRealtime()

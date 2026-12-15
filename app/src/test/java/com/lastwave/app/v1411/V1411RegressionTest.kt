@@ -131,4 +131,33 @@ class V1411RegressionTest {
             ),
         )
     }
+
+    @Test
+    fun appendedQueue_neverAutoResumesAfterUserOrBluetoothPauseAtTail() {
+        // A Bluetooth/noisy or lock-screen pause at the tail leaves the engine
+        // in STATE_ENDED with playWhenReady=false. A radio/discover refill
+        // arriving afterwards must not start the next song by itself.
+        assertFalse(
+            MusicPlayer.shouldAutoResumeAppendedQueue(
+                playbackState = Player.STATE_ENDED,
+                resumePlaybackImmediately = false,
+                playRequestActive = false,
+                currentUriScheme = "https",
+                currentPositionMs = 210_000L,
+                currentDurationMs = 210_000L,
+                playWhenReady = false,
+            ),
+        )
+        assertTrue(
+            MusicPlayer.shouldAutoResumeAppendedQueue(
+                playbackState = Player.STATE_ENDED,
+                resumePlaybackImmediately = false,
+                playRequestActive = false,
+                currentUriScheme = "https",
+                currentPositionMs = 210_000L,
+                currentDurationMs = 210_000L,
+                playWhenReady = true,
+            ),
+        )
+    }
 }

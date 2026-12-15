@@ -702,6 +702,8 @@
     <string name="settings_previous_navigation_queue">Always replay queued song</string>
     <string name="settings_previous_navigation_context">Always keep playlist order</string>
     <string name="menu_add_queue">Add to queue</string>
+ <string name="swipe_queue_hint">Keep swiping to add to queue</string>
+ <string name="swipe_queue_release">Release to add to queue</string>
     <string name="menu_open_lastfm">Open in Last.fm</string>
     <string name="menu_copy_link">Copy link</string>
     <string name="link_copied">Link copied to clipboard</string>

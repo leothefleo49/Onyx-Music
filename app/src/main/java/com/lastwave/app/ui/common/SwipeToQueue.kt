@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +73,9 @@ fun SwipeToQueueContainer(
     val maxTriggerPx = with(density) { 96.dp.toPx() }
     val triggerPx = (widthPx * 0.24f).coerceIn(minTriggerPx, maxTriggerPx)
     val maxDragPx = (triggerPx * 1.45f).coerceAtLeast(minTriggerPx)
+    // Recomposes only when the thumb actually crosses the trigger, so the
+    // label/colour flip is a clear "you've gone far enough" signal.
+    val armed by remember(triggerPx) { derivedStateOf { offset.value >= triggerPx } }
 
     Box(
         modifier = modifier
@@ -83,29 +88,40 @@ fun SwipeToQueueContainer(
                 modifier = Modifier
                     .matchParentSize()
                     .graphicsLayer {
+                        // Fade the backdrop in with drag distance and add a
+                        // little snap glow once past the trigger.
                         alpha = (offset.value / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
                     }
                     .clip(shape)
-                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .background(
+                        if (armed) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.primaryContainer,
+                    )
                     .padding(start = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val armed = offset.value >= triggerPx
+                val tint = if (armed) MaterialTheme.colorScheme.onPrimary
+                else MaterialTheme.colorScheme.onPrimaryContainer
                 Icon(
-                    Icons.AutoMirrored.Filled.PlaylistAdd,
+                    if (armed) Icons.Filled.CheckCircle else Icons.AutoMirrored.Filled.PlaylistAdd,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    tint = tint,
                     modifier = Modifier.graphicsLayer {
-                        val s = if (armed) 1.12f else 1f
+                        val s = if (armed) 1.18f else 1f
                         scaleX = s
                         scaleY = s
                     },
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    stringResource(com.lastwave.app.R.string.menu_add_queue),
+                    stringResource(
+                        if (armed) com.lastwave.app.R.string.swipe_queue_release
+                        else com.lastwave.app.R.string.swipe_queue_hint,
+                    ),
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    fontWeight = if (armed) androidx.compose.ui.text.font.FontWeight.Bold
+                    else androidx.compose.ui.text.font.FontWeight.Medium,
+                    color = tint,
                 )
             }
         }

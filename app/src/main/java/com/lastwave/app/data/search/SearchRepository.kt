@@ -588,12 +588,29 @@ class SearchRepository @Inject constructor(
         resultType = SearchResultType.TRACK,
     )
 
-    /** A failed provider returns nothing; cancellation always propagates. */
+    /**
+     * A failed provider returns nothing; cancellation always propagates.
+     * The failure is recorded (class, message and the originating provider
+     * frame) instead of being indistinguishable from "no results".
+     */
     private suspend fun <T> providerOrNull(block: suspend () -> T): T? = try {
         block()
     } catch (error: CancellationException) {
         throw error
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        val frame = error.stackTrace.firstOrNull {
+            it.className.startsWith("com.lastwave.app.data.")
+        }
+        val where = frame?.let {
+            it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber
+        } ?: error.stackTrace.firstOrNull()?.let {
+            it.className.substringAfterLast('.') + "." + it.methodName
+        }.orEmpty()
+        com.lastwave.app.diagnostics.FlightRecorder.recordResponse(
+            action = "search.provider",
+            detail = "$where ${error.javaClass.simpleName}: ${error.message.orEmpty().take(140)}",
+            result = "unavailable",
+        )
         null
     }
 
@@ -603,15 +620,27 @@ class SearchRepository @Inject constructor(
      * by a tab the user never chose.
      */
     private suspend fun searchAll(query: String): List<SearchResultItem> = coroutineScope {
-        // The ALL tab is the default. It used to fan out to YouTube, Spotify,
-        // Deezer, Apple, Audius, lyrics and podcast providers at once for every
-        // keystroke — dozens of requests and multi-second main-thread stalls.
-        // Keep the default fast with YouTube Music + the local library; the
-        // dedicated tabs still run the rich multi-provider search.
+        // The ALL tab is the default. The fast pass (searchFast) already paints
+        // YouTube + local results while typing; once typing settles this full
+        // pass adds Spotify/Deezer catalog tracks (so versions YouTube's search
+        // buries are still found), merges them by normalized title+artist, keeps
+        // the playable YouTube row, and falls back to lyrics when nothing
+        // strongly matches the title/artist. Catalog calls are time-boxed so a
+        // slow provider cannot hold the settled results hostage.
         val songsDeferred = async {
             providerOrNull { innerTube.searchSongs(query, limit = 16) }
                 .orEmpty()
                 .map { it.toSearchItem() }
+        }
+        val spotifyDeferred = async {
+            withTimeoutOrNull(3_500L) {
+                providerOrNull { multiSourceSearch.searchSpotifyTracks(query, limit = 12) }.orEmpty()
+            }.orEmpty()
+        }
+        val deezerDeferred = async {
+            withTimeoutOrNull(3_500L) {
+                providerOrNull { multiSourceSearch.searchDeezerTracks(query, limit = 12) }.orEmpty()
+            }.orEmpty()
         }
         val artistsDeferred = async {
             providerOrNull { innerTube.searchArtists(query, limit = 3) }
@@ -642,15 +671,57 @@ class SearchRepository @Inject constructor(
         }
         val localDeferred = async { providerOrNull { searchLocal(query) }.orEmpty() }
 
-        val tracks = personalize(songsDeferred.await(), query)
+        val mergedByKey = LinkedHashMap<String, SearchResultItem>(64)
+        fun mergeIntoRegular(list: List<SearchResultItem>) {
+            for (item in list) {
+                if (item.name.isBlank()) continue
+                val key = "${TextMatch.normalize(item.name)}|${TextMatch.normalize(item.artist.orEmpty())}"
+                if (key == "|") continue
+                val existing = mergedByKey[key]
+                if (existing == null) {
+                    mergedByKey[key] = item
+                } else if (existing.videoId.isNullOrBlank() && !item.videoId.isNullOrBlank()) {
+                    // Prefer the playable YouTube row, keeping catalog artwork/
+                    // subtitle only where the YouTube row has none.
+                    mergedByKey[key] = existing.copy(
+                        videoId = item.videoId,
+                        entityId = existing.entityId ?: item.entityId,
+                        artworkUrl = existing.artworkUrl ?: item.artworkUrl,
+                        durationMs = existing.durationMs ?: item.durationMs,
+                    )
+                }
+            }
+        }
+        mergeIntoRegular(songsDeferred.await())
+        mergeIntoRegular(spotifyDeferred.await())
+        mergeIntoRegular(deezerDeferred.await())
+        val regular = rankTrackSearchResults(query, mergedByKey.values.toList())
+
+        // Lyrics only take over when the title/artist did not really match, so
+        // "SAD!" always returns the song before anything matched only by lyrics.
+        val lyricHits = if (!hasStrongTitleOrArtistMatch(query, regular.take(6)) &&
+            query.split(Regex("\\s+")).count { it.length >= 2 } >= 2
+        ) {
+            withTimeoutOrNull(2_500L) {
+                providerOrNull { searchByLyrics(query, includeYoutubeFallback = false) }.orEmpty()
+            }.orEmpty()
+        } else {
+            emptyList()
+        }
+        val tracks = personalize(
+            if (lyricHits.isEmpty()) regular else (lyricHits + regular).distinctBy {
+                "${TextMatch.normalize(it.name)}|${TextMatch.normalize(it.artist.orEmpty())}"
+            },
+            query,
+        )
         val artists = personalize(artistsDeferred.await(), query)
         val albums = personalize(albumsDeferred.await(), query)
-        val local = localDeferred.await()
+        val local = localDeferred.await().filter { it.url.isNotBlank() }
 
         return@coroutineScope personalize(
             composeAllResults(
                 query = query,
-                tracks = tracks,
+                tracks = tracks.take(32),
                 local = local,
                 artists = artists,
                 albums = albums,

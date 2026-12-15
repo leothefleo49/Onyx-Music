@@ -52,6 +52,10 @@ data class FlightEvent(
     val target: String = "",
     val detail: String = "",
     val result: String = "",
+    /** What the app intended/expected to happen (compared with [actual]). */
+    val expected: String = "",
+    /** What actually happened after the operation completed or failed. */
+    val actual: String = "",
     val durationMs: Long? = null,
     val thread: String = "",
 )
@@ -176,6 +180,34 @@ object FlightRecorder {
         )
     }
 
+    /**
+     * Records an operation's intended/expected outcome next to the verified
+     * outcome. Use this whenever code knows what it was supposed to do (play
+     * track X, upload N changed docs, return results for query Q) so the log
+     * never stops at "trying" or "requested".
+     */
+    fun recordOutcome(
+        category: String,
+        action: String,
+        expected: String,
+        actual: String,
+        target: String = "",
+        detail: String = "",
+        result: String = "",
+        durationMs: Long? = null,
+    ) {
+        record(
+            category = category,
+            action = action,
+            target = target,
+            detail = detail,
+            result = result,
+            durationMs = durationMs,
+            expected = expected,
+            actual = actual,
+        )
+    }
+
     fun recordPlayback(action: String, detail: String = "", result: String = "") {
         record(
             category = CAT_PLAYBACK,
@@ -246,6 +278,8 @@ object FlightRecorder {
         detail: String = "",
         result: String = "",
         durationMs: Long? = null,
+        expected: String = "",
+        actual: String = "",
     ) {
         if (!LogConfig.isFlightRecorderEnabled()) return
         val nowMs = System.currentTimeMillis()
@@ -260,17 +294,20 @@ object FlightRecorder {
             target = DiagnosticsRedactor.redact(target).take(160),
             detail = DiagnosticsRedactor.redact(detail).take(420),
             result = DiagnosticsRedactor.redact(result).take(80),
+            expected = if (expected.isBlank()) "" else DiagnosticsRedactor.redact(expected).take(180),
+            actual = if (actual.isBlank()) "" else DiagnosticsRedactor.redact(actual).take(180),
             durationMs = durationMs,
             thread = Thread.currentThread().name.take(40),
         )
 
-        val snapshot: List<FlightEvent>
+        val hasUiObserver = _recentEvents.subscriptionCount.value > 0
         synchronized(ringLock) {
             if (ring.size >= MAX_MEMORY_EVENTS) ring.removeFirst()
             ring.addLast(event)
-            snapshot = if (ring.size <= 150) ring.toList() else ring.toList().takeLast(150)
+            if (hasUiObserver) {
+                _recentEvents.value = if (ring.size <= 150) ring.toList() else ring.toList().takeLast(150)
+            }
         }
-        _recentEvents.value = snapshot
         _totalEvents.value = event.seq
 
         runCatching {
@@ -323,6 +360,10 @@ object FlightRecorder {
             if (e.target.isNotBlank()) sb.append(" -> ").append(e.target)
             if (e.result.isNotBlank()) sb.append(" [").append(e.result).append("]")
             if (e.durationMs != null) sb.append(" (").append(e.durationMs).append("ms)")
+            if (e.expected.isNotBlank() || e.actual.isNotBlank()) {
+                sb.append(" (expected=").append(e.expected.ifBlank { "?" })
+                    .append(" | actual=").append(e.actual.ifBlank { "?" }).append(")")
+            }
             if (e.detail.isNotBlank()) sb.append(" :: ").append(e.detail)
             sb.append('\n')
         }

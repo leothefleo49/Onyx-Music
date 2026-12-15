@@ -357,6 +357,7 @@ class FeedViewModel @Inject constructor(
                     chipBackgroundUrl = if (refreshing) null else it.chipBackgroundUrl,
                 )
             }
+            val startedAt = android.os.SystemClock.elapsedRealtime()
             try {
                 val connection = ytAuth.awaitLoadedConnection()
                 val username = sessionPreferences.session.value.username.takeIf(String::isNotBlank)
@@ -423,6 +424,23 @@ class FeedViewModel @Inject constructor(
                     }
                 }
                 lastLoadedMillis = System.currentTimeMillis()
+                // Log the verified home-page outcome (what was expected vs what
+                // shelves/items actually arrived, and how long it took) so
+                // "home looks empty / loaded in pieces" reports are diagnosable.
+                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_APP_RESPONSE,
+                    action = "home.feed.load",
+                    expected = if (username.isNullOrBlank()) "guest home shelves"
+                    else "personalized home shelves for $username",
+                    actual = "shelves=${data.nativeShelves.size}" +
+                        "(${data.nativeShelves.sumOf { it.items.size }} items) " +
+                        "quickPicks=${data.quickPicks.size} mixes=${data.mixes.size} " +
+                        "releases=${data.newReleases.size} podcasts=${data.podcastShows.size} " +
+                        "ytConnected=${data.isYtConnected} hasContent=${data.hasContent}",
+                    detail = "refreshing=$refreshing background=${!refreshing && _uiState.value.feedData.hasContent}",
+                    result = if (data.hasContent) "ok" else "empty",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - startedAt,
+                )
                 val stats = runCatching { homeRepository.fetchStats().getOrNull() }.getOrNull()
                 ensureActive()
                 if (ytAuth.connection.value == connection &&
@@ -430,8 +448,22 @@ class FeedViewModel @Inject constructor(
                 ) {
                     _uiState.update { it.copy(avatarUrl = stats?.avatarUrl ?: it.avatarUrl) }
                 }
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 ensureActive()
+                com.lastwave.app.diagnostics.AppLog.w(
+                    "Feed",
+                    "Home feed load failed (refreshing=$refreshing)",
+                    error,
+                )
+                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_APP_RESPONSE,
+                    action = "home.feed.load",
+                    expected = "home feed shelves",
+                    actual = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(120)}",
+                    detail = "refreshing=$refreshing",
+                    result = "err:${error.javaClass.simpleName}",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - startedAt,
+                )
                 _uiState.update {
                     it.copy(isLoading = false, isFeedUpdating = false, isRefreshing = false, isRefreshIndicatorVisible = false, error = appContext.getString(com.lastwave.app.R.string.feed_update_error))
                 }

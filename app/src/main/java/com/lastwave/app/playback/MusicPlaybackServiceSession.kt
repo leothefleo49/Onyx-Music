@@ -331,7 +331,11 @@ internal fun MusicPlaybackService.startDetector() {
         detectorJob = scope.launch {
             var wasPlaying = false
             while (true) {
-                delay(1_000)
+                // 1 s accounting is only needed while audio advances. Idle or
+                // paused, poll every 5 s so the foreground service does not
+                // wake the CPU every second all night.
+                val before = musicPlayer.state.value
+                delay(if (before.isPlaying || before.isBuffering) 1_000L else 5_000L)
                 val state = musicPlayer.state.value
                 val track = state.current
 

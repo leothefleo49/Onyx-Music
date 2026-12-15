@@ -28,8 +28,9 @@ import kotlinx.serialization.json.put
 
 /**
  * Publishes the phone's live playback state. The fast path is the in-memory
- * Hub beacon (one small request per second while playing); the DataStore copy
- * is only a low-frequency fallback for older clients.
+ * Hub beacon (one tiny request every few seconds while audio is playing);
+ * the DataStore copy is only a low-frequency fallback for older clients.
+ * State changes (track switch, play/pause, seek) still publish immediately.
  */
 @Singleton
 class NowPlayingPublisher @Inject constructor(
@@ -66,15 +67,14 @@ class NowPlayingPublisher @Inject constructor(
                 .collect { publish() }
         }
 
-        // Live progress: a small beacon every two seconds while audio is playing.
+        // Live progress: a small beacon every four seconds while audio is
+        // playing (remote UIs interpolate between beats). Paused players send
+        // nothing, which keeps the radio idle in the background.
         scope.launch(Dispatchers.IO) {
             while (true) {
-                delay(2_000L)
+                delay(4_000L)
                 val state = player.state.value
-                val position = player.progressState.value.positionMs
-                if (state.isPlaying || kotlin.math.abs(position - lastPostedPositionMs) > 1_500L) {
-                    postLive()
-                }
+                if (state.isPlaying) postLive()
             }
         }
 
@@ -114,20 +114,22 @@ class NowPlayingPublisher @Inject constructor(
     }
 
     private fun payload(): String {
-        val direct = player.state.value
-        val beacon = PlaybackBeacon.state?.takeIf {
-            it.current != null &&
-                SystemClock.elapsedRealtime() - PlaybackBeacon.updatedAtElapsedMs < 30_000L
-        }
-        // The service snapshot is the one Android uses for the notification and
-        // MediaSession. Prefer it over a separately-injected player snapshot.
-        val state = beacon ?: direct
+        val state = player.state.value
         val track = state.current
-        val position = if (beacon != null) {
+        // Only trust the service beacon for interpolation when it is fresh
+        // (the service refreshes it every second) and audio is genuinely
+        // advancing. A stale beacon + isBuffering previously made paused or
+        // buffering playback look like it was still moving on the other device.
+        val beaconFresh = PlaybackBeacon.state?.takeIf {
+            it.current != null && state.isPlaying && !state.isBuffering &&
+                SystemClock.elapsedRealtime() - PlaybackBeacon.updatedAtElapsedMs < 2_500L
+        }
+        val position = if (beaconFresh != null) {
             PlaybackBeacon.currentPositionMs()
         } else {
             player.progressState.value.positionMs
         }
+        val playing = state.isPlaying && !state.isBuffering && state.error == null
         return buildJsonObject {
             put("device", deviceName())
             put("hasTrack", track != null)
@@ -138,7 +140,7 @@ class NowPlayingPublisher @Inject constructor(
             put("artworkUrl", track?.artworkUrl.orEmpty())
             put("durationMs", state.durationMs.takeIf { it > 0 } ?: track?.durationMs ?: 0L)
             put("positionMs", position)
-            put("isPlaying", state.isPlaying || state.isBuffering)
+            put("isPlaying", playing)
             put("isBuffering", state.isBuffering)
             put("updatedAt", System.currentTimeMillis())
         }.toString()
