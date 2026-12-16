@@ -30,8 +30,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 private const val TAG = "SpotifyImport"
 
@@ -628,8 +630,40 @@ class SpotifyPlaylistImporter @Inject constructor(
             hash,
             token,
             clientToken,
-        ) ?: return emptyList()
-        return parseHomePlaylists(body)
+        ) ?: pathfinderPostHome(variables, hash, token, clientToken)
+        return parseHomePlaylists(body.orEmpty())
+    }
+
+    /** POST fallback for Pathfinder operations that reject the v1 GET form. */
+    private fun pathfinderPostHome(
+        variables: String,
+        hash: String,
+        token: String,
+        clientToken: String?,
+    ): String? {
+        if (isRateLimited() || hash.isBlank()) return null
+        val bodyJson = """{"operationName":"home","variables":$variables,"extensions":{"persistedQuery":{"version":1,"sha256Hash":"$hash"}}}"""
+        val request = Request.Builder()
+            .url("https://api-partner.spotify.com/pathfinder/v2/query")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", DESKTOP_USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .apply { if (!clientToken.isNullOrBlank()) header("Client-Token", clientToken) }
+            .post(bodyJson.toRequestBody("application/json".toMediaType()))
+            .build()
+        return runCatching {
+            client.newCall(request).execute().use { response ->
+                if (response.code == 429) {
+                    val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
+                        ?.coerceIn(30L, 300L) ?: 90L
+                    rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfterSec * 1000L)
+                    return@use null
+                }
+                if (!response.isSuccessful) return@use null
+                response.body?.string()?.takeIf { it.contains("\"data\"") }
+            }
+        }.getOrNull()
     }
 
     internal fun parseHomePlaylists(body: String): List<SpotifyUserPlaylist> {

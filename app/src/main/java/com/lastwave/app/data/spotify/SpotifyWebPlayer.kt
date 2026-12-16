@@ -39,6 +39,8 @@ object SpotifyWebPlayer {
     private const val MAX_SCRIPTS = 4
     private const val MAX_HASH_SCRIPTS = 14
     private val hashCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val hashMissAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val HASH_MISS_TTL_MS = 30L * 60L * 1000L
 
     @Volatile private var script: String? = null
     @Volatile private var readAt = 0L
@@ -146,7 +148,12 @@ object SpotifyWebPlayer {
         operation: String,
         forceRefresh: Boolean = false,
     ): String? {
-        if (!forceRefresh) hashCache[operation]?.let { return it }
+        if (!forceRefresh) {
+            hashCache[operation]?.let { return it }
+            hashMissAt[operation]?.let { at ->
+                if (System.currentTimeMillis() - at < HASH_MISS_TTL_MS) return null
+            }
+        }
         val main = script(okHttpClient, forceRefresh = forceRefresh)
         var found = main?.let { queryHash(it, operation) }
         if (found == null) {
@@ -162,7 +169,14 @@ object SpotifyWebPlayer {
                 }
             }
         }
-        if (found != null) hashCache[operation] = found
+        if (found != null) {
+            hashCache[operation] = found
+            hashMissAt.remove(operation)
+        } else {
+            // Do not re-download megabytes of player bundles every sync just
+            // because an operation is not declared in any scanned chunk.
+            hashMissAt[operation] = System.currentTimeMillis()
+        }
         return found
     }
 
