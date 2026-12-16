@@ -61,6 +61,8 @@ data class SpotifyUserPlaylist(
     val ownerName: String? = null,
     val createdAtMillis: Long? = null,
     val updatedAtMillis: Long? = null,
+    /** Discovered from Spotify's Home feed (Made For You / AI-playlist shelves) rather than the saved library list. */
+    val isFromSpotifyHome: Boolean = false,
 )
 
 /**

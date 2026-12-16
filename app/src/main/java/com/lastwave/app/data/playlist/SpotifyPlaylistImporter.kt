@@ -59,6 +59,7 @@ class SpotifyPlaylistImporter @Inject constructor(
     private val playlistCountCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
     private val rateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val dynamicHashes = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val homeSpT: String = java.util.UUID.randomUUID().toString().replace("-", "")
     private val cacheTtlMs = 20L * 1000L
     private val playlistCountTtlMs = 5L * 60L * 1000L
 
@@ -377,10 +378,9 @@ class SpotifyPlaylistImporter @Inject constructor(
         if (!forceRefresh) {
             dynamicHashes[operation]?.let { return it }
         }
-        val script = runCatching {
-            com.lastwave.app.data.spotify.SpotifyWebPlayer.script(client, forceRefresh = forceRefresh)
+        val live = runCatching {
+            com.lastwave.app.data.spotify.SpotifyWebPlayer.findHash(client, operation, forceRefresh = forceRefresh)
         }.getOrNull()
-        val live = script?.let { com.lastwave.app.data.spotify.SpotifyWebPlayer.queryHash(it, operation) }
         if (!live.isNullOrBlank()) {
             dynamicHashes[operation] = live
             return live
@@ -503,9 +503,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                 offset += pageList.size
             }
 
-            val rawPlaylists = if (pathfinderOk && collected.isNotEmpty()) {
+            val libraryPlaylists = if (pathfinderOk && collected.isNotEmpty()) {
                 val deduped = collected.distinctBy { it.id }
-                // Enrich missing counts / snapshot_id / owner from Web API in 1–2 fast calls
+                // Enrich missing counts / snapshot_id / owner from Web API in 1-2 fast calls
                 // when any playlist omitted trackCount or snapshotId (common on libraryV3).
                 if (resolveMissingCounts && !isRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
                     val webMeta = runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
@@ -533,6 +533,18 @@ class SpotifyPlaylistImporter @Inject constructor(
             } else {
                 userPlaylistsCache?.second ?: emptyList()
             }
+            // Spotify's generated playlists (Made For You, Daily Mixes, AI/Prompted
+            // playlists surfaced on Home) do not all appear in libraryV3. Pull
+            // playlist cards from the Home feed too and append any not already in
+            // the library list."
+            val homePlaylists = if (!isRateLimited()) {
+                runCatching { fetchHomeGeneratedPlaylists(token, clientToken) }.getOrDefault(emptyList())
+            } else emptyList()
+            val rawPlaylists = if (homePlaylists.isEmpty()) {
+                libraryPlaylists
+            } else {
+                (libraryPlaylists + homePlaylists).distinctBy { it.id }
+            }
 
             val nowHydrate = System.currentTimeMillis()
             val playlists = rawPlaylists.map { pl ->
@@ -545,7 +557,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 }
             }
 
-            if (!resolveMissingCounts || playlists.none { it.trackCount == null } || isRateLimited()) {
+            if (!resolveMissingCounts || playlists.none { !it.isFromSpotifyHome && it.trackCount == null } || isRateLimited()) {
                 if (playlists.isNotEmpty()) {
                     userPlaylistsCache = System.currentTimeMillis() to playlists
                 }
@@ -553,8 +565,10 @@ class SpotifyPlaylistImporter @Inject constructor(
             }
 
             // Hydrate ALL remaining missing counts (up to 40) with per-item partial retention
-            // so slow items never wipe out counts that already resolved!
-            val missingIds = playlists.filter { it.trackCount == null }.take(40).mapTo(HashSet()) { it.id }
+            // so slow items never wipe out counts that already resolved! Home-feed
+            // (Made For You) items have no library count and are skipped here so
+            // each refresh stays one cheap Home request instead of 40 lookups.
+            val missingIds = playlists.filter { it.trackCount == null && !it.isFromSpotifyHome }.take(40).mapTo(HashSet()) { it.id }
             val resolvedCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
             val semaphore = Semaphore(USER_PLAYLIST_COUNT_CONCURRENCY)
             kotlinx.coroutines.withTimeoutOrNull(6_000L) {
@@ -587,6 +601,89 @@ class SpotifyPlaylistImporter @Inject constructor(
             Log.w(TAG, "Failed to fetch user Spotify playlists: ${e.message}")
             userPlaylistsCache?.second ?: runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
         }
+    }
+
+    /**
+     * Pulls playlist cards from Spotify's Home feed (Made For You / Daily Mixes /
+     * Discover Weekly / Release Radar / AI-generated or prompted playlists that
+     * Spotify surfaces there but does not always include in libraryV3).
+     */
+    private suspend fun fetchHomeGeneratedPlaylists(
+        token: String,
+        clientToken: String?,
+    ): List<SpotifyUserPlaylist> {
+        if (isRateLimited()) return emptyList()
+        val hash = runCatching {
+            com.lastwave.app.data.spotify.SpotifyWebPlayer.findHash(
+                client,
+                com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION,
+            )
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val timeZone = runCatching { java.util.TimeZone.getDefault()?.id }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: "UTC"
+        val variables = """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":"","sectionItemsLimit":12}"""
+        val body = pathfinderGet(
+            com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION,
+            variables,
+            hash,
+            token,
+            clientToken,
+        ) ?: return emptyList()
+        return parseHomePlaylists(body)
+    }
+
+    internal fun parseHomePlaylists(body: String): List<SpotifyUserPlaylist> {
+        if (body.isBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+        val sections = root["data"]?.jsonObject?.get("home")?.jsonObject
+            ?.get("sectionContainer")?.jsonObject?.get("sections")?.jsonObject
+            ?.get("items")?.jsonArray.orEmpty()
+        val out = LinkedHashMap<String, SpotifyUserPlaylist>()
+        for (sectionEl in sections) {
+            val section = sectionEl as? JsonObject ?: continue
+            val sData = section["data"] as? JsonObject
+            val sectionTitle = (
+                sData?.get("title")?.jsonObject?.get("transformedLabel")?.jsonPrimitive?.contentOrNull
+                    ?: sData?.get("title")?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+                    ?: ""
+                ).clean()
+            val sectionItems = section["sectionItems"]?.jsonObject?.get("items")?.jsonArray.orEmpty()
+            for (itemEl in sectionItems) {
+                if (out.size >= MAX_HOME_PLAYLISTS) break
+                val item = itemEl as? JsonObject ?: continue
+                val content = item["content"] as? JsonObject ?: continue
+                var data = content["data"] as? JsonObject ?: continue
+                val nested = data["data"] as? JsonObject
+                if (nested != null && data["uri"]?.jsonPrimitive?.contentOrNull == null) {
+                    data = nested
+                }
+                val uri = data["uri"]?.jsonPrimitive?.contentOrNull ?: continue
+                if (!uri.startsWith(SPOTIFY_PLAYLIST_URI)) continue
+                val id = uri.removePrefix(SPOTIFY_PLAYLIST_URI).takeIf { it.isNotBlank() } ?: continue
+                if (out.containsKey(id)) continue
+                val name = data["name"]?.jsonPrimitive?.contentOrNull?.clean()?.takeIf { it.isNotBlank() }
+                    ?: (data["profile"] as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.clean()?.takeIf { it.isNotBlank() }
+                    ?: continue
+                val imageObj = data["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull() as? JsonObject
+                val img = imageObj?.get("sources")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                    ?: imageObj?.get("url")?.jsonPrimitive?.contentOrNull
+                    ?: data["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                val ownerName = data["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                    ?: data["owner"]?.jsonObject?.get("display_name")?.jsonPrimitive?.contentOrNull
+                out[id] = SpotifyUserPlaylist(
+                    id = id,
+                    name = name,
+                    description = sectionTitle.takeIf { it.isNotBlank() } ?: "Made for you",
+                    artworkUrl = img,
+                    trackCount = extractLibraryPlaylistCount(data),
+                    snapshotId = data["revisionId"]?.jsonPrimitive?.contentOrNull
+                        ?: data["snapshot_id"]?.jsonPrimitive?.contentOrNull,
+                    ownerName = ownerName,
+                    isFromSpotifyHome = true,
+                )
+            }
+        }
+        return out.values.toList()
     }
 
     data class LikedSongsHeadSnapshot(
@@ -690,13 +787,18 @@ class SpotifyPlaylistImporter @Inject constructor(
         return libraryItems.mapNotNull { itemElement ->
             val obj = itemElement as? JsonObject ?: return@mapNotNull null
             val itemWrapper = obj["item"] as? JsonObject ?: return@mapNotNull null
-            val plData = itemWrapper["data"] as? JsonObject ?: return@mapNotNull null
-            val typename = itemWrapper["__typename"]?.jsonPrimitive?.contentOrNull
-                ?: plData["__typename"]?.jsonPrimitive?.contentOrNull
-            if (typename != "PlaylistResponseWrapper") return@mapNotNull null
-
+            var plData = itemWrapper["data"] as? JsonObject
+                ?: (itemWrapper["item"] as? JsonObject)?.get("data") as? JsonObject
+                ?: return@mapNotNull null
+            // Tolerate nested wrapper shapes used by generated / AI / prompt
+            // playlists: unwrap `data.data` when the outer object has no uri.
+            val nested = plData["data"] as? JsonObject
+            if (nested != null && plData["uri"]?.jsonPrimitive?.contentOrNull == null) {
+                plData = nested
+            }
             val uri = plData["uri"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val id = uri.removePrefix("spotify:playlist:")
+            if (!uri.startsWith(SPOTIFY_PLAYLIST_URI)) return@mapNotNull null
+            val id = uri.removePrefix(SPOTIFY_PLAYLIST_URI)
             if (id.isBlank()) return@mapNotNull null
 
             val name = plData["name"]?.jsonPrimitive?.contentOrNull?.clean()?.takeIf { it.isNotBlank() }
@@ -1256,6 +1358,7 @@ class SpotifyPlaylistImporter @Inject constructor(
 
         const val PATHFINDER_ATTEMPTS = 3
         const val MAX_PLAYLIST_CACHE_ENTRIES = 16
+        const val MAX_HOME_PLAYLISTS = 60
         const val MAX_LIKED_PAGES = 200
         const val USER_PLAYLIST_COUNT_CONCURRENCY = 6
         const val EMBED_BASE = "https://open.spotify.com/embed/playlist/"

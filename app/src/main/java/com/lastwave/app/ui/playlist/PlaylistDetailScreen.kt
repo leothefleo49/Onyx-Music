@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
@@ -76,6 +78,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
@@ -298,6 +301,7 @@ fun PlaylistDetailScreen(
 
     var menuTarget by remember { mutableStateOf<Pair<Int, GeneratedTrack>?>(null) }
     var overflowMenuOpen by remember { mutableStateOf(false) }
+    var showSkipInsights by remember(playlistId) { mutableStateOf(false) }
     val syncedPlaylistIds by viewModel.syncedPlaylistIds.collectAsStateWithLifecycle()
     var sortMenuOpen by remember { mutableStateOf(false) }
     val savedSort = remember(playlistId) { PlaylistSortMemory.load(context, playlistId) }
@@ -1252,6 +1256,16 @@ fun PlaylistDetailScreen(
                                 }
                             }
                             DropdownMenuItem(
+                                text = { Text("Skip insights") },
+                                leadingIcon = { Icon(Icons.Filled.SkipNext, contentDescription = null) },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                    viewModel.refreshDetailSkipInsights(playlist)
+                                    showSkipInsights = true
+                                    overflowMenuOpen = false
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text(stringResource(com.lastwave.app.R.string.pd_export_share)) },
                                 leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
                                 onClick = {
@@ -1537,6 +1551,33 @@ fun PlaylistDetailScreen(
             onShareCsv = { viewModel.exportShare(id, ExportFormat.CSV) },
             onShareM3u = { viewModel.exportShare(id, ExportFormat.M3U) },
         )
+    }
+
+    // Skip insights bottom sheet — most-skipped songs inside this playlist with
+    // one-tap Remove so songs you don't actually like can be cleaned out.
+    if (showSkipInsights) {
+        val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        androidx.compose.material3.ModalBottomSheet(
+            onDismissRequest = { showSkipInsights = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 28.dp),
+            ) {
+                com.lastwave.app.ui.stats.PlaylistSkipInsightsContent(
+                    title = playlist.title,
+                    insights = state.detailSkipInsights?.takeIf { it.playlistId == playlistId },
+                    onRemoveTrack = { insight ->
+                        if (insight.playlistTrackIndex in playlist.tracks.indices) {
+                            viewModel.removeTrack(playlistId, insight.playlistTrackIndex)
+                        }
+                    },
+                )
+            }
+        }
     }
 
     // Track Context Menu

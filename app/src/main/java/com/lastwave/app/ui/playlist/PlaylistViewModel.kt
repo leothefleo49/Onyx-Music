@@ -70,6 +70,7 @@ data class PlaylistUiState(
     val createDialogVisible: Boolean = false,
     val renamePlaylistId: Long? = null,
     val detailPlaylist: SavedPlaylist? = null,
+    val detailSkipInsights: com.lastwave.app.data.repository.PlaylistSkipInsights? = null,
     val isDetailLoading: Boolean = false,
     val lastPlayedByKey: Map<String, Long> = emptyMap(),
     val activePlaylistKey: String? = null,
@@ -109,6 +110,7 @@ class PlaylistViewModel @Inject constructor(
     private val localOfflineRepository: com.lastwave.app.data.localmusic.LocalOfflineRepository,
     private val playlistSyncLinkStore: com.lastwave.app.data.playlist.PlaylistSyncLinkStore,
     private val trackLikeController: com.lastwave.app.data.playlist.TrackLikeController,
+    private val songPlayStatsDao: com.lastwave.app.data.local.db.SongPlayStatsDao,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlaylistUiState())
@@ -582,6 +584,28 @@ class PlaylistViewModel @Inject constructor(
         }
     }
 
+    private var skipInsightsJob: kotlinx.coroutines.Job? = null
+
+    /** Recomputes the open playlist's skip insights off the main thread. */
+    fun refreshDetailSkipInsights(playlist: SavedPlaylist?) {
+        skipInsightsJob?.cancel()
+        if (playlist == null) {
+            if (_uiState.value.detailSkipInsights != null) {
+                _uiState.update { it.copy(detailSkipInsights = null) }
+            }
+            return
+        }
+        skipInsightsJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            val stats = runCatching { songPlayStatsDao.getAll() }.getOrDefault(emptyList())
+            val insights = runCatching {
+                com.lastwave.app.data.repository.SkipInsightsCalculator.buildForPlaylist(playlist, stats)
+            }.getOrNull()
+            _uiState.update { current ->
+                if (current.detailPlaylist?.id == playlist.id) current.copy(detailSkipInsights = insights) else current
+            }
+        }
+    }
+
     /** Loads a specific playlist by ID directly from Room for the detail screen. */
     fun loadDetail(playlistId: Long) {
         viewModelScope.launch {
@@ -630,6 +654,7 @@ class PlaylistViewModel @Inject constructor(
                     } else it.playlists,
                 )
             }
+            refreshDetailSkipInsights(_uiState.value.detailPlaylist?.takeIf { it.id == playlistId } ?: pl)
             if (pl != null && pl.tracks.isNotEmpty()) {
                 try {
                     artworkRepository.enrichBatch(pl.tracks.take(10).map { t -> t.name to t.artist })
@@ -1037,6 +1062,7 @@ class PlaylistViewModel @Inject constructor(
                     toastMessage = "Removed from Liked Songs",
                 )
             }
+            refreshDetailSkipInsights(before.copy(tracks = nextTracks))
             viewModelScope.launch {
                 runCatching {
                     val playable = com.lastwave.app.playback.PlayableTrack(
@@ -1079,6 +1105,7 @@ class PlaylistViewModel @Inject constructor(
                     toastMessage = if (removed || playlistId >= 0L) "Song removed from playlist" else "Couldn't remove song",
                 )
             }
+            refreshDetailSkipInsights(updated ?: _uiState.value.detailPlaylist?.takeIf { it.id == playlistId })
             if (playlistId >= 0L) {
                 load()
                 localMusicLibrary.cleanupOrphansAsync()

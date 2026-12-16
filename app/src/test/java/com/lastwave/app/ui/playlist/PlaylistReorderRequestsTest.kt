@@ -83,7 +83,7 @@ class PlaylistReorderRequestsTest {
             mockk(relaxed = true), library, mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), spotify, spotifyLikedSync,
             mockk(relaxed = true), settings, recencyStore, offlineRepo,
-            linkStore, trackLikeController,
+            linkStore, trackLikeController, mockk(relaxed = true),
         )
     }
 

@@ -32,6 +32,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -93,6 +96,7 @@ fun FeedPlaylistDetailScreen(
     viewModel: FeedPlaylistDetailViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val skipInsights by viewModel.skipInsights.collectAsStateWithLifecycle()
     var pausedAtElapsedMs by remember(playlistId) { mutableStateOf(0L) }
 
     LaunchedEffect(playlistId) {
@@ -216,6 +220,7 @@ fun FeedPlaylistDetailScreen(
                     isSaving = current.isSaving,
                     savedToLibrary = current.savedToLibrary,
                     saveError = current.saveError,
+                    skipInsights = skipInsights,
                     topInset = if (current.isLoadingMore || current.loadError != null) 0.dp else headerInset,
                 )
             }
@@ -253,6 +258,7 @@ private object OnlinePlaylistSortMemory {
     }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun PlaylistContent(
     playlist: YouTubePlaylistResult,
@@ -264,6 +270,7 @@ private fun PlaylistContent(
     isSaving: Boolean,
     savedToLibrary: Boolean,
     saveError: String?,
+    skipInsights: com.lastwave.app.data.repository.PlaylistSkipInsights? = null,
     topInset: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
@@ -279,6 +286,7 @@ private fun PlaylistContent(
     var sortMode by remember(playlist.id) { mutableStateOf(savedSort.first) }
     var sortAscending by remember(playlist.id) { mutableStateOf(savedSort.second) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showSkipInsightsSheet by remember(playlist.id) { mutableStateOf(false) }
 
     val displayedTracks = remember(playlist.tracks, sortMode, sortAscending) {
         if (sortMode == OnlinePlaylistSort.DEFAULT) {
@@ -576,6 +584,58 @@ private fun PlaylistContent(
             }
         }
 
+        skipInsights?.let { insights ->
+            item(key = "skip_insights_entry") {
+                Surface(
+                    onClick = { showSkipInsightsSheet = true },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipNext,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Skip insights",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = if (insights.totalSkips > 0) {
+                                    "${insights.totalSkips} skips \u00b7 ${insights.skipRatePercent}% skip rate \u00b7 ${insights.skippedTrackCount} songs"
+                                } else {
+                                    "See which songs in this playlist you skip most"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "Review",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+        }
+
         itemsIndexed(
             items = displayedTracks,
             key = { index, track ->
@@ -704,6 +764,26 @@ private fun PlaylistContent(
                 TextButton(onClick = { showUnsaveConfirm = false }) { Text("Cancel") }
             },
         )
+    }
+
+    if (showSkipInsightsSheet) {
+        androidx.compose.material3.ModalBottomSheet(
+            onDismissRequest = { showSkipInsightsSheet = false },
+            sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 28.dp),
+            ) {
+                com.lastwave.app.ui.stats.PlaylistSkipInsightsContent(
+                    title = playlist.title,
+                    insights = skipInsights,
+                    onRemoveTrack = null,
+                )
+            }
+        }
     }
 }
 

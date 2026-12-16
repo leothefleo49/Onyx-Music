@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.6.25] - 2026-12-16
+
+### Spotify generated / Made For You / AI playlists now show up
+* **Spotify Home feed discovery** (`SpotifyPlaylistImporter`, `SpotifyWebPlayer`): Spotify's generated playlists (Discover Weekly, Daily Mix, Release Radar, Made For You, AI/prompted/auto-generated playlists) are not always part of `libraryV3`'s saved-playlists list. Onyx now also fetches the Spotify Pathfinder `home` feed (Made For You / generated shelves), extracts every playlist card, and appends those not already in the library to the Spotify playlist list in Library and the Spotify import picker. Home-discovered playlists are skipped by the missing-count hydrator so refresh stays one cheap Home request instead of hundreds of extra lookups.
+* **Live persisted-query hash discovery** (`SpotifyWebPlayer.findHash`): scans the web player's bundles for an operation's hash in both declaration formats (`"name","query","hash"` and `name:..., operation:"query", sha256Hash:...`) and caches it for the session, so the Home operation (and future operations declared in route chunks) resolve reliably.
+* **Tolerant playlist parsing** (`parseUserPlaylists`, desktop `user_playlists`): no longer requires the exact `PlaylistResponseWrapper` typename and unwraps nested `data.data` wrappers, so newly shaped Spotify-generated / prompted playlist entries already in the library are not skipped.
+* **Desktop 1.6.25** merges Home-feed playlist cards into `spotify_user_playlists` with the same dedupe rules as Android.
+
+### Skip insights — most skipped songs overall and per playlist
+* **Stats hub**: new **Most skipped songs** card with lifetime summary pills (total skips, songs skipped, overall skip rate), a **Most skipped / Highest skip %** toggle, skip count + skip rate + verdict + progress bar per song, and a tap-through to the existing track detail sheet. New **Playlists with the most skips** card ranks your saved/local/YT playlists by skips, skip rate, skipped-song count and top skipped songs.
+* **Per-playlist Skip insights**:
+  * Saved/local/YouTube-Music playlists: new **Skip insights** item in the playlist overflow menu opens a bottom sheet with that playlist's skip summary and its most-skipped songs, each with a one-tap **Remove** action (uses the existing remove path, including unified Liked Songs unlike handling).
+  * Spotify/online playlists in the playlist detail screen: a **Skip insights · skips · skip rate · songs** entry above the track list opens the same sheet (informational: remove from Spotify itself).
+* **Skip analytics engine** (`SkipInsightsCalculator`): skip rate = skips / (skips + completed plays); verdicts from "Usually skipped" to "Mostly finished"; matches stats rows by exact key, video ID, or normalized title/artist with base-title stripping so remastered/alternate titles still line up; pure unit-tested logic.
+
 ## [1.6.24] - 2026-12-16
 
 ### ANR / freeze / OOM fixes (root causes from the Dec 15 ANR trace + bugreport)

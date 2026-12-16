@@ -797,6 +797,20 @@ fun ListeningStatsScreen(
                 item { MonthComparisonCard(comparison = comparison) }
             }
 
+            // Skip insights (lifetime): songs you skip early most often and the
+            // playlists where they cluster, so you know what to reconsider/remove.
+            if (!isVideoTab) {
+                item(key = "skip_insights_card") {
+                    SkipInsightsCard(
+                        data = uiState.skipInsights,
+                        onTrackClick = { insight -> viewModel.openTrackDetail(insight.title, insight.artist) },
+                    )
+                }
+                item(key = "playlist_skip_rates_card") {
+                    PlaylistSkipRatesCard(data = uiState.skipInsights)
+                }
+            }
+
             // ── LISTENING / WATCH HABITS ──
             uiState.habits?.let { habits ->
                 item {

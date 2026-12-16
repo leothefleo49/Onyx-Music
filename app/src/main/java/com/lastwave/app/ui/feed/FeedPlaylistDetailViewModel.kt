@@ -67,9 +67,41 @@ class FeedPlaylistDetailViewModel @Inject constructor(
     private val multiSourceSearch: com.lastwave.app.data.search.MultiSourceCatalogSearch,
     private val downloadManager: com.lastwave.app.data.download.TrackDownloadManager,
     private val playlistRecencyStore: PlaylistRecencyStore,
+    private val songPlayStatsDao: com.lastwave.app.data.local.db.SongPlayStatsDao,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow<FeedPlaylistDetailUiState>(FeedPlaylistDetailUiState.Loading)
     val uiState: StateFlow<FeedPlaylistDetailUiState> = _uiState.asStateFlow()
+
+    private val _skipInsights = MutableStateFlow<com.lastwave.app.data.repository.PlaylistSkipInsights?>(null)
+    val skipInsights: StateFlow<com.lastwave.app.data.repository.PlaylistSkipInsights?> = _skipInsights.asStateFlow()
+    private var skipInsightsJob: Job? = null
+
+    private fun refreshSkipInsights(playlist: YouTubePlaylistResult?) {
+        skipInsightsJob?.cancel()
+        if (playlist == null) {
+            _skipInsights.value = null
+            return
+        }
+        val id = runCatching { playlist.id.hashCode().toLong() }.getOrDefault(0L)
+        val tracksSnapshot = playlist.tracks
+        val title = playlist.title
+        skipInsightsJob = viewModelScope.launch(Dispatchers.Default) {
+            val stats = runCatching { songPlayStatsDao.getAll() }.getOrDefault(emptyList())
+            val refs = tracksSnapshot.mapIndexed { i, track ->
+                com.lastwave.app.data.repository.SkipTrackRef(
+                    title = track.title,
+                    artist = track.artist,
+                    artworkUrl = track.artworkUrl,
+                    videoId = track.videoId.takeIf(String::isNotBlank),
+                    index = i,
+                )
+            }
+            val insights = runCatching {
+                com.lastwave.app.data.repository.SkipInsightsCalculator.buildForRefs(id, title, refs, stats)
+            }.getOrNull()
+            _skipInsights.value = insights
+        }
+    }
 
     init {
         // Progressive pages re-emit Success; only warm opening tracks with resolved videoIds
@@ -86,6 +118,15 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                 .collect { opening ->
                     if (opening.isNotEmpty()) musicPlayer.warmLikelyPlays(opening.map { it.toPlayableTrack() })
                 }
+        }
+        // Recompute per-playlist skip insights whenever the track list changes
+        // (initial load, progressive Spotify pages, videoId first-wave).
+        viewModelScope.launch {
+            _uiState
+                .map { state -> (state as? FeedPlaylistDetailUiState.Success)?.playlist }
+                .map { pl -> pl?.let { Triple(it.id, it.title, it.tracks.size) } to pl }
+                .distinctUntilChanged { a, b -> a.first == b.first }
+                .collect { (_, playlist) -> refreshSkipInsights(playlist) }
         }
     }
 

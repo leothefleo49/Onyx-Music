@@ -315,7 +315,7 @@ class SpotifyLikedSongsSync @Inject constructor(
                 // 2. Sync Spotify User Playlists -> live Library list & invalidate changed detail caches
                 if (!spotifyPlaylistImporter.isRateLimited()) {
                     val hasMissingCounts = _livePlaylists.value.isEmpty() ||
-                        _livePlaylists.value.any { it.trackCount == null || it.snapshotId == null }
+                        _livePlaylists.value.any { !it.isFromSpotifyHome && (it.trackCount == null || it.snapshotId == null) }
                     runCatching {
                         spotifyPlaylistImporter.fetchUserPlaylists(
                             forceRefresh = true,

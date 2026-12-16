@@ -64,7 +64,8 @@ class ListeningStatsViewModel @Inject constructor(
     private var allEvents: List<ScrobbleEventEntity> = emptyList()
     private var lastEventCount: Int = -1
     private var lastEventLatestId: Long = -1L
-    private var rawSongPlayStats: List<SongPlayStatsEntity> = emptyList()
+    @Volatile private var rawSongPlayStats: List<SongPlayStatsEntity> = emptyList()
+    @Volatile private var playlistsForSkipInsights: List<com.lastwave.app.data.playlist.SavedPlaylist> = emptyList()
     private var localStatsCache: LocalStatsRepository.LocalStats? = null
     private var tasteTags: List<String> = emptyList()
     private var downloadedFallbackList: List<DownloadedTrackEntity> = emptyList()
@@ -459,6 +460,8 @@ class ListeningStatsViewModel @Inject constructor(
             _uiState.update { it.copy(isLoading = allEvents.isEmpty() && rawSongPlayStats.isEmpty()) }
             runCatching {
                 rawSongPlayStats = songPlayStatsDao.getAll()
+                playlistsForSkipInsights = runCatching { playlistRepository.getAll() }
+                    .getOrDefault(playlistsForSkipInsights)
                 localStatsCache = runCatching { localStatsRepository.load() }.getOrNull()
             }
             // First paint uses the local DB only. Network taste data and the
@@ -757,8 +760,15 @@ class ListeningStatsViewModel @Inject constructor(
                 )
             }
 
+            val skipInsights = runCatching {
+                com.lastwave.app.data.repository.SkipInsightsCalculator.buildOverall(
+                    rawSongPlayStats,
+                    playlistsForSkipInsights,
+                )
+            }.getOrDefault(com.lastwave.app.data.repository.OverallSkipInsights())
             _uiState.update {
                 it.copy(
+                    skipInsights = skipInsights,
                     isLoading = false,
                     musicScrobbleCount = musicCount,
                     videoScrobbleCount = videoCount,

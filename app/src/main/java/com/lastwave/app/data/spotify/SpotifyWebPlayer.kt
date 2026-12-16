@@ -37,6 +37,8 @@ object SpotifyWebPlayer {
 
     /** The player's bundles are large; only the first few are read. */
     private const val MAX_SCRIPTS = 4
+    private const val MAX_HASH_SCRIPTS = 14
+    private val hashCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     @Volatile private var script: String? = null
     @Volatile private var readAt = 0L
@@ -115,16 +117,54 @@ object SpotifyWebPlayer {
     /**
      * An operation's hash, as the player declares it.
      *
-     * The player declares its operations as `"<name>","query","<64 hex>"`.
+     * The player declares its operations as `"<name>","query","<64 hex>"` or
+     * `name: "<name>", operation: "query", sha256Hash: "<64 hex>"`.
      */
-    fun queryHash(script: String, operation: String): String? =
+    fun queryHash(script: String, operation: String): String? {
         OPERATION_DECLARATION.findAll(script)
             .firstOrNull { it.groupValues[1] == operation }
-            ?.groupValues
-            ?.get(2)
+            ?.let { return it.groupValues[2] }
+        OPERATION_DECLARATION_NAMED.findAll(script)
+            .firstOrNull { it.groupValues[1] == operation }
+            ?.let { return it.groupValues[2] }
+        return null
+    }
 
     private val OPERATION_DECLARATION =
         Regex("""["'](\w+)["']\s*,\s*["'](?:query|mutation)["']\s*,\s*["']([0-9a-f]{64})["']""")
+    private val OPERATION_DECLARATION_NAMED =
+        Regex("""name:\s*["'](\w+)["']\s*,\s*operation:\s*["'](?:query|mutation)["']\s*,\s*sha256Hash:\s*["']([0-9a-f]{64})["']""")
+
+    /**
+     * Finds an operation's live persisted-query hash across the web player's
+     * bundles. Route chunks (Home, Library, etc.) declare their operations in
+     * bundles other than the first one, so we scan the page's bundles until
+     * one declares [operation]. Cached for the process session.
+     */
+    suspend fun findHash(
+        okHttpClient: OkHttpClient,
+        operation: String,
+        forceRefresh: Boolean = false,
+    ): String? {
+        if (!forceRefresh) hashCache[operation]?.let { return it }
+        val main = script(okHttpClient, forceRefresh = forceRefresh)
+        var found = main?.let { queryHash(it, operation) }
+        if (found == null) {
+            val page = get(okHttpClient, PLAYER_PAGE)
+            if (page != null) {
+                for (bundle in scripts(page).take(MAX_HASH_SCRIPTS)) {
+                    val body = get(okHttpClient, bundle) ?: continue
+                    val match = queryHash(body, operation)
+                    if (match != null) {
+                        found = match
+                        break
+                    }
+                }
+            }
+        }
+        if (found != null) hashCache[operation] = found
+        return found
+    }
 
     /**
      * The one-time-password secrets the player carries, newest first.
@@ -172,6 +212,9 @@ object SpotifyWebPlayer {
 
     /** The operation that asks for a track's canvas. */
     const val CANVAS_OPERATION = "canvas"
+
+    /** Home feed (Made For You / generated playlist shelves). */
+    const val HOME_OPERATION = "home"
 
     /**
      * The operation that searches for tracks.

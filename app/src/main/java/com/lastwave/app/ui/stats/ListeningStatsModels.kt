@@ -269,6 +269,8 @@ data class ListeningStatsUiState(
     val consistency: ConsistencyScoreData? = null,
     val stages: ListeningStagesData? = null,
     val recentScrobbles: List<ScrobbleEventEntity> = emptyList(),
+    val skipInsights: com.lastwave.app.data.repository.OverallSkipInsights =
+        com.lastwave.app.data.repository.OverallSkipInsights(),
     val nowPlaying: ActiveNowPlaying? = null,
     val pendingSyncCount: Int = 0,
     val selectedArtistDetail: ArtistDetailStats? = null,
