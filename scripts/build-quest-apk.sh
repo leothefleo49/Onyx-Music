@@ -47,8 +47,19 @@ cd "$BUILD_DIR"
 ./gradlew :app:assembleDebug -Pandroid.injected.build.abi=arm64-v8a --no-daemon
 
 # Newer AGP writes the ABI-filtered APK under intermediates instead of
-# outputs/apk/debug; check both so the script works on both layouts.
-APK="$(find app/build/outputs/apk/debug app/build/intermediates/apk/debug -name '*.apk' 2>/dev/null | head -1)"
+# outputs/apk/debug; check both so the script works on both layouts. Only pass
+# directories that exist (find exits non-zero otherwise, and pipefail + a
+# missing dir aborted the script after a successful build).
+APK=""
+for dir in app/build/outputs/apk/debug app/build/intermediates/apk/debug app/build/outputs/apk; do
+  [ -d "$dir" ] || continue
+  APK="$(find "$dir" -name '*.apk' 2>/dev/null | head -1 || true)"
+  [ -n "$APK" ] && break
+done
+if [ -z "$APK" ]; then
+  echo "No Quest APK found under app/build" >&2
+  exit 1
+fi
 cp "$APK" "$OUT"
 
 echo
