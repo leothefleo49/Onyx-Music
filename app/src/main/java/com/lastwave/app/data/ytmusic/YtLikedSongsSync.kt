@@ -441,6 +441,7 @@ class YtLikedSongsSync @Inject constructor(
                     requestSync()
                 }
             }
+            // (confirmation pull below respects SUBMITTED_PULL_COOLDOWN_MS)
             if (auth.connection.value != connection) return@sync
             val nowMs = System.currentTimeMillis()
             val lastPull = lastRemotePullAtMs.get()
@@ -595,9 +596,18 @@ class YtLikedSongsSync @Inject constructor(
         // competed with playback. Likes are still written immediately; remote
         // reconciliation and failed/unconfirmed retries are bounded and backed off.
         const val RESUME_PULL_COOLDOWN_MS = 60_000L
-        const val SUBMITTED_PULL_COOLDOWN_MS = 45_000L
+        // Confirm submitted likes at most every 5 minutes: each confirmation is
+        // a full 35-page LM fetch, and re-reading it seconds after every like
+        // made liking a song feel heavy. Successful writes stay in the pending
+        // outbox until the next confirmation read, which is harmless.
+        const val SUBMITTED_PULL_COOLDOWN_MS = 5L * 60_000L
         const val REMOTE_PULL_COOLDOWN_MS = 180_000L
-        const val FOREGROUND_PULL_MS = 300_000L
+        // Full Liked Music reconciliation is 35 sequential /browse pages for a
+        // 3,500-song library. Doing it on every cold start after 5 minutes made
+        // the first minute after opening the app network/CPU heavy; hourly (or
+        // after a submitted like confirms) keeps remote likes fresh without
+        // that startup storm.
+        const val FOREGROUND_PULL_MS = 60L * 60_000L
         const val MAX_UNMATCHED_ATTEMPTS = 3
         const val MAX_FAILED_WRITE_ATTEMPTS = 5
         const val MAX_UNCONFIRMED_SUBMITS = 2
