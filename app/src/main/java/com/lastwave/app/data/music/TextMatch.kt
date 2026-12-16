@@ -297,8 +297,14 @@ internal object TextMatch {
         val lower = value.lowercase(Locale.ROOT)
         val ascii = lower.all { it.code <= 0x7F }
         var composed: String
+        fun mayContainCompound(text: String): Boolean {
+            for (ch in text) {
+                if (ch == '-' || ch == '_' || ch.isWhitespace()) return true
+            }
+            return false
+        }
         if (ascii) {
-            composed = if (lower.indexOf('-') >= 0 || lower.indexOf('_') >= 0 || lower.indexOf(' ') >= 0) {
+            composed = if (mayContainCompound(lower)) {
                 lower.replace(COMPOUND_ALL, ::compoundReplacement)
             } else {
                 lower
@@ -308,7 +314,7 @@ internal object TextMatch {
             val stripped = stripLatinDiacritics(nfd)
             composed = Normalizer.normalize(stripped, Normalizer.Form.NFKC)
             composed = foldArabic(composed)
-            if (composed.indexOf('-') >= 0 || composed.indexOf('_') >= 0 || composed.indexOf(' ') >= 0) {
+            if (mayContainCompound(composed)) {
                 composed = composed.replace(COMPOUND_ALL, ::compoundReplacement)
             }
         }

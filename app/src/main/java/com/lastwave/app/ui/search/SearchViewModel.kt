@@ -124,13 +124,15 @@ class SearchViewModel @Inject constructor(
 
         // Suggestions stay snappy, but no longer race the result search on
         // every single character.
-        suggestionsJob = viewModelScope.launch {
-            delay(220)
-            val suggestions = repository.getSuggestions(trimmed)
-            if (generation == searchGeneration && _uiState.value.query.trim() == trimmed) {
-                _uiState.update { it.copy(suggestions = suggestions) }
+        suggestionsJob = if (trimmed.length >= 2) {
+            viewModelScope.launch {
+                delay(220)
+                val suggestions = repository.getSuggestions(trimmed)
+                if (generation == searchGeneration && _uiState.value.query.trim() == trimmed) {
+                    _uiState.update { it.copy(suggestions = suggestions) }
+                }
             }
-        }
+        } else null
 
         // First paint: one lightweight YouTube Music query + the on-device
         // index. This is what the user sees while still typing.
@@ -165,12 +167,14 @@ class SearchViewModel @Inject constructor(
         // behaviour fired the complete ALL search (songs, artists, albums,
         // playlists, podcasts, Spotify, Deezer, lyrics) on a 180 ms debounce,
         // producing hundreds of requests and heavy GC churn per query.
-        debounceJob = viewModelScope.launch {
-            delay(800)
-            if (generation == searchGeneration) {
-                triggerSearch(trimmed, saveToHistory = false, generation = generation)
+        debounceJob = if (trimmed.length >= 2) {
+            viewModelScope.launch {
+                delay(800)
+                if (generation == searchGeneration) {
+                    triggerSearch(trimmed, saveToHistory = false, generation = generation)
+                }
             }
-        }
+        } else null
     }
 
     fun setTab(tab: SearchTab) {
