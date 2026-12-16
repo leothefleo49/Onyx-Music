@@ -47,16 +47,46 @@ object ArtistHelper {
      * "15 ml listens", "2.3M monthly listeners", "10K subscribers", "Track 16"
      * that InnerTube / YouTube Music sometimes exposes in place of an artist.
      */
+    private val statCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>(512)
+    private const val STAT_CACHE_MAX = 8192
+
     fun isPlayCountOrStat(raw: String?): Boolean {
         if (raw.isNullOrBlank()) return false
+        // Called for every scrobble event (tens of thousands on a large
+        // library) and every artist row. Real artist names almost never start
+        // with a digit/stat keyword, so resolve those with cheap substring
+        // checks and only run the regexes/cache on the rest.
+        val first = raw.firstOrNull { !it.isWhitespace() } ?: return false
+        val lowerFast = raw.lowercase()
+        val couldBeStat = first.isDigit() || first == '\u2022' || first == '\u00B7' ||
+            first == '-' || first == '\u2013' || first == '\u2014' || first == ',' ||
+            lowerFast.startsWith("side") || lowerFast.startsWith("track") ||
+            lowerFast.startsWith("song") || lowerFast.startsWith("part") ||
+            lowerFast.startsWith("no ") || lowerFast.startsWith("no.") || lowerFast.startsWith("#") ||
+            lowerFast.contains("play") || lowerFast.contains("view") || lowerFast.contains("stream") ||
+            lowerFast.contains("listen") || lowerFast.contains("scrobbl") || lowerFast.contains("subscrib") ||
+            lowerFast.contains("follow") || lowerFast.contains("monthly") || lowerFast.contains(" fan") ||
+            lowerFast == "fans" || lowerFast.endsWith(" fans") || lowerFast.endsWith(" songs") ||
+            lowerFast.endsWith(" song") || lowerFast.endsWith(" tracks") || lowerFast.endsWith(" track") ||
+            (lowerFast.length in 4..10 && lowerFast.all { it.isDigit() || it == ':' })
+        if (!couldBeStat) return false
+        statCache[raw]?.let { return it }
+        val result = isPlayCountOrStatSlow(raw, lowerFast)
+        if (statCache.size >= STAT_CACHE_MAX) statCache.clear()
+        statCache[raw] = result
+        return result
+    }
+
+    private fun isPlayCountOrStatSlow(raw: String, lowerRaw: String): Boolean {
         // Normalize exotic spaces (NBSP, narrow NBSP, thin space) so localized
-        // counters match the ASCII patterns below.
-        val normalized = raw.trim()
-            .replace('\u00A0', ' ')
-            .replace('\u202F', ' ')
-            .replace('\u2009', ' ')
-            .replace(WHITESPACE_RUN, " ")
-            .trim().trim('\u2022', '\u00B7', '-', '\u2013', '\u2014', ',').trim()
+        // counters match the ASCII patterns below. Avoid the regex replace for
+        // the common case of a plain single-spaced string.
+        var s = raw.trim()
+        if (s.indexOf('\u00A0') >= 0 || s.indexOf('\u202F') >= 0 || s.indexOf('\u2009') >= 0) {
+            s = s.replace('\u00A0', ' ').replace('\u202F', ' ').replace('\u2009', ' ')
+        }
+        if (s.contains("  ")) s = s.replace(WHITESPACE_RUN, " ")
+        val normalized = s.trim().trim('\u2022', '\u00B7', '-', '\u2013', '\u2014', ',').trim()
         if (normalized.isBlank()) return false
         val trimmed = normalized
         if (STAT_PATTERN.matches(trimmed)) return true

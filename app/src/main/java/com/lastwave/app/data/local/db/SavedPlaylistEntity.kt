@@ -43,8 +43,13 @@ interface SavedPlaylistDao {
     @Query("SELECT * FROM saved_playlists WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): SavedPlaylistEntity?
 
-    /** Newest row of [mode]; same pick as the newest-first list, ties to the lower id. */
-    @Query("SELECT * FROM saved_playlists WHERE mode = :mode ORDER BY createdAtMillis DESC, id ASC LIMIT 1")
+    /**
+     * Canonical row of [mode]. Prefers the richest row (longest tracksJson)
+     * so a stray empty duplicate (older bootstrap bug or a synced device's
+     * blank liked list) can never shadow the real Liked Songs / Local songs
+     * row; ties fall back to newest then lowest id.
+     */
+    @Query("SELECT * FROM saved_playlists WHERE mode = :mode ORDER BY length(tracksJson) DESC, createdAtMillis DESC, id ASC LIMIT 1")
     suspend fun getNewestByMode(mode: String): SavedPlaylistEntity?
 
     @Upsert

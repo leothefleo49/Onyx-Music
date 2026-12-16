@@ -21,7 +21,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -41,7 +43,25 @@ private val COMPACT_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
  * canonical normalized keys, ISRC, Spotify ID, and YouTube id. Storage treats
  * two tracks as the same song when any identity overlaps, so the heart must too.
  */
+private val likedMarkersCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>(2048)
+private const val LIKED_MARKERS_CACHE_MAX = 8192
+
+/**
+ * Bounded memoization keyed by every field [likedMarkers] reads. Heart-state
+ * checks iterate all liked tracks on sync capture, reconciliation, refresh and
+ * search personalisation; recomputing base-title/normalisation markers for
+ * thousands of unchanged tracks each time burned CPU and GC continuously.
+ */
 internal fun GeneratedTrack.likedMarkers(): List<String> {
+    val cacheKey = "$name\u0000$artist\u0000$url\u0000${spotifyId.orEmpty()}\u0000${isrc.orEmpty()}"
+    likedMarkersCache[cacheKey]?.let { return it }
+    val computed = computeLikedMarkers()
+    if (likedMarkersCache.size >= LIKED_MARKERS_CACHE_MAX) likedMarkersCache.clear()
+    likedMarkersCache[cacheKey] = computed
+    return computed
+}
+
+private fun GeneratedTrack.computeLikedMarkers(): List<String> {
     val normKeys = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
         .canonicalTrackKeys(name, artist)
         .map { "norm:$it" }
@@ -151,7 +171,14 @@ class LikedSongsManager @Inject constructor(
                     .onSuccess { removed ->
                         if (removed > 0) android.util.Log.i("LikedSongsManager", "Collapsed $removed duplicate liked playlists")
                     }
-                playlistRepository.changes.collect { refresh() }
+                // Coalesce bursts of playlist edits (bulk imports, like sync,
+                // remote merges) into one heart-state refresh. collectLatest
+                // cancels an older refresh that is still scanning thousands of
+                // markers when a newer change arrives.
+                playlistRepository.changes.collectLatest {
+                    delay(220)
+                    refresh()
+                }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {

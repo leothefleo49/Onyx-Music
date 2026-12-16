@@ -32,13 +32,24 @@ class LocalStatsRepository @Inject constructor(
         val topTracks30Days: List<HomeTrack> = emptyList(),
     )
 
-    suspend fun load(): LocalStats {
+    @Volatile private var cachedLoad: Pair<Long, LocalStats>? = null
+
+    suspend fun load(): LocalStats = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        val now = System.currentTimeMillis()
+        cachedLoad?.takeIf { now - it.first < 20_000L }?.let { return@withContext it.second }
         val scrobbleEvents = runCatching { scrobbleEventDao.getAll() }.getOrDefault(emptyList())
         val musicEvents = scrobbleEvents.filter { ScrobbleMediaCategory.isMusic(it.mediaCategory) }
-        if (musicEvents.isNotEmpty()) {
-            return buildFromMusicEvents(musicEvents)
+        val result = if (musicEvents.isNotEmpty()) {
+            buildFromMusicEvents(musicEvents)
+        } else {
+            buildFromLibraryFallback()
         }
-        return buildFromLibraryFallback()
+        cachedLoad = now to result
+        result
+    }
+
+    fun invalidateCache() {
+        cachedLoad = null
     }
 
     private class TrackAgg(

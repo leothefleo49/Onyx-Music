@@ -29,6 +29,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -82,11 +83,25 @@ internal data class LikeSyncJournal(
         val previousMarkers = previous.flatMapTo(mutableSetOf()) { it.likedMarkers() }
         val currentMarkers = tracks.flatMapTo(mutableSetOf()) { it.likedMarkers() }
         val unpinnedKeys = previous.filter { it.youtubeVideoIdOrNull() == null }.mapTo(mutableSetOf()) { it.key }
-        val removed = previous.filterNot { it.isLikedIn(currentMarkers) }.map { it to false }
+        val rawRemoved = previous.filterNot { it.isLikedIn(currentMarkers) }
+        // A sudden disappearance of a large chunk of the liked library is a
+        // sync/read glitch (e.g. a stale empty playlist doc applied over the
+        // real one), never a burst of deliberate user unlikes. Forwarding it
+        // would send hundreds of "unlike" writes to YouTube Music and wipe
+        // likes on every other synced client. Keep the previous snapshot and
+        // enqueue no removals.
+        val suspiciousMassRemoval = rawRemoved.size >= 20 &&
+            (rawRemoved.size * 2 >= previous.size || tracks.isEmpty())
+        val removed = if (suspiciousMassRemoval) emptyList() else rawRemoved.map { it to false }
         val added = tracks.filter {
             !it.isLikedIn(previousMarkers) || (it.youtubeVideoIdOrNull() != null && it.key in unpinnedKeys)
         }.map { it to true }
-        return withIntents(removed + added, account).copy(localTracks = tracks.map { it.toStored() })
+        val changes = removed + added
+        val snapshotSame = previous.size == tracks.size && previousMarkers == currentMarkers
+        if (changes.isEmpty() && snapshotSame) return this
+        val next = if (changes.isEmpty()) this else withIntents(changes, account)
+        if (suspiciousMassRemoval) return next
+        return next.copy(localTracks = tracks.map { it.toStored() })
     }
 
     fun adoptGuest(account: String): LikeSyncJournal = copy(pending = pending.filterNot { it.account == GUEST_LIKES })
@@ -107,16 +122,23 @@ internal fun reconcileLikedTracks(
     remote: List<GeneratedTrack>,
     pending: List<PendingYouTubeLike>,
 ): List<GeneratedTrack> {
-    val replaced = pending.flatMapTo(mutableSetOf()) { it.track.toGenerated().likedMarkers() }
+    // Hash-set marker matching: O(local + remote) instead of calling
+    // sameSongAs (which parses URLs/strings) for every local×remote pair.
+    // On a 3,500-song library the old nested scan ran ~12 million comparisons
+    // inside the like-sync lock and kept a CPU core pegged for minutes.
+    val remoteMarkers = HashSet<String>(remote.size * 4)
+    for (track in remote) remoteMarkers.addAll(track.likedMarkers())
+    val replaced = pending.filter { !it.liked }.flatMapTo(mutableSetOf()) { it.track.toGenerated().likedMarkers() }
+    val pendingLikes = pending.filter { it.liked }.flatMapTo(mutableSetOf()) { it.track.toGenerated().likedMarkers() }
     // The same recording can be reported under a different YouTube upload
-    // (official video vs. album upload, region variant, re-upload). Comparing
-    // only video ids made the local heart look "removed" on every remote pull.
-    // Keep a local row when the remote snapshot contains the same song under
-    // another id; a genuinely absent song still propagates its removal.
+    // (official video vs. album upload, region variant, re-upload) or title
+    // punctuation. Any shared identity marker keeps the local row.
     val preservedLocal = local.filter { localTrack ->
+        val markers = localTrack.likedMarkers()
+        if (markers.any { it in replaced }) return@filter false
         localTrack.youtubeVideoIdOrNull() == null ||
             !localTrack.spotifyId.isNullOrBlank() ||
-            remote.any { it.sameSongAs(localTrack) }
+            markers.any { it in remoteMarkers || it in pendingLikes }
     }
     return ((preservedLocal + remote).filterNot { it.isLikedIn(replaced) } +
         pending.filter { it.liked }.map { it.track.toGenerated() }).distinctSongs()
@@ -143,6 +165,9 @@ class YtLikedSongsSync @Inject constructor(
     private val lastRemotePullAtMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val forceNextRemotePull = java.util.concurrent.atomic.AtomicBoolean(false)
     private val lastPulledAccountKey = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    private val lastPullLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()
+    @Volatile private var cachedJournalRaw: String? = null
+    @Volatile private var cachedJournal: LikeSyncJournal? = null
 
     @Synchronized
     fun start() {
@@ -153,7 +178,11 @@ class YtLikedSongsSync @Inject constructor(
             // cold process start used to reset it to 0 and paginate the entire
             // Liked Music playlist (35 /browse pages for 3,500 songs) even when
             // it had just synced seconds earlier.
-            loadLastRemotePull()
+            try {
+                loadLastRemotePull()
+            } finally {
+                lastPullLoaded.complete(Unit)
+            }
             for (ignored in requests) {
                 delay(250)
                 try {
@@ -166,6 +195,10 @@ class YtLikedSongsSync @Inject constructor(
             }
         }
         applicationScope.launch {
+            // Wait for the persisted timestamp before comparing the account,
+            // otherwise the first connection emission raced the DataStore read
+            // and always forced a full 35-page Liked Music pull on cold start.
+            lastPullLoaded.await()
             var seenKey: String? = null
             var firstEmission = true
             auth.connection.map { it.likeAccountKey() }.distinctUntilChanged().collect { key ->
@@ -188,12 +221,19 @@ class YtLikedSongsSync @Inject constructor(
                 }
             }
         }
-        applicationScope.launch { playlists.changes.collect { requestSync() } }
+        applicationScope.launch {
+            // Coalesce bursts of playlist edits (bulk likes, imports, remote
+            // merges) into one sync request instead of running capture for each.
+            playlists.changes.collectLatest {
+                delay(700)
+                requestSync()
+            }
+        }
         applicationScope.launch {
             AppVisibility.visibilityFlow.collect { visible ->
                 if (visible) {
                     val elapsed = System.currentTimeMillis() - lastRemotePullAtMs.get()
-                    if (elapsed >= RESUME_PULL_COOLDOWN_MS) {
+                    if (elapsed >= FOREGROUND_PULL_MS) {
                         forceNextRemotePull.set(true)
                         requestSync()
                     }
@@ -227,7 +267,9 @@ class YtLikedSongsSync @Inject constructor(
     /** Caller holds [mutationMutex]. Return the account before any suspended Room write. */
     internal suspend fun captureLocalChanges(account: String? = null): String {
         val boundAccount = account ?: auth.awaitLoadedConnection().likeAccountKey() ?: GUEST_LIKES
-        val tracks = playlists.getLikedSongs()?.tracks.orEmpty()
+        // A failed/absent read must never look like "the user unliked everything".
+        val liked = playlists.getLikedSongs() ?: return boundAccount
+        val tracks = liked.tracks
         val journal = readJournal()
         val next = journal.capture(tracks, boundAccount)
         if (next != journal) writeJournal(next)
@@ -406,7 +448,7 @@ class YtLikedSongsSync @Inject constructor(
                 (submitted.isNotEmpty() && !hasMoreReady && (lastPull == 0L || nowMs - lastPull >= SUBMITTED_PULL_COOLDOWN_MS)) ||
                 (lastPull == 0L && AppVisibility.isVisible) ||
                 forceNextRemotePull.getAndSet(false) ||
-                (AppVisibility.isVisible && nowMs - lastPull >= REMOTE_PULL_COOLDOWN_MS)
+                (AppVisibility.isVisible && nowMs - lastPull >= FOREGROUND_PULL_MS)
             if (!shouldPullRemote) return@sync
             lastRemotePullAtMs.set(nowMs)
             lastPulledAccountKey.set(account)
@@ -444,11 +486,14 @@ class YtLikedSongsSync @Inject constructor(
                 if (auth.connection.value != connection) return@apply
                 captureLocalChanges(account)
                 if (auth.connection.value != connection) return@apply
-                val journal = readJournal().adoptGuest(account)
+                val rawJournal = readJournal()
+                val journal = rawJournal.adoptGuest(account)
+                val adoptedChanged = journal != rawJournal
                 val pending = journal.pending.filter { it.account == account }
                 val local = playlists.getLikedSongs() ?: playlists.ensureLikedSongs()
                 val tracks = reconcileLikedTracks(local.tracks, remote, pending)
-                if (tracks != local.tracks && playlists.replaceTracksForSync(local.id, tracks, local.tracks) == null) {
+                val tracksChanged = tracks != local.tracks
+                if (tracksChanged && playlists.replaceTracksForSync(local.id, tracks, local.tracks) == null) {
                     forceNextRemotePull.set(true)
                     requestSync()
                     return@apply
@@ -467,27 +512,49 @@ class YtLikedSongsSync @Inject constructor(
                     val exhaustedUnconfirmed = change.submittedCount >= MAX_UNCONFIRMED_SUBMITS
                     change.revision in submitted && (matchedRemote || exhaustedUnconfirmed)
                 }.mapTo(mutableSetOf()) { it.revision }
-                writeJournal(journal.copy(
-                    localTracks = tracks.map { it.toStored() },
-                    pending = journal.pending.filterNot { it.account == account && it.revision in confirmed },
-                ))
+                val nextPending = journal.pending.filterNot { it.account == account && it.revision in confirmed }
+                // Only rewrite the ~1 MB DataStore journal when something
+                // actually changed; a steady-state sync check is now read-only.
+                if (tracksChanged || nextPending != journal.pending || adoptedChanged) {
+                    writeJournal(journal.copy(
+                        localTracks = if (tracksChanged || journal.localTracks == null) {
+                            tracks.map { it.toStored() }
+                        } else {
+                            journal.localTracks
+                        },
+                        pending = nextPending,
+                    ))
+                }
             }
         }
     }
 
     private suspend fun readJournal(): LikeSyncJournal {
         val raw = dataStore.data.recoverPreferences("YtLikedSongsSync").first().readSafely(JOURNAL_KEY)
-            ?: return LikeSyncJournal()
-        return try {
-            json.decodeFromString(raw)
+        val cached = cachedJournal
+        if (cached != null && cachedJournalRaw == raw) return cached
+        if (raw.isNullOrBlank()) {
+            val empty = LikeSyncJournal()
+            cachedJournalRaw = raw
+            cachedJournal = empty
+            return empty
+        }
+        val parsed = try {
+            json.decodeFromString<LikeSyncJournal>(raw)
         } catch (error: Exception) {
             android.util.Log.w("YtLikedSongsSync", "Rebuilding unreadable like journal from saved songs", error)
             LikeSyncJournal()
         }
+        cachedJournalRaw = raw
+        cachedJournal = parsed
+        return parsed
     }
 
     private suspend fun writeJournal(journal: LikeSyncJournal) {
-        dataStore.edit { it[JOURNAL_KEY] = json.encodeToString(journal) }
+        val encoded = json.encodeToString(journal)
+        dataStore.edit { it[JOURNAL_KEY] = encoded }
+        cachedJournalRaw = encoded
+        cachedJournal = journal
     }
 
     private suspend fun loadLastRemotePull() {

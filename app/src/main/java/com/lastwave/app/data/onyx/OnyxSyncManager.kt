@@ -53,7 +53,15 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import com.lastwave.app.data.generate.GeneratedTrack
+import com.lastwave.app.data.generate.StoredTrack
+import com.lastwave.app.data.generate.distinctSongs
+import com.lastwave.app.data.generate.toGenerated
+import com.lastwave.app.data.generate.toStored
+import com.lastwave.app.data.playlist.likedMarkers
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -86,6 +94,44 @@ private data class LocalDoc(
     val doc: OnyxDocDto,
     val hash: String,
 )
+
+private val onyxPlaylistJson = Json { ignoreUnknownKeys = true }
+
+private fun parseStoredTracks(tracksJson: String): List<StoredTrack>? =
+    try {
+        onyxPlaylistJson.decodeFromString<List<StoredTrack>>(tracksJson)
+    } catch (_: Exception) {
+        null
+    }
+
+/**
+ * Deterministic serialization for the synced Liked Songs payload so every
+ * device that has the same set of liked tracks produces the same bytes. The
+ * local playlist keeps its own display order; only the Hub copy is sorted.
+ * Without this, two devices merging in different orders kept re-uploading the
+ * same union forever with fresh timestamps.
+ */
+private fun canonicalLikedTracksJson(tracksJson: String): String {
+    val tracks = parseStoredTracks(tracksJson) ?: return tracksJson
+    if (tracks.isEmpty()) return "[]"
+    val sorted = tracks.sortedWith(
+        compareBy<StoredTrack>(
+            { it.name.orEmpty().lowercase() },
+            { it.artist.orEmpty().lowercase() },
+            { it.url.orEmpty() },
+            { it.album.orEmpty() },
+            { it.spotifyId.orEmpty() },
+            { it.isrc.orEmpty() },
+            { it.durationMs ?: 0L },
+            { it.trackNumber ?: 0 },
+            { it.image.orEmpty() },
+        ),
+    )
+    // Match the Hub's canonicalSyncPayload text exactly (sorted object keys,
+    // compact separators) so Android's payload hash equals the server hash and
+    // no device re-uploads an unchanged list.
+    return canonicalJson(onyxPlaylistJson.encodeToJsonElement(sorted))
+}
 
 private data class CachedPlaylistDoc(
     val fingerprint: String,
@@ -147,6 +193,8 @@ class OnyxSyncManager @Inject constructor(
     private val meta = ConcurrentHashMap<String, OnyxDocMeta>()
     private val blobMap = ConcurrentHashMap<String, String>()
     private val playlistDocCache = ConcurrentHashMap<Long, CachedPlaylistDoc>()
+    /** length, tracksJson.hashCode(), canonical Hub JSON for the liked list. */
+    @Volatile private var likedCanonicalCache: Triple<Int, Int, String>? = null
     private val pushRequests = MutableSharedFlow<Unit>(
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -676,10 +724,15 @@ class OnyxSyncManager @Inject constructor(
         }
 
         val allPlaylists = playlistDao.getAll()
+        val likedEntities = allPlaylists.filter {
+            it.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
+        }
+        // Publish only ONE canonical Liked Songs row, and only when it actually
+        // has tracks. Duplicate/empty liked rows (e.g. a fresh secondary device)
+        // used to sync to Hub and blank/duplicate Liked Songs everywhere.
+        val canonicalLiked = likedEntities.maxByOrNull { it.tracksJson.length }
         if (!loggedLikedPlaylist) {
-            val liked = allPlaylists.firstOrNull {
-                it.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
-            }
+            val liked = canonicalLiked
             if (liked == null) {
                 android.util.Log.w("OnyxSync", "No Liked Songs playlist in local DB")
             } else {
@@ -692,13 +745,25 @@ class OnyxSyncManager @Inject constructor(
             loggedLikedPlaylist = true
         }
         allPlaylists.forEach { playlist ->
+            val isLiked = playlist.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
+            if (isLiked && playlist.id != canonicalLiked?.id) return@forEach
+            val payloadTracksJson = if (isLiked) {
+                val raw = playlist.tracksJson
+                val len = raw.length
+                val hash = raw.hashCode()
+                likedCanonicalCache?.takeIf { it.first == len && it.second == hash }?.third
+                    ?: canonicalLikedTracksJson(raw).also { likedCanonicalCache = Triple(len, hash, it) }
+            } else {
+                playlist.tracksJson
+            }
+            if (isLiked && (payloadTracksJson == "[]" || payloadTracksJson.length <= 2)) return@forEach
             val key = "playlist/${playlist.id}"
             val fingerprint = buildString {
                 append(playlist.title).append('|')
                 append(playlist.subtitle).append('|')
                 append(playlist.mode).append('|')
-                append(playlist.tracksJson.length).append('|')
-                append(playlist.tracksJson.hashCode()).append('|')
+                append(payloadTracksJson.length).append('|')
+                append(payloadTracksJson.hashCode()).append('|')
                 append(playlist.createdAtMillis).append('|')
                 append(playlist.discoverSignature.orEmpty()).append('|')
                 append(playlist.customCoverUri.orEmpty()).append('|')
@@ -717,7 +782,7 @@ class OnyxSyncManager @Inject constructor(
                     put("title", playlist.title)
                     put("subtitle", playlist.subtitle)
                     put("mode", playlist.mode)
-                    put("tracksJson", playlist.tracksJson)
+                    put("tracksJson", payloadTracksJson)
                     put("createdAtMillis", playlist.createdAtMillis)
                     put("discoverSignature", playlist.discoverSignature ?: "")
                     put("customCoverUri", playlist.customCoverUri ?: "")
@@ -804,24 +869,119 @@ class OnyxSyncManager @Inject constructor(
 
     private suspend fun applyPlaylist(doc: OnyxDocDto) {
         val id = doc.id.toLongOrNull() ?: return
+        val existing = playlistDao.getById(id)
         if (doc.deleted) {
+            // Never delete the Liked Songs row from a remote tombstone.
+            if (existing?.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE) return
             playlistDao.deleteById(id)
+            playlistRepository.notifyExternalPlaylistChange()
             return
         }
         val obj = doc.payload?.jsonObject ?: return
+        val mode = obj.string("mode").ifBlank { "custom" }
+        val incomingTracksJson = obj.string("tracksJson").ifBlank { "[]" }
+        if (mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE) {
+            applyRemoteLikedPlaylist(id, obj, incomingTracksJson, existing)
+            return
+        }
         playlistDao.upsert(
             SavedPlaylistEntity(
                 id = id,
                 title = obj.string("title"),
                 subtitle = obj.string("subtitle"),
-                mode = obj.string("mode").ifBlank { "custom" },
-                tracksJson = obj.string("tracksJson").ifBlank { "[]" },
+                mode = mode,
+                tracksJson = incomingTracksJson,
                 createdAtMillis = obj.long("createdAtMillis"),
                 discoverSignature = obj.string("discoverSignature").ifBlank { null },
                 customCoverUri = obj.string("customCoverUri").ifBlank { null },
                 isPinned = obj.boolean("isPinned"),
             ),
         )
+        playlistRepository.notifyExternalPlaylistChange()
+    }
+
+    /**
+     * Liked Songs from another device are merged additively into the single
+     * canonical local liked row. An empty snapshot (a fresh install or a second
+     * device that never liked anything) is ignored, a remote row with a
+     * different id never creates a duplicate liked list, and local likes are
+     * never replaced by a shorter remote list. Explicit unlikes made here are
+     * still persisted locally and pushed (the canonical payload is sorted, so
+     * devices converge without push/pull loops).
+     */
+    private suspend fun applyRemoteLikedPlaylist(
+        id: Long,
+        obj: JsonObject,
+        incomingTracksJson: String,
+        existing: SavedPlaylistEntity?,
+    ) {
+        val incomingStored = parseStoredTracks(incomingTracksJson)
+        if (incomingStored == null || incomingStored.isEmpty()) {
+            // Ignore blank liked snapshots entirely; also drop a local empty
+            // duplicate row with this id if one was created by an older build.
+            if (existing != null && existing.tracksJson.length <= 2) {
+                playlistDao.deleteById(id)
+                playlistRepository.notifyExternalPlaylistChange()
+            }
+            return
+        }
+        val incoming = incomingStored.map { it.toGenerated() }
+        val likedRows = playlistDao.getAll().filter {
+            it.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
+        }
+        val canonicalLocal = likedRows.maxByOrNull { it.tracksJson.length } ?: existing
+        if (canonicalLocal == null) {
+            // No liked list on this device yet: adopt the remote one.
+            playlistDao.upsert(
+                SavedPlaylistEntity(
+                    id = id,
+                    title = obj.string("title").ifBlank { "Liked Songs" },
+                    subtitle = obj.string("subtitle").ifBlank { "Songs you like in Onyx Music" },
+                    mode = com.lastwave.app.data.playlist.LIKED_SONGS_MODE,
+                    tracksJson = canonicalLikedTracksJson(incomingTracksJson),
+                    createdAtMillis = obj.long("createdAtMillis").takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    discoverSignature = null,
+                    customCoverUri = obj.string("customCoverUri").ifBlank { null },
+                    isPinned = true,
+                ),
+            )
+            playlistRepository.notifyExternalPlaylistChange()
+            return
+        }
+        val localTracks = parseStoredTracks(canonicalLocal.tracksJson).orEmpty().map { it.toGenerated() }
+        val existingMarkers = localTracks.flatMapTo(HashSet(localTracks.size * 4 + 16)) { it.likedMarkers() }
+        val additions = incoming.filter { track ->
+            track.likedMarkers().none { it in existingMarkers }
+        }
+        if (additions.isNotEmpty()) {
+            val merged = (localTracks + additions).distinctSongs().map { it.toStored() }
+            val encoded = onyxPlaylistJson.encodeToString(merged)
+            if (playlistDao.updateTracksIfUnchanged(canonicalLocal.id, canonicalLocal.tracksJson, encoded) == 0) {
+                // Row changed under us (user tap/import). Retry once from fresh state.
+                val fresh = playlistDao.getById(canonicalLocal.id)
+                if (fresh != null) {
+                    val freshTracks = parseStoredTracks(fresh.tracksJson).orEmpty().map { it.toGenerated() }
+                    val freshMarkers = freshTracks.flatMapTo(HashSet(freshTracks.size * 4 + 16)) { it.likedMarkers() }
+                    val more = incoming.filter { track -> track.likedMarkers().none { it in freshMarkers } }
+                    if (more.isNotEmpty()) {
+                        val mergedAgain = (freshTracks + more).distinctSongs().map { it.toStored() }
+                        playlistDao.updateTracksIfUnchanged(
+                            fresh.id,
+                            fresh.tracksJson,
+                            onyxPlaylistJson.encodeToString(mergedAgain),
+                        )
+                    }
+                }
+            }
+        }
+        // Remove empty duplicate liked rows and any duplicate row carrying the
+        // remote id so the canonical row is the only liked list on this device.
+        for (row in likedRows) {
+            if (row.id != canonicalLocal.id && (row.id == id || row.tracksJson.length <= 2)) {
+                playlistDao.deleteById(row.id)
+            }
+        }
+        playlistRepository.notifyExternalPlaylistChange()
     }
 
     private suspend fun applyExclusion(doc: OnyxDocDto) {

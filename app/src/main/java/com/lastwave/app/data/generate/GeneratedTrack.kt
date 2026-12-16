@@ -53,7 +53,10 @@ data class GeneratedTrack(
      * stacking duplicates on every re-import. Always compare via [key] or
      * [sameSongAs], never via ad-hoc string concatenation.
      */
-    val key: String get() = "${name.normalizeTrackText()}|${artist.normalizeTrackText()}".lowercase()
+    private val normalizedKeyCache: String by lazy(LazyThreadSafetyMode.NONE) {
+        "${name.normalizeTrackText()}|${artist.normalizeTrackText()}".lowercase()
+    }
+    val key: String get() = normalizedKeyCache
 }
 
 /**
@@ -305,24 +308,55 @@ fun StoredTrack.toGenerated() = GeneratedTrack(
     isExplicit = isExplicit,
 )
 
-fun GeneratedTrack.youtubeVideoIdOrNull(): String? {
-    val value = url.trim()
-    if (YOUTUBE_VIDEO_ID_REGEX.matches(value)) return value
-    val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return null
-    val host = uri.host?.lowercase() ?: return null
-    val videoId = when {
-        host == "youtu.be" -> uri.pathSegments.firstOrNull()
-        host == "youtube.com" || host.endsWith(".youtube.com") ->
-            uri.getQueryParameter("v")
-                ?: uri.pathSegments
-                    .takeIf { it.firstOrNull() in setOf("embed", "shorts", "live") }
-                    ?.getOrNull(1)
-        else -> null
+private val WATCH_VIDEO_PREFIXES = arrayOf(
+    "https://music.youtube.com/watch?v=",
+    "https://www.youtube.com/watch?v=",
+    "https://youtube.com/watch?v=",
+    "https://m.youtube.com/watch?v=",
+    "http://music.youtube.com/watch?v=",
+    "http://www.youtube.com/watch?v=",
+)
+
+private fun isValidYoutubeVideoId(value: String): Boolean {
+    if (value.length != 11) return false
+    for (ch in value) {
+        val ok = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '-'
+        if (!ok) return false
     }
-    return videoId?.takeIf(YOUTUBE_VIDEO_ID_REGEX::matches)
+    return true
 }
 
-private val YOUTUBE_VIDEO_ID_REGEX = Regex("[A-Za-z0-9_-]{11}")
+fun GeneratedTrack.youtubeVideoIdOrNull(): String? {
+    val value = url.trim()
+    if (isValidYoutubeVideoId(value)) return value
+    // Fast paths for the URLs this app stores on nearly every row; avoids a
+    // Uri.parse + regex match per call on thousands of liked tracks.
+    for (prefix in WATCH_VIDEO_PREFIXES) {
+        if (value.startsWith(prefix)) {
+            val id = value.substring(prefix.length).substringBefore('&').substringBefore('#')
+            if (isValidYoutubeVideoId(id)) return id
+        }
+    }
+    if (value.startsWith("https://youtu.be/") || value.startsWith("http://youtu.be/")) {
+        val id = value.substringAfter("youtu.be/").substringBefore('?').substringBefore('/').substringBefore('#')
+        if (isValidYoutubeVideoId(id)) return id
+    }
+    if (value.startsWith("https://") || value.startsWith("http://")) {
+        val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        val videoId = when {
+            host == "youtu.be" -> uri.pathSegments.firstOrNull()
+            host == "youtube.com" || host.endsWith(".youtube.com") ->
+                uri.getQueryParameter("v")
+                    ?: uri.pathSegments
+                        .takeIf { it.firstOrNull() in setOf("embed", "shorts", "live") }
+                        ?.getOrNull(1)
+            else -> null
+        }
+        return videoId?.takeIf(::isValidYoutubeVideoId)
+    }
+    return null
+}
 
 /**
  * Local songs: an imported audio file stores its absolute path in

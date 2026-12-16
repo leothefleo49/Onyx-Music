@@ -102,6 +102,76 @@ class SpotifyLikedSongsSync @Inject constructor(
     private val entriesLock = Any()
     private var cachedEntries: MutableList<CachedSpotifyLike> = mutableListOf()
     private var spotifyIdByNormKey: MutableMap<String, String> = mutableMapOf()
+    /** Per-entry marker lists cached by title/artist/id so rebuildMarkers only
+     *  computes the one entry that changed instead of re-normalising hundreds. */
+    private val entryMarkersCache = java.util.concurrent.ConcurrentHashMap<String, CachedEntryMarkers>(1024)
+    private class CachedEntryMarkers(
+        val markers: List<String>,
+        val normKeys: List<String>,
+        val baseIdMarkers: List<String>,
+    )
+
+    private fun entryMarkers(entry: CachedSpotifyLike): CachedEntryMarkers {
+        val key = "${entry.title}\u0000${entry.artist}\u0000${entry.spotifyId.orEmpty()}\u0000${entry.isrc.orEmpty()}"
+        entryMarkersCache[key]?.let { return it }
+        val gen = GeneratedTrack(
+            name = entry.title,
+            artist = entry.artist,
+            artworkUrl = entry.artworkUrl,
+            url = "",
+            album = entry.album,
+            durationMs = entry.durationMs,
+            isrc = entry.isrc,
+            spotifyId = entry.spotifyId,
+            previewUrl = entry.previewUrl,
+        )
+        val markers = ArrayList<String>(10)
+        if (gen.key.isNotBlank()) markers += gen.key
+        val sid = entry.spotifyId?.trim()?.takeIf { it.isNotBlank() }
+        if (sid != null) markers += "sp:$sid"
+        entry.isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }?.let { isrc -> markers += "isrc:$isrc" }
+        val normKeys = SpotifyTrackNormalizer.canonicalTrackKeys(entry.title, entry.artist)
+        for (norm in normKeys) markers += "norm:$norm"
+        val baseIdMarkers = ArrayList<String>(4)
+        val strippedTitle = com.lastwave.app.data.music.TextMatch.baseTitle(entry.title)
+            .replace(SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX, " ")
+            .replace(SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX, " ")
+        if (com.lastwave.app.data.music.TextMatch.takes(entry.title) ==
+            com.lastwave.app.data.music.TextMatch.takes(strippedTitle)
+        ) {
+            val baseNorm = com.lastwave.app.data.music.TextMatch.normalize(strippedTitle)
+            val rawArtists = SpotifyTrackNormalizer.splitArtists(entry.artist)
+            val artists = rawArtists
+                .map(com.lastwave.app.data.music.TextMatch::normalize)
+                .filter { it.isNotBlank() }
+            if (baseNorm.isNotBlank()) {
+                for (a in artists) {
+                    val markerKey = "$baseNorm|$a"
+                    markers += "norm:$markerKey"
+                    baseIdMarkers += markerKey
+                }
+                val compactBase = SPOTIFY_COMPACT_ALNUM_REGEX.replace(baseNorm, "")
+                if (compactBase.length >= 2) {
+                    for (rawArtist in rawArtists) {
+                        val lowerArtist = rawArtist.lowercase()
+                        val compactArtist = SPOTIFY_COMPACT_ALNUM_REGEX.replace(lowerArtist, "")
+                        if (compactArtist.length >= 2) markers += "norm:$compactBase|$compactArtist"
+                        val stylized = lowerArtist
+                            .replace('!', 'i')
+                            .replace('$', 's')
+                            .let { SPOTIFY_COMPACT_ALNUM_REGEX.replace(it, "") }
+                        if (stylized.length >= 2 && stylized != compactArtist) {
+                            markers += "norm:$compactBase|$stylized"
+                        }
+                    }
+                }
+            }
+        }
+        val computed = CachedEntryMarkers(markers, normKeys.toList(), baseIdMarkers)
+        if (entryMarkersCache.size >= 8192) entryMarkersCache.clear()
+        entryMarkersCache[key] = computed
+        return computed
+    }
     @Volatile private var partialLikesBackoffUntilMs: Long = 0L
     @Volatile private var playlistAddedSyncJob: Job? = null
 
@@ -426,57 +496,12 @@ class SpotifyLikedSongsSync @Inject constructor(
                 previewUrl = entry.previewUrl,
             )
             tracks += gen
-            if (gen.key.isNotBlank()) markers += gen.key
-            if (!entry.spotifyId.isNullOrBlank()) {
-                markers += "sp:${entry.spotifyId.trim()}"
-            }
-            entry.isrc?.trim()?.uppercase()?.takeIf { it.length >= 10 }?.let { isrc ->
-                markers += "isrc:$isrc"
-            }
-            val normKeys = SpotifyTrackNormalizer.canonicalTrackKeys(entry.title, entry.artist)
-            for (norm in normKeys) {
-                markers += "norm:$norm"
-                if (!entry.spotifyId.isNullOrBlank()) {
-                    idMap[norm] = entry.spotifyId
-                }
-            }
-            val strippedTitle = com.lastwave.app.data.music.TextMatch.baseTitle(entry.title)
-                .replace(SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX, " ")
-                .replace(SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX, " ")
-            if (com.lastwave.app.data.music.TextMatch.takes(entry.title) ==
-                com.lastwave.app.data.music.TextMatch.takes(strippedTitle)
-            ) {
-                val baseNorm = com.lastwave.app.data.music.TextMatch.normalize(strippedTitle)
-                val rawArtists = SpotifyTrackNormalizer.splitArtists(entry.artist)
-                val artists = rawArtists
-                    .map(com.lastwave.app.data.music.TextMatch::normalize)
-                    .filter { it.isNotBlank() }
-                if (baseNorm.isNotBlank()) {
-                    for (a in artists) {
-                        val markerKey = "$baseNorm|$a"
-                        markers += "norm:$markerKey"
-                        if (!entry.spotifyId.isNullOrBlank()) {
-                            idMap.putIfAbsent(markerKey, entry.spotifyId)
-                        }
-                    }
-                    val compactBase = SPOTIFY_COMPACT_ALNUM_REGEX.replace(baseNorm, "")
-                    if (compactBase.length >= 2) {
-                        for (rawArtist in rawArtists) {
-                            val lowerArtist = rawArtist.lowercase()
-                            val compactArtist = SPOTIFY_COMPACT_ALNUM_REGEX.replace(lowerArtist, "")
-                            if (compactArtist.length >= 2) {
-                                markers += "norm:$compactBase|$compactArtist"
-                            }
-                            val stylized = lowerArtist
-                                .replace('!', 'i')
-                                .replace('$', 's')
-                                .let { SPOTIFY_COMPACT_ALNUM_REGEX.replace(it, "") }
-                            if (stylized.length >= 2 && stylized != compactArtist) {
-                                markers += "norm:$compactBase|$stylized"
-                            }
-                        }
-                    }
-                }
+            val cached = entryMarkers(entry)
+            markers.addAll(cached.markers)
+            val sid = entry.spotifyId?.trim()?.takeIf { it.isNotBlank() }
+            if (sid != null) {
+                for (norm in cached.normKeys) idMap[norm] = sid
+                for (markerKey in cached.baseIdMarkers) idMap.putIfAbsent(markerKey, sid)
             }
         }
         synchronized(entriesLock) {

@@ -8,26 +8,6 @@ import java.util.Locale
  * seeds, playlist pinning, and stream resolution.
  */
 internal object TextMatch {
-    private val NON_WORD = Regex("[^\\p{L}\\p{N}\\p{M}]+")
-    private val MULTI_SPACE = Regex("\\s+")
-    private val COMPOUND_VARIANTS = listOf(
-        Regex("\\blo[\\s\\-_]+fi\\b") to "lofi",
-        Regex("\\b8[\\s\\-_]+bit\\b") to "8bit",
-        Regex("\\bmusic[\\s\\-_]+box\\b") to "musicbox",
-        Regex("\\bbossa[\\s\\-_]+nova\\b") to "bossanova",
-        Regex("\\btype[\\s\\-_]+beats?\\b") to "typebeat",
-        Regex("\\bsped[\\s\\-_]+up\\b") to "spedup",
-        Regex("\\bspeed[\\s\\-_]+up\\b") to "spedup",
-        Regex("\\bslowed[\\s\\-_]+down\\b") to "slowed",
-        Regex("\\bbass[\\s\\-_]+boosted\\b") to "bassboosted",
-        Regex("\\ba[\\s\\-_]+capp?ella\\b") to "acapella",
-        Regex("\\bday[\\s\\-_]*core\\b") to "daycore",
-        Regex("\\bclub[\\s\\-_]+mix\\b") to "clubmix",
-        Regex("\\bdub[\\s\\-_]+mix\\b") to "dubmix",
-        Regex("\\boriginal[\\s\\-_]+mix\\b") to "original",
-        Regex("\\bdrum[\\s\\-_]*(?:and|&|n)[\\s\\-_]*bass\\b") to "dnb",
-    )
-
     val VARIANT_WORDS = setOf(
         "live", "remix", "remixes", "rmx", "karaoke", "cover", "covers", "instrumental",
         "slowed", "slow", "sped", "speed", "speedup", "nightcore", "daycore", "pitched", "acoustic", "demo", "edit", "remaster", "remastered",
@@ -205,22 +185,141 @@ internal object TextMatch {
     private val VERSION_OR_LABEL_CLAUSE =
         Regex("(?i)[(\\[][^)\\]]*(official|music\\s*video|audio|video|visualizer|lyrics?|hd|hq|4k|remaster(?:ed)?|mono|stereo|deluxe|bonus|explicit|clean)[^)\\]]*[)\\]]")
 
-    fun normalize(value: String): String {
-        val lower = value.lowercase(Locale.ROOT)
-        val nfd = Normalizer.normalize(lower, Normalizer.Form.NFD)
-        val stripped = nfd.replace(LATIN_DIACRITICS, "")
-        var composed = Normalizer.normalize(stripped, Normalizer.Form.NFKC)
-        composed = foldArabic(composed)
-        for ((pattern, replacement) in COMPOUND_VARIANTS) {
-            composed = composed.replace(pattern, replacement)
+    /**
+     * Bounded memoization for normalize(). Every search result, liked track
+     * marker, stat row and scrobble event normalizes repeated artist/title
+     * strings; without this cache the regex/Normalizer work below was the
+     * single largest source of GC churn and main-thread stalls in the app.
+     */
+    private val normalizeCache = java.util.concurrent.ConcurrentHashMap<String, String>(2048)
+    private const val NORMALIZE_CACHE_MAX = 8192
+
+    /**
+     * All compound variants in one regex so a multi-word title runs one regex
+     * pass instead of fifteen separate passes. Replacement is resolved from
+     * the matched phrase by stripping separators (see [compoundReplacement]).
+     */
+    private val COMPOUND_ALL = Regex(
+        "\\b(?:lo[\\s\\-_]+fi|8[\\s\\-_]+bit|music[\\s\\-_]+box|bossa[\\s\\-_]+nova|" +
+            "type[\\s\\-_]+beats?|sped[\\s\\-_]+up|speed[\\s\\-_]+up|slowed[\\s\\-_]+down|" +
+            "bass[\\s\\-_]+boosted|a[\\s\\-_]+capp?ella|day[\\s\\-_]*core|club[\\s\\-_]+mix|" +
+            "dub[\\s\\-_]+mix|original[\\s\\-_]+mix|drum[\\s\\-_]*(?:and|&|n)[\\s\\-_]*bass)\\b",
+    )
+
+    private fun compoundReplacement(match: MatchResult): String {
+        val raw = match.value
+        val compact = buildString(raw.length) {
+            for (ch in raw) {
+                if (ch != ' ' && ch != '-' && ch != '_' && !ch.isWhitespace()) append(ch)
+            }
         }
-        return composed
-            .replace(NON_WORD, " ")
-            .trim()
-            .replace(MULTI_SPACE, " ")
+        return when (compact) {
+            "lofi" -> "lofi"
+            "8bit" -> "8bit"
+            "musicbox" -> "musicbox"
+            "bossanova" -> "bossanova"
+            "typebeat", "typebeats" -> "typebeat"
+            "spedup", "speedup" -> "spedup"
+            "sloweddown" -> "slowed"
+            "bassboosted" -> "bassboosted"
+            "acapella", "acappella" -> "acapella"
+            "daycore" -> "daycore"
+            "clubmix" -> "clubmix"
+            "dubmix" -> "dubmix"
+            "originalmix" -> "original"
+            "drumandbass", "drum&bass", "drumnbass" -> "dnb"
+            else -> raw
+        }
     }
 
-    private val LATIN_DIACRITICS = Regex("(?<=[A-Za-z])\\p{M}+")
+    private fun isWordCodePoint(cp: Int): Boolean {
+        if (Character.isLetterOrDigit(cp)) return true
+        return when (Character.getType(cp)) {
+            Character.LETTER_NUMBER.toInt(),
+            Character.OTHER_NUMBER.toInt(),
+            Character.NON_SPACING_MARK.toInt(),
+            Character.COMBINING_SPACING_MARK.toInt(),
+            Character.ENCLOSING_MARK.toInt(),
+            -> true
+            else -> false
+        }
+    }
+
+    /** Single-pass equivalent of .replace(NON_WORD, " ").trim().replace(MULTI_SPACE, " "). */
+    private fun collapseNonWord(input: String): String {
+        val out = StringBuilder(input.length)
+        var pendingSpace = false
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            i += Character.charCount(cp)
+            if (isWordCodePoint(cp)) {
+                if (pendingSpace && out.isNotEmpty()) out.append(' ')
+                pendingSpace = false
+                out.appendCodePoint(cp)
+            } else {
+                pendingSpace = true
+            }
+        }
+        return out.toString()
+    }
+
+    /** Drops combining marks that follow a Latin base letter, like LATIN_DIACRITICS. */
+    private fun stripLatinDiacritics(nfd: String): String {
+        var needsWork = false
+        for (ch in nfd) {
+            if (ch.code > 0x7F) { needsWork = true; break }
+        }
+        if (!needsWork) return nfd
+        val out = StringBuilder(nfd.length)
+        var prevWasLatin = false
+        var i = 0
+        while (i < nfd.length) {
+            val cp = nfd.codePointAt(i)
+            i += Character.charCount(cp)
+            val type = Character.getType(cp)
+            val isMark = type == Character.NON_SPACING_MARK.toInt() ||
+                type == Character.COMBINING_SPACING_MARK.toInt() ||
+                type == Character.ENCLOSING_MARK.toInt()
+            if (isMark) {
+                if (!prevWasLatin) out.appendCodePoint(cp)
+                continue
+            }
+            prevWasLatin = cp in 'a'.code..'z'.code
+            out.appendCodePoint(cp)
+        }
+        return out.toString()
+    }
+
+    fun normalize(value: String): String {
+        if (value.isEmpty()) return ""
+        normalizeCache[value]?.let { return it }
+        val lower = value.lowercase(Locale.ROOT)
+        val ascii = lower.all { it.code <= 0x7F }
+        var composed: String
+        if (ascii) {
+            composed = if (lower.indexOf('-') >= 0 || lower.indexOf('_') >= 0 || lower.indexOf(' ') >= 0) {
+                lower.replace(COMPOUND_ALL, ::compoundReplacement)
+            } else {
+                lower
+            }
+        } else {
+            val nfd = Normalizer.normalize(lower, Normalizer.Form.NFD)
+            val stripped = stripLatinDiacritics(nfd)
+            composed = Normalizer.normalize(stripped, Normalizer.Form.NFKC)
+            composed = foldArabic(composed)
+            if (composed.indexOf('-') >= 0 || composed.indexOf('_') >= 0 || composed.indexOf(' ') >= 0) {
+                composed = composed.replace(COMPOUND_ALL, ::compoundReplacement)
+            }
+        }
+        val result = collapseNonWord(composed)
+        if (normalizeCache.size >= NORMALIZE_CACHE_MAX) normalizeCache.clear()
+        normalizeCache[value] = result
+        return result
+    }
+
+    private val TOPIC_SUFFIX_REGEX = Regex("(?i)\\s*-\\s*topic$")
+    private val VEVO_SUFFIX_REGEX = Regex("(?i)vevo$")
     private val ARABIC_ALEF = Regex("[أإآٱ]")
     private val ARABIC_TASHKEEL = Regex("[\u064B-\u0655\u0670]")
 
@@ -391,14 +490,14 @@ internal object TextMatch {
         wantedArtist: String,
         candidateTitle: String = "",
     ): Boolean {
-        val cleanWantedRaw = wantedArtist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val cleanWantedRaw = wantedArtist.replace(TOPIC_SUFFIX_REGEX, "").trim()
         val normWanted = normalize(cleanWantedRaw)
         if (normWanted.isBlank()) return true
         if (isCoverOrDerivativeArtist(candidateArtist, wantedArtist)) return false
 
         val cleanCandRaw = candidateArtist
-            .replace(Regex("(?i)\\s*-\\s*topic$"), "")
-            .replace(Regex("(?i)vevo$"), "")
+            .replace(TOPIC_SUFFIX_REGEX, "")
+            .replace(VEVO_SUFFIX_REGEX, "")
             .trim()
         val normCand = normalize(cleanCandRaw)
 
@@ -458,7 +557,7 @@ internal object TextMatch {
         val diff = kotlin.math.abs(got - expected)
         val strongArtist = artist.isNotBlank() &&
             !isCoverOrDerivativeArtist(candidate.artist, artist) &&
-            similarity(candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), ""), artist) >= 80
+            similarity(candidate.artist.replace(TOPIC_SUFFIX_REGEX, ""), artist) >= 80
         return base + when {
             diff <= 3 -> 350
             diff <= 8 -> 150
@@ -470,7 +569,7 @@ internal object TextMatch {
 
     fun matchScore(candidate: YouTubeMusicTrack, title: String, artist: String): Int {
         val wantedTitle = normalize(title)
-        val cleanCandArtistRaw = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val cleanCandArtistRaw = candidate.artist.replace(TOPIC_SUFFIX_REGEX, "").trim()
         val isTopicChannel = candidate.artist.contains("- Topic", ignoreCase = true)
         val wantedArtist = normalize(artist)
         val candidateTitle = normalize(candidate.title)
@@ -553,7 +652,7 @@ internal object TextMatch {
         allowLabelRuntimeOverride: Boolean = true,
     ): Boolean {
         val cleanArtist = artist.takeUnless { it.equals("Unknown artist", ignoreCase = true) }.orEmpty()
-        val cleanCandArtist = candidate.artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val cleanCandArtist = candidate.artist.replace(TOPIC_SUFFIX_REGEX, "").trim()
         val notCoverChannel = !isCoverOrDerivativeArtist(candidate.artist, cleanArtist)
         val verifiedArtist = cleanArtist.isBlank() ||
             isVerifiedArtistMatch(candidate.artist, cleanArtist, candidate.title)

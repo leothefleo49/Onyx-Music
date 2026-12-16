@@ -125,7 +125,7 @@ class SearchViewModel @Inject constructor(
         // Suggestions stay snappy, but no longer race the result search on
         // every single character.
         suggestionsJob = viewModelScope.launch {
-            delay(110)
+            delay(220)
             val suggestions = repository.getSuggestions(trimmed)
             if (generation == searchGeneration && _uiState.value.query.trim() == trimmed) {
                 _uiState.update { it.copy(suggestions = suggestions) }
@@ -135,7 +135,7 @@ class SearchViewModel @Inject constructor(
         // First paint: one lightweight YouTube Music query + the on-device
         // index. This is what the user sees while still typing.
         fastSearchJob = viewModelScope.launch {
-            delay(160)
+            delay(200)
             val tab = _uiState.value.tab
             val startedAt = SystemClock.elapsedRealtime()
             val fast = repository.searchFast(tab, trimmed)
@@ -166,7 +166,7 @@ class SearchViewModel @Inject constructor(
         // playlists, podcasts, Spotify, Deezer, lyrics) on a 180 ms debounce,
         // producing hundreds of requests and heavy GC churn per query.
         debounceJob = viewModelScope.launch {
-            delay(650)
+            delay(800)
             if (generation == searchGeneration) {
                 triggerSearch(trimmed, saveToHistory = false, generation = generation)
             }

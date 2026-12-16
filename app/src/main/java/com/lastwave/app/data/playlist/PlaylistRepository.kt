@@ -110,11 +110,30 @@ class PlaylistRepository @Inject constructor(
             size > 32
     }
 
+    // Short-lived domain cache for the canonical liked/local/detected rows so
+    // hot callers (search personalisation, heart refresh, like-sync capture)
+    // don't copy and decode the ~1 MB Liked Songs JSON from SQLite each time.
+    private val newestModeCacheLock = Any()
+    private val newestModeCache = HashMap<String, SavedPlaylist>()
+
     /** Drops cached decoded playlist track lists under Android low-memory pressure. */
     fun trimMemoryCache() {
         synchronized(decodedTracksCacheLock) {
             decodedTracksCache.clear()
         }
+        invalidatePlaylistCaches()
+    }
+
+    /** Must be called after any write that bypasses this repository (e.g. Hub sync). */
+    fun invalidatePlaylistCaches() {
+        synchronized(newestModeCacheLock) {
+            newestModeCache.clear()
+        }
+    }
+
+    /** Hub sync writes rows directly through the DAO; publish the change after. */
+    fun notifyExternalPlaylistChange() {
+        notifyChanged()
     }
 
     val playlists: Flow<List<SavedPlaylist>> = flow {
@@ -222,6 +241,7 @@ class PlaylistRepository @Inject constructor(
                     // meanwhile. A row that changed is skipped (retried next launch).
                     if (dao.updateTracksIfUnchanged(entity.id, entity.tracksJson, entity.withTracks(pinned).tracksJson) > 0) {
                         changed = true
+                        invalidatePlaylistCaches()
                     }
                     if (pinnedCount >= MAX_BACKFILL_LOOKUPS_PER_LAUNCH) break
                 }
@@ -372,6 +392,7 @@ class PlaylistRepository @Inject constructor(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to upsert playlist entity in Room", e)
         }
+        invalidatePlaylistCaches()
         val saved = entity.toDomain()
         syncPublicMirrorInBackground()
         _changes.tryEmit(Unit)
@@ -564,8 +585,13 @@ class PlaylistRepository @Inject constructor(
     /** Every like and local import looks this up: read the one row instead of
      *  decoding the whole library. A failed read takes the full path, which retries. */
     private suspend fun newestOfMode(mode: String): SavedPlaylist? = try {
+        synchronized(newestModeCacheLock) { newestModeCache[mode] }?.let { return it }
         val entity = dao.getNewestByMode(mode)
-        if (entity != null) withContext(Dispatchers.Default) { entity.toDomain() } else null
+        val domain = if (entity != null) withContext(Dispatchers.Default) { entity.toDomain() } else null
+        if (domain != null) {
+            synchronized(newestModeCacheLock) { newestModeCache[mode] = domain }
+        }
+        domain
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {
@@ -758,6 +784,7 @@ class PlaylistRepository @Inject constructor(
     }
 
     private fun notifyChanged() {
+        invalidatePlaylistCaches()
         // Emit first so the UI refreshes at once (remove/delete used to wait on
         // the mirror file write); the private mirror is refreshed in background.
         _changes.tryEmit(Unit)
