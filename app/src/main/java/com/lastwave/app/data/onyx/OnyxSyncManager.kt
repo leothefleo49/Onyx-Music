@@ -175,6 +175,12 @@ class OnyxSyncManager @Inject constructor(
     @Volatile
     private var verifiedAtMs: Long = 0L
 
+    // Several loops (push, pull, SSE, downloads, uploads) call resolveState
+    // concurrently. Without serializing, a fresh network change let every
+    // coroutine probe every unreachable candidate at once (208 /api/health
+    // requests in a 5-minute phone log). One probe at a time, result shared.
+    private val resolveMutex = Mutex()
+
     fun start() = restart()
 
     @OptIn(kotlinx.coroutines.FlowPreview::class)
@@ -217,6 +223,7 @@ class OnyxSyncManager @Inject constructor(
                 launch { pullLoop() }
                 launch { eventLoop() }
                 launch { downloadLoop() }
+                launch { diagnosticsLoop() }
                 // Likes, playlist edits and external YouTube/Spotify imports
                 // arrive as playlist changes; push them without waiting for the
                 // periodic fallback tick.
@@ -321,17 +328,17 @@ class OnyxSyncManager @Inject constructor(
      * cellular. Try the LAN address first, then the Tailscale/remote address
      * the Hub advertised, and remember whichever actually answers.
      */
-    private suspend fun resolveState(input: OnyxAccountState): OnyxAccountState {
-        val candidates = (listOf(input.baseUrl) + input.serverUrls)
-            .map { it.trim().trimEnd('/') }
+    private suspend fun resolveState(input: OnyxAccountState): OnyxAccountState = resolveMutex.withLock {
+        val base = input.baseUrl.trim().trimEnd('/')
+        // Always try the last known-good URL first (it may be the Tailscale or
+        // public HTTPS address), then the remaining candidates by LAN score.
+        val candidates = (listOf(base) + input.serverUrls.map { it.trim().trimEnd('/') }.sortedBy(::serverUrlPriority))
             .filter { it.isNotBlank() }
             .distinct()
-            .sortedBy(::serverUrlPriority)
-        if (candidates.isEmpty()) return input
-        val base = input.baseUrl.trim().trimEnd('/')
+        if (candidates.isEmpty()) return@withLock input
         val now = System.currentTimeMillis()
         if (base.isNotBlank() && base == verifiedUrl && now - verifiedAtMs < VERIFY_WINDOW_MS) {
-            return input
+            return@withLock input
         }
         for (url in candidates) {
             if (!api.isReachable(url)) continue
@@ -342,10 +349,10 @@ class OnyxSyncManager @Inject constructor(
             }
             val next = input.copy(baseUrl = url)
             activeState = next
-            return next
+            return@withLock next
         }
         verifiedUrl = null
-        return input
+        input
     }
 
     private fun serverUrlPriority(url: String): Int {
@@ -419,6 +426,61 @@ class OnyxSyncManager @Inject constructor(
                 runCatching { uploadPendingAudio(resolveState(state)) }.onFailure { setError(it) }
             }
             delay(45_000)
+        }
+    }
+
+    /**
+     * Uploads a redacted diagnostics bundle to the paired Hub shortly after
+     * startup (so logs from the version that was just replaced are preserved),
+     * whenever the app version changes, and every six hours after that. The
+     * Hub keeps the last 30 bundles and only lets the Hub PC read them.
+     */
+    private suspend fun diagnosticsLoop() {
+        delay(60_000L)
+        while (currentCoroutineContext().isActive) {
+            runCatching { uploadDiagnosticsIfDue() }.onFailure { error ->
+                com.lastwave.app.diagnostics.FlightRecorder.record(
+                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_BACKGROUND,
+                    action = "diagnostics.upload",
+                    detail = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(120)}",
+                    result = "not_uploaded",
+                )
+            }
+            delay(6 * 60 * 60 * 1000L)
+        }
+    }
+
+    private suspend fun uploadDiagnosticsIfDue() {
+        if (!com.lastwave.app.diagnostics.LogConfig.isFlightRecorderEnabled()) return
+        val prefs = context.getSharedPreferences("onyx_diagnostics_upload", android.content.Context.MODE_PRIVATE)
+        val versionCode = runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode
+            else @Suppress("DEPRECATION") info.versionCode.toLong()
+        }.getOrDefault(0L)
+        val lastAt = prefs.getLong("last_upload_at", 0L)
+        val lastVersion = prefs.getLong("last_version_code", 0L)
+        val now = System.currentTimeMillis()
+        val due = lastAt == 0L || lastVersion != versionCode || now - lastAt >= 6 * 60 * 60 * 1000L
+        if (!due) return
+        val state = resolveState(accountStore.state.first())
+        if (!state.isSignedIn || state.baseUrl.isBlank()) return
+        val bundle = com.lastwave.app.diagnostics.DebugBundleExporter.buildAutoUploadBundle(context) ?: return
+        try {
+            api.uploadDiagnostics(state.baseUrl, state.token, bundle)
+            prefs.edit()
+                .putLong("last_upload_at", now)
+                .putLong("last_version_code", versionCode)
+                .apply()
+            com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                category = com.lastwave.app.diagnostics.FlightRecorder.CAT_BACKGROUND,
+                action = "diagnostics.upload",
+                expected = "store diagnostics bundle on Hub (versionCode=$versionCode)",
+                actual = "uploaded ${bundle.length()} bytes",
+                result = "ok",
+            )
+        } finally {
+            runCatching { bundle.delete() }
         }
     }
 
@@ -1014,9 +1076,11 @@ class OnyxSyncManager @Inject constructor(
     }
 
     private fun setError(error: Throwable) {
-        // The cached Hub URL just failed; probe candidates again next time
-        // (LAN may have dropped, or a remote address may now be needed).
-        verifiedUrl = null
+        // Only a transport failure means the cached URL may be wrong (LAN
+        // dropped / remote address needed). HTTP responses (4xx/5xx) prove the
+        // URL works; clearing the cache there made every error re-probe LAN
+        // candidates from cellular.
+        if (error is java.io.IOException) verifiedUrl = null
         // A 401 means the Hub no longer recognizes this device (for example
         // after its database was reset). Do not leave the user staring at a
         // dead account card: drop the stale session so the Pair this phone

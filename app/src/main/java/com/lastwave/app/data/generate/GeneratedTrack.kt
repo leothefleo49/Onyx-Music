@@ -4,10 +4,12 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import com.lastwave.app.data.artwork.ArtworkNormalizer
 import com.lastwave.app.data.music.InnerTubeMusicApi
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
@@ -202,9 +204,14 @@ suspend fun List<GeneratedTrack>.pinnedWithVideoIds(
 suspend fun List<GeneratedTrack>.pinnedWithVideoIdsPreserving(
     innerTube: InnerTubeMusicApi,
     concurrency: Int = 4,
+    /** Upper bound on YouTube lookups for this call; remaining tracks stay unpinned. */
+    maxLookups: Int = Int.MAX_VALUE,
+    /** Optional pacing between lookups so a large backfill cannot hammer the API. */
+    betweenLookupsMs: Long = 0L,
 ): List<GeneratedTrack> = coroutineScope {
     if (isEmpty()) return@coroutineScope emptyList()
     val limiter = Semaphore(concurrency)
+    val lookupBudget = AtomicInteger(maxLookups)
     map { track ->
         async {
             if (track.youtubeVideoIdOrNull() != null) return@async track
@@ -212,6 +219,9 @@ suspend fun List<GeneratedTrack>.pinnedWithVideoIdsPreserving(
             if (track.isLocalFile()) return@async track
             if (track.name.isBlank()) return@async track
             limiter.withPermit {
+                // Bounded: a single unpinnable library used to fire hundreds of
+                // searches on every app launch (500+ on one measured start).
+                if (lookupBudget.getAndDecrement() <= 0) return@withPermit track
                 try {
                     innerTube.findBestMatchOrNull(
                         title = track.name,
@@ -232,6 +242,8 @@ suspend fun List<GeneratedTrack>.pinnedWithVideoIdsPreserving(
                     throw cancellation
                 } catch (_: Exception) {
                     track
+                } finally {
+                    if (betweenLookupsMs > 0L) delay(betweenLookupsMs)
                 }
             }
         }

@@ -181,29 +181,57 @@ class PlaylistRepository @Inject constructor(
         }) return
         if (!videoIdBackfillOnce.compareAndSet(false, true)) return
         exportScope.launch {
+            @Suppress("UNUSED_VARIABLE") var changed = false
             try {
                 // Defer background videoId backfill past startup & first-screen navigation so it
                 // never competes with initial Feed/Library/playback loading or spikes heap early.
-                kotlinx.coroutines.delay(15_000L)
+                kotlinx.coroutines.delay(20_000L)
+                // Never sweep the network in the background: the user just locked the
+                // phone or switched apps. Try again on the next foreground launch.
+                if (!com.lastwave.app.util.AppVisibility.isVisible) {
+                    videoIdBackfillOnce.set(false)
+                    return@launch
+                }
                 val rt = Runtime.getRuntime()
                 if (((rt.totalMemory() - rt.freeMemory()) * 100L / rt.maxMemory().coerceAtLeast(1L)) >= 75L) {
                     videoIdBackfillOnce.set(false)
                     return@launch
                 }
-                var changed = false
+                // Bounded + paced. Previously every launch searched YouTube for every
+                // unpinned track (507 searches in 70s on a single measured launch),
+                // pinning none of the genuinely unmatchable ones and repeating forever.
+                var pinnedCount = 0
+                var attemptedPlaylists = 0
+                val startedAt = android.os.SystemClock.elapsedRealtime()
                 for (entity in dao.getAll()) {
                     val domain = runCatching { entity.toDomain() }.getOrNull() ?: continue
                     if (domain.tracks.none { it.needsVideoIdBackfill() }) continue
-                    val pinned = domain.tracks.pinnedWithVideoIdsPreserving(innerTube)
-                    val hasNewPins = pinned.zip(domain.tracks).any { (newTrack, oldTrack) -> newTrack.url != oldTrack.url }
-                    if (!hasNewPins) continue
+                    if (attemptedPlaylists >= MAX_BACKFILL_PLAYLISTS_PER_LAUNCH) break
+                    attemptedPlaylists++
+                    val pinned = domain.tracks.pinnedWithVideoIdsPreserving(
+                        innerTube = innerTube,
+                        concurrency = 2,
+                        maxLookups = MAX_BACKFILL_LOOKUPS_PER_LAUNCH - pinnedCount,
+                        betweenLookupsMs = 150L,
+                    )
+                    val newPins = pinned.zip(domain.tracks).count { (newTrack, oldTrack) -> newTrack.url != oldTrack.url }
+                    if (newPins <= 0) continue
+                    pinnedCount += newPins
                     // Compare-and-swap: resolving ids takes seconds to minutes, and a
                     // blind upsert of this old snapshot wiped likes and adds made
                     // meanwhile. A row that changed is skipped (retried next launch).
                     if (dao.updateTracksIfUnchanged(entity.id, entity.tracksJson, entity.withTracks(pinned).tracksJson) > 0) {
                         changed = true
                     }
+                    if (pinnedCount >= MAX_BACKFILL_LOOKUPS_PER_LAUNCH) break
                 }
+                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_BACKGROUND,
+                    action = "playlist.videoIdBackfill",
+                    expected = "pin at most $MAX_BACKFILL_LOOKUPS_PER_LAUNCH missing videoIds (paced)",
+                    actual = "pinned=$pinnedCount playlists=$attemptedPlaylists in ${android.os.SystemClock.elapsedRealtime() - startedAt}ms",
+                    result = if (pinnedCount > 0) "ok:$pinnedCount" else "none",
+                )
                 if (changed) _changes.tryEmit(Unit)
             } catch (error: CancellationException) {
                 throw error
@@ -212,6 +240,11 @@ class PlaylistRepository @Inject constructor(
                 videoIdBackfillOnce.set(false)
             }
         }
+    }
+
+    private companion object {
+        const val MAX_BACKFILL_LOOKUPS_PER_LAUNCH = 12
+        const val MAX_BACKFILL_PLAYLISTS_PER_LAUNCH = 6
     }
 
 

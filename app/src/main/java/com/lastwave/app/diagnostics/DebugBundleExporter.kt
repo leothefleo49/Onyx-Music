@@ -147,6 +147,73 @@ object DebugBundleExporter {
         }
     }
 
+    /**
+     * Builds a redacted diagnostic zip for automatic upload to the paired Onyx
+     * Hub (see OnyxSyncManager.diagnosticsLoop). Unlike [exportBundle] this
+     * needs no user interaction or FileProvider URI: the paired device uploads
+     * it in the background after an update and every few hours so logs from
+     * before an update/reinstall are still readable on the Hub PC.
+     */
+    suspend fun buildAutoUploadBundle(context: Context): File? = exportMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                FlightRecorder.flush()
+                AppLog.flush()
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+                val uploadDir = File(context.cacheDir, "diag-upload").apply { mkdirs() }
+                // Only the newest pending bundle is ever needed.
+                uploadDir.listFiles()?.filter { it.isFile }?.forEach { runCatching { it.delete() } }
+                val outFile = File(uploadDir, "onyx-diagnostics-$stamp.zip")
+                val tempFile = File(uploadDir, "${outFile.name}.tmp")
+                val memEvents = FlightRecorder.snapshotAllMemoryEvents()
+                val logcatText = captureProcessLogcat()
+                val liveBugs = AutoBugDetector.bugs.value
+                val scannedBugs = AutoBugDetector.scanLogText(logcatText)
+                val combinedBugs = (liveBugs + scannedBugs).distinctBy { "${it.code}:${it.detail.take(80)}" }
+                FileOutputStream(tempFile).use { fileOut ->
+                    ZipOutputStream(BufferedOutputStream(fileOut)).use { zos ->
+                        writeTextEntry(zos, "00_AUTO_BUG_REPORT.txt", AutoBugDetector.formatBugReport(combinedBugs))
+                        writeTextEntry(zos, "01_SYSTEM_SNAPSHOT.json", buildSystemSnapshot(context, memEvents.size, combinedBugs.size))
+                        writeTextEntry(zos, "02_FLIGHT_TIMELINE_READABLE.txt", FlightRecorder.formatReadableTimeline(memEvents))
+                        val persistedFlight = FlightRecorder.persistedFlightFiles()
+                        if (persistedFlight.isNotEmpty()) {
+                            persistedFlight.forEach { file ->
+                                writeRedactedFileEntry(zos, "03_FLIGHT_LOGS/${file.name}", file)
+                            }
+                        } else {
+                            val jsonl = memEvents.joinToString("\n") { Json.encodeToString(it) }
+                            writeTextEntry(zos, "03_FLIGHT_LOGS/flight-memory.jsonl", jsonl)
+                        }
+                        val playbackSnap = runCatching { PlaybackDiagnostics.snapshot().joinToString("\n") }.getOrElse { "unavailable" }
+                        writeTextEntry(zos, "04_PLAYBACK_DIAGNOSTICS.txt", DiagnosticsRedactor.redact(playbackSnap))
+                        val startupSnap = runCatching { StartupTrail.readTail(context, maxLines = 300) }.getOrElse { "unavailable" }
+                        writeTextEntry(zos, "04_STARTUP_TRAIL.txt", DiagnosticsRedactor.redact(startupSnap))
+                        val logsDir = File(context.filesDir, "diagnostics/logs")
+                        logsDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(4)
+                            ?.forEach { f -> writeRedactedFileEntry(zos, "05_APP_LOGS/${f.name}", f) }
+                        val crashesDir = File(context.filesDir, "diagnostics/crashes")
+                        crashesDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(8)
+                            ?.forEach { f -> writeRedactedFileEntry(zos, "06_CRASHES/${f.name}", f) }
+                        writeTextEntry(zos, "07_LOGCAT_PROCESS.txt", logcatText)
+                        zos.finish()
+                        zos.flush()
+                        fileOut.fd.sync()
+                    }
+                }
+                if (tempFile.length() <= 0L) {
+                    tempFile.delete()
+                    return@runCatching null
+                }
+                if (outFile.exists()) outFile.delete()
+                if (!tempFile.renameTo(outFile)) {
+                    tempFile.delete()
+                    return@runCatching null
+                }
+                outFile
+            }.getOrNull()
+        }
+    }
+
     private fun buildSystemSnapshot(context: Context, eventCount: Int, bugCount: Int): String {
         val pkgInfo = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
         val rt = Runtime.getRuntime()

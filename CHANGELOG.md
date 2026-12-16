@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.22] - 2026-12-15
+
+### Stops the startup network/disk storm (verified on-device)
+* **Playlist videoId backfill is bounded and paced** (`PlaylistRepository`, `GeneratedTrack.pinnedWithVideoIdsPreserving`): opening the app after 1.6.21 fired **507 YouTube searches in 70 seconds** because every unpinned track in every playlist was re-searched on each launch and never remembered as unmatchable. It now runs only while the UI is visible, at most 12 lookups per launch (concurrency 2, 150 ms apart, at most 6 playlists) and records the outcome.
+* **Storage scan no longer re-reads every downloaded file** (`TrackDownloadManagerStorage`): a filename-based "Artist - Title" key pre-check skips `MediaMetadataRetriever` when the track is already in the downloads table (previously ~830 tag/artwork reads on a single launch).
+* **One-at-a-time Hub address resolution** (`OnyxSyncManager`): concurrent sync loops could each probe every unreachable candidate at once (208 `/api/health` calls in a 5-minute phone log). Probes are serialized, the last known-good URL is tried first, and HTTP errors no longer invalidate a working URL.
+
+### Remote diagnostics over Onyx Hub (Tailscale-friendly)
+* **The phone uploads a redacted diagnostics bundle to the paired Hub** shortly after startup, after every app update (so logs from the previous version are preserved), and every 6 hours. The Hub 0.2.7 stores the newest 30 bundles under `%LOCALAPPDATA%\OnyxHub\diagnostics` and exposes them only to loopback requests (`GET /api/v1/diagnostics`, `GET /api/v1/diagnostics/{name}`), never through Funnel.
+* Uploads reuse the redacted Debug Bundle contents (flight logs, app logs, crashes, playback diagnostics, startup trail, bug report, process logcat).
+
 ## [1.6.21] - 2026-12-15
 
 ### Playback reliability (Bluetooth, skips, downloads)

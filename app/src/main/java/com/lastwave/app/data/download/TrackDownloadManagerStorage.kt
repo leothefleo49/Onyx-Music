@@ -548,6 +548,11 @@ internal suspend fun TrackDownloadManager.restoreDownloadsAfterReinstallImpl(): 
 
                     val songId = extractSongId(file.nameWithoutExtension)
                     if (songId != null && songId in existingSongIds) continue
+                    // Files saved by Onyx are named "Artist - Title.ext"; skip the
+                    // expensive MediaMetadataRetriever pass when that key is
+                    // already in the database (previously every launch re-read
+                    // every downloaded file's tags/artwork just to discard it).
+                    if (filenameMatchesKnownDownload(file, existingKeys)) continue
 
                     val retriever = android.media.MediaMetadataRetriever()
                     try {
@@ -905,6 +910,9 @@ internal suspend fun TrackDownloadManager.syncDownloadsFromStorageImpl() = withC
                 if (file.absolutePath in hidden.refs) continue
                 val fileSize = file.length()
                 if (fileSize > 0L && (file.name.lowercase() to fileSize) in existingKnownFileSizes) continue
+                // Cheap "Artist - Title" key check before opening the file with
+                // MediaMetadataRetriever (5 binder/parser calls per file).
+                if (filenameMatchesKnownDownload(file, existingKeys)) continue
 
                 val retriever = android.media.MediaMetadataRetriever()
                 try {
@@ -1091,6 +1099,27 @@ internal suspend fun TrackDownloadManager.syncDownloadsFromStorageImpl() = withC
      * only when every reference is confirmed missing, and null if access could
      * not be determined (for example a revoked SAF permission).
      */
+/**
+ * True when a file's "Artist - Title.ext" name maps to a track key already in
+ * the downloads table. Lets the storage sync skip MediaMetadataRetriever for
+ * files it already knows about instead of re-reading every downloaded file on
+ * each launch.
+ */
+private fun filenameMatchesKnownDownload(file: File, existingKeys: Set<String>): Boolean {
+    if (existingKeys.isEmpty()) return false
+    val stem = file.nameWithoutExtension
+    val (parsedArtist, parsedTitle) = parseArtistAndTitleFromFilename(stem, null)
+    if (makeDownloadKey(parsedTitle, parsedArtist) in existingKeys) return true
+    if (stem.contains(" - ")) {
+        val rawArtist = stem.substringBefore(" - ").trim()
+        val rawTitle = stem.substringAfter(" - ").trim()
+        if (rawArtist.isNotBlank() && rawTitle.isNotBlank() &&
+            makeDownloadKey(rawTitle, rawArtist) in existingKeys
+        ) return true
+    }
+    return false
+}
+
 internal fun TrackDownloadManager.recordedAudioAvailability(track: DownloadedTrackEntity): Boolean? {
         val references = listOfNotNull(
             track.mediaStoreUri?.takeIf { it.isNotBlank() },

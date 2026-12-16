@@ -274,6 +274,35 @@ class OnyxHubApi @Inject constructor(
         decode = { json.decodeFromString<OnyxPushResponse>(it) },
     )
 
+    /**
+     * Uploads a redacted diagnostics zip to the paired Hub. The Hub stores it
+     * for the PC owner to read locally; nothing is exposed through Funnel.
+     */
+    suspend fun uploadDiagnostics(
+        baseUrl: String,
+        token: String,
+        bundle: java.io.File,
+    ) = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("${normalizeBaseUrl(baseUrl)}/api/v1/diagnostics")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", userAgent)
+            .post(bundle.asRequestBody("application/zip".toMediaType()))
+            .build()
+        client.newBuilder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(120, TimeUnit.SECONDS)
+            .build()
+            .newCall(request)
+            .execute()
+            .use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw OnyxHubException(response.code, errorMessage(body))
+                }
+            }
+    }
+
     /** Fire-and-forget live playback beacon; the Hub keeps it in memory only. */
     suspend fun postNowPlaying(baseUrl: String, token: String, payload: String) {
         post(
