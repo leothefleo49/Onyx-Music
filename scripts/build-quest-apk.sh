@@ -46,7 +46,9 @@ BUILD_DIR="${BUILD_DIR:-$SRC}"
 cd "$BUILD_DIR"
 ./gradlew :app:assembleDebug -Pandroid.injected.build.abi=arm64-v8a --no-daemon
 
-APK="$(find app/build/outputs/apk/debug -name '*.apk' | head -1)"
+# Newer AGP writes the ABI-filtered APK under intermediates instead of
+# outputs/apk/debug; check both so the script works on both layouts.
+APK="$(find app/build/outputs/apk/debug app/build/intermediates/apk/debug -name '*.apk' 2>/dev/null | head -1)"
 cp "$APK" "$OUT"
 
 echo
