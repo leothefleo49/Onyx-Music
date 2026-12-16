@@ -193,4 +193,52 @@ class TeslaBluetoothAndQueueReplayTest {
         )
         assertThat(freshStart).isEmpty()
     }
+
+    @Test
+    fun `resume grace holds near-end songs and transient ENDED during slow re-resolves`() {
+        // Paused 4 s before the end, Tesla Play triggers a transient ENDED 150 ms later:
+        // must hold and finish the song instead of skipping to the next track.
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 150L,
+                remainingMs = 4_000L,
+                positionMs = 176_000L,
+            ),
+        ).isTrue()
+
+        // Re-resolve took 7.5 s inside the 8 s grace window for a 3-minute song that
+        // just started: still a transient ENDED, not a finished song.
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 7_500L,
+                remainingMs = 180_000L,
+                positionMs = 0L,
+            ),
+        ).isTrue()
+
+        // Song genuinely played out its remaining 5.5 s: advance normally.
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 6_000L,
+                remainingMs = 5_500L,
+                positionMs = 56_000L,
+            ),
+        ).isFalse()
+
+        // Unknown duration: hold only an ENDED that arrives right at the start.
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 100L,
+                remainingMs = 0L,
+                positionMs = 500L,
+            ),
+        ).isTrue()
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 4_000L,
+                remainingMs = 0L,
+                positionMs = 5_000L,
+            ),
+        ).isFalse()
+    }
 }

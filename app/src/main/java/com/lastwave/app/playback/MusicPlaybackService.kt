@@ -944,25 +944,6 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         // (ForegroundServiceDidNotStartInTimeException). Claim the slot with a
         // minimal notification immediately; promoteForPlayback() upgrades it to
         // the rich notification right after.
-        if (intent != null) {
-            val fastClaimed = runCatching {
-                val snapshot = musicPlayer.state.value
-                val quick = minimalPlaybackNotification(
-                    title = snapshot.current?.title ?: "Onyx Music",
-                    text = snapshot.current?.artist ?: "Starting playback…",
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        quick,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, quick)
-                }
-            }.isSuccess
-            if (fastClaimed) foregroundClaimed = true
-        }
         // Promote to foreground only when playback is actually active. A
         // pause/stop/no-op command must not force a media-playback FGS; when an
         // action such as PLAY starts playback the state collector promotes the
@@ -980,7 +961,34 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         // playing, demoteIfIdle() drops the notification again.
         val startsPlayback = intent?.action == MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH ||
             intent?.action == Intent.ACTION_MEDIA_BUTTON
-        if (state.isPlaying || state.isBuffering || intent?.action == null || startsPlayback || state.current != null || fromWaveWidget) {
+        val wantsForeground = state.isPlaying || state.isBuffering ||
+            intent?.action == null || startsPlayback || state.current != null || fromWaveWidget
+        // Android gives startForegroundService() only ~5 s to see
+        // startForeground(). Hilt/session setup before promoteForPlayback() can
+        // exceed that on a slow cold start (ForegroundServiceDidNotStartInTimeException
+        // from MediaButtonReceiver). Claim the slot with a minimal notification
+        // first, then promoteForPlayback() upgrades it to the rich notification.
+        // Only do this when we are actually going to stay foreground, so a
+        // stray STOP/NEXT on a dead service cannot leave a ghost notification.
+        if (intent != null && wantsForeground && !isPlaybackForeground) {
+            val fastClaimed = runCatching {
+                val quick = minimalPlaybackNotification(
+                    title = state.current?.title ?: "Onyx Music",
+                    text = state.current?.artist ?: "Starting playback…",
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        quick,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, quick)
+                }
+            }.isSuccess
+            if (fastClaimed) foregroundClaimed = true
+        }
+        if (wantsForeground) {
             if (!promoteForPlayback()) return START_NOT_STICKY
         }
         val loggedAction = intent?.action

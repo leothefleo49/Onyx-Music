@@ -4221,6 +4221,13 @@ class MusicPlayer @Inject constructor(
         if (st.error != null) return false
         if (playerDelegate.isInitialized()) {
             val p = player
+            // A wedged AudioTrack (READY + isPlaying=true but the playhead is
+            // frozen after a Bluetooth handoff) is NOT playing for control
+            // decisions: a Play/Pause press must start/recover playback, not
+            // act as Pause on a song the car already shows as paused.
+            val frozen = frozenPlayheadSinceMs != 0L &&
+                SystemClock.elapsedRealtime() - frozenPlayheadSinceMs >= FROZEN_PLAYHEAD_REPORT_MS
+            if (frozen) return false
             if (p.playWhenReady && (
                     p.isPlaying ||
                         p.playbackState == Player.STATE_BUFFERING ||
@@ -4445,12 +4452,20 @@ class MusicPlayer @Inject constructor(
         // Local files are already decoded from disk; a same-position seek only
         // adds an audible gap. Route changes still go through the output
         // monitor/audio sink, so keep the fast path for downloaded songs.
-        val shouldReanchorSink = !isLocalTrack && shouldReanchorAudioTrackOnResume(
-            routeChangedWhilePaused = routeChangedWhilePaused,
-            fromExternalController = fromExternalController,
-            onBluetoothOutput = onBluetoothOutput,
-            pausedDurationMs = pausedElapsedMs,
-        )
+        // A frozen playhead gets the same treatment even without a recorded
+        // pause: Play re-anchors the AudioTrack at the current position so a
+        // wedged renderer wakes immediately instead of waiting for the watchdog.
+        val frozenPlayhead = frozenPlayheadSinceMs != 0L &&
+            SystemClock.elapsedRealtime() - frozenPlayheadSinceMs >= FROZEN_PLAYHEAD_REPORT_MS
+        val shouldReanchorSink = !isLocalTrack && (
+            frozenPlayhead ||
+                shouldReanchorAudioTrackOnResume(
+                    routeChangedWhilePaused = routeChangedWhilePaused,
+                    fromExternalController = fromExternalController,
+                    onBluetoothOutput = onBluetoothOutput,
+                    pausedDurationMs = pausedElapsedMs,
+                )
+            )
         lastPausedAtElapsedMs = 0L
         lastPausedOutputRouteKey = null
         networkChangedWhilePaused = false
@@ -4487,7 +4502,7 @@ class MusicPlayer @Inject constructor(
             // and opens a fresh audio session bound cleanly to the Tesla / Bluetooth A2DP sink.
             android.util.Log.i(
                 "MusicPlayer",
-                "Re-anchoring AudioTrack on resume (routeChanged=$routeChangedWhilePaused, bt=$onBluetoothOutput, external=$fromExternalController, pos=${preservedPosMs}ms)",
+                "Re-anchoring AudioTrack on resume (frozen=$frozenPlayhead, routeChanged=$routeChangedWhilePaused, bt=$onBluetoothOutput, external=$fromExternalController, pos=${preservedPosMs}ms)",
             )
             resetRenderWatchdog()
             if (preservedPosMs > 0L) {
@@ -6991,12 +7006,11 @@ class MusicPlayer @Inject constructor(
             val pos = runCatching { player.currentPosition }.getOrDefault(0L)
             val sinceResume = (graceNow - resumeGraceStartedAtMs).coerceAtLeast(0L)
             val remaining = resumeGraceRemainingMs
-            val endedTooEarly = if (remaining > 0L) {
-                sinceResume + 1_000L < remaining
-            } else {
-                // Unknown duration: only hold an ENDED that arrives right at the start.
-                pos < 2_000L
-            }
+            val endedTooEarly = isTransientEndedDuringResumeGrace(
+                sinceResumeMs = sinceResume,
+                remainingMs = remaining,
+                positionMs = pos,
+            )
             if (endedTooEarly) {
                 val target = resumeGracePositionMs.coerceAtLeast(pos)
                 android.util.Log.i(
@@ -12597,6 +12611,25 @@ class MusicPlayer @Inject constructor(
         const val FROZEN_PLAYHEAD_REPORT_MS = 1_800L
         /** How long an external Play holds a transient ENDED before auto-advancing. */
         const val RESUME_GRACE_WINDOW_MS = 8_000L
+
+        /**
+         * Decides whether a STATE_ENDED that arrived [sinceResumeMs] after an
+         * external Play is a too-early wake-up hiccup rather than the song
+         * genuinely finishing. Uses elapsed time vs the song's remaining
+         * duration at resume, NOT the current position: a song paused in its
+         * final seconds must still be held (and finished), while a genuine end
+         * after playing out the remaining time advances normally.
+         */
+        internal fun isTransientEndedDuringResumeGrace(
+            sinceResumeMs: Long,
+            remainingMs: Long,
+            positionMs: Long,
+        ): Boolean = if (remainingMs > 0L) {
+            sinceResumeMs + 1_000L < remainingMs
+        } else {
+            // Unknown duration: only hold an ENDED that arrives right at the start.
+            positionMs < 2_000L
+        }
         /** Rendering with an advancing position yet no active music stream
          *  this long means gated output, not a startup gap (those last a
          *  second or two). User-muted-to-zero still counts as active, so
