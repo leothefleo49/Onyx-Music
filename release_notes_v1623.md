@@ -8,6 +8,7 @@
 
 ### Pause button / progress bar honesty on Tesla
 - A frozen playhead (ExoPlayer reports READY+isPlaying after a Bluetooth handoff but no audio advances) now counts as not playing after 1.8 s, so the MediaSession/AVRCP state and Tesla display switch to Paused instead of showing a fake Playing progress bar. The 3 s drift watcher republishes the corrected state.
+- Pressing Play while the playhead is frozen now re-anchors the AudioTrack at the current position and resumes the same song immediately (instead of acting as Pause or waiting for the watchdog).
 
 ### Bluetooth / media controls respond reliably
 - Play/Pause from Tesla/headsets decides based on the engine's actual state rather than a stale `state.isPlaying` flag, so "Play" no longer acts as "Pause" when the engine is paused.
