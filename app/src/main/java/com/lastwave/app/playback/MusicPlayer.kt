@@ -881,6 +881,8 @@ class MusicPlayer @Inject constructor(
     @Volatile private var resumeGraceUntilMs = 0L
     @Volatile private var resumeGracePositionMs = 0L
     @Volatile private var resumeGraceMediaId: String? = null
+    @Volatile private var resumeGraceStartedAtMs = 0L
+    @Volatile private var resumeGraceRemainingMs = 0L
     /** Set when the active network changed (e.g. Cellular in car -> Home Wi-Fi) while playback was paused. */
     @Volatile private var networkChangedWhilePaused = false
     /** Tracks frozen STATE_BUFFERING / isLoading stalls where neither playhead nor buffer advances. */
@@ -1381,11 +1383,14 @@ class MusicPlayer @Inject constructor(
                 if (lastPausedAtElapsedMs <= 0L) {
                     lastPausedAtElapsedMs = SystemClock.elapsedRealtime()
                     lastPausedOutputRouteKey = currentAudioRouteKey()
-                    if (playerDelegate.isInitialized() && player.playbackState != Player.STATE_ENDED) {
-                        lastPausedMediaId = player.currentMediaItem?.mediaId
-                        lastPausedPositionMs = runCatching { player.currentPosition }
+                    if (playerDelegate.isInitialized()) {
+                        val pausedPos = runCatching { player.currentPosition }
                             .getOrDefault(0L)
                             .coerceAtLeast(0L)
+                        if (pausedPos > 0L || player.playbackState != Player.STATE_ENDED) {
+                            lastPausedMediaId = player.currentMediaItem?.mediaId
+                            lastPausedPositionMs = pausedPos
+                        }
                     }
                 }
                 if (playWhenReadyChangeReason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
@@ -3594,6 +3599,8 @@ class MusicPlayer @Inject constructor(
         savedShuffleOrder: List<Int> = emptyList(),
         forceYouTube: Boolean = false,
         radioSeedAfterPrepare: PlayableTrack? = null,
+        /** False for resume/retry of an existing song: a failed resolve holds instead of skipping. */
+        allowFailureSkip: Boolean = true,
     ) {
         if (playWhenReady && shouldBlockPlayForZeroVolume()) return
         if (playWhenReady) zeroVolumePlaybackObserver.onManualAction()
@@ -3877,7 +3884,7 @@ class MusicPlayer @Inject constructor(
                         val attempts = (unavailableAttemptCounts[failedKey] ?: 0) + 1
                         unavailableAttemptCounts[failedKey] = attempts
                         val provenDead = isExplicitlyUnplayableFailure(error) || isUnsupportedMediaFailure(error)
-                        if (!provenDead && attempts < MIN_UNAVAILABLE_ATTEMPTS_BEFORE_SKIP) {
+                        if (!allowFailureSkip || (!provenDead && attempts < MIN_UNAVAILABLE_ATTEMPTS_BEFORE_SKIP)) {
                             val isOffline = isNetworkException(error)
                             _state.update {
                                 it.copy(
@@ -4163,8 +4170,66 @@ class MusicPlayer @Inject constructor(
         if (exclusiveUsbOutput.isActive()) return !exclusiveUsbOutput.isPaused()
         if (!playerDelegate.isInitialized()) return false
         if (Looper.myLooper() != Looper.getMainLooper()) return state.isPlaying && !state.isBuffering
+        // ExoPlayer can report READY + isPlaying=true with a wedged AudioTrack
+        // after a Bluetooth handoff while the playhead is frozen. Do not let
+        // MediaSession/AVRCP publish "Playing" with a moving progress bar for
+        // audio that is not actually advancing.
+        if (frozenPlayheadSinceMs != 0L &&
+            SystemClock.elapsedRealtime() - frozenPlayheadSinceMs >= FROZEN_PLAYHEAD_REPORT_MS
+        ) return false
         val p = player
         return p.playWhenReady && p.playbackState == Player.STATE_READY && p.isPlaying
+    }
+
+    /**
+     * Arms the short "external resume" grace window. While armed, an ENDED that
+     * arrives far earlier than the remaining track duration is treated as a
+     * Bluetooth/AudioTrack wake-up hiccup and the same song is held at the
+     * resume position instead of auto-advancing to the next track.
+     */
+    internal fun armResumeGrace(mediaId: String?, positionMs: Long) {
+        val now = SystemClock.elapsedRealtime()
+        val state = _state.value
+        val durMs = listOfNotNull(
+            state.durationMs.takeIf { it > 0L },
+            state.current?.durationMs?.takeIf { it > 0L },
+            runCatching {
+                if (playerDelegate.isInitialized()) player.duration else 0L
+            }.getOrDefault(0L).takeIf { it > 0L },
+        ).maxOrNull() ?: 0L
+        val safePos = positionMs.coerceAtLeast(0L)
+        resumeGraceStartedAtMs = now
+        resumeGracePositionMs = safePos
+        resumeGraceRemainingMs = if (durMs > 0L) (durMs - safePos).coerceAtLeast(0L) else 0L
+        resumeGraceUntilMs = now + RESUME_GRACE_WINDOW_MS
+        resumeGraceMediaId = mediaId
+    }
+
+    /** A resolve / recovery started by Play is still in flight. */
+    internal fun hasPendingPlayRequest(): Boolean = playRequest?.isActive == true
+
+    /**
+     * Authoritative "playing" for toggle/Play-Pause decisions on external
+     * controllers. `state.isPlaying` can lag behind a system/Bluetooth pause
+     * (so a Play-Pause press acted as Pause and seemed dead), while a wedged
+     * AudioTrack can leave state saying playing when the engine is stopped.
+     */
+    @MainThread
+    internal fun isEffectivelyPlaying(): Boolean {
+        if (isCasting) return _state.value.isPlaying
+        val st = _state.value
+        if (st.error != null) return false
+        if (playerDelegate.isInitialized()) {
+            val p = player
+            if (p.playWhenReady && (
+                    p.isPlaying ||
+                        p.playbackState == Player.STATE_BUFFERING ||
+                        p.playbackState == Player.STATE_READY
+                    )
+            ) return true
+            if (p.playWhenReady && playRequest?.isActive == true) return true
+        }
+        return st.isPlaying
     }
 
     fun resume(fromExternalController: Boolean = false) = onMain {
@@ -4174,15 +4239,19 @@ class MusicPlayer @Inject constructor(
         // A Bluetooth/car resume can surface a transient ENDED while the
         // AudioTrack is re-anchored. Hold the same song through the wake-up
         // instead of auto-advancing to the next track.
-        resumeGraceUntilMs = SystemClock.elapsedRealtime() + 4_000L
-        resumeGracePositionMs = _state.value.positionMs.coerceAtLeast(0L)
-        resumeGraceMediaId = runCatching {
+        val graceMediaId = runCatching {
             if (playerDelegate.isInitialized()) {
                 player.currentMediaItem?.mediaId ?: _state.value.current?.videoId
             } else {
                 _state.value.current?.videoId
             }
         }.getOrNull()
+        armResumeGrace(
+            graceMediaId,
+            runCatching { if (playerDelegate.isInitialized()) player.currentPosition else 0L }.getOrDefault(0L)
+                .takeIf { it > 0L }
+                ?: _state.value.positionMs.coerceAtLeast(0L),
+        )
         outputRouteMonitor.refresh()
         val currentOutput = outputRouteMonitor.activeOutput.value
         val onBluetoothOutput = currentOutput.routeKind == AudioRouteKind.BLUETOOTH
@@ -4222,6 +4291,17 @@ class MusicPlayer @Inject constructor(
             castPlayback?.play()
             return@onMain
         }
+        // Duplicate external Play (Tesla often re-sends Play, and the service
+        // verification calls resume() again): if audio is already advancing,
+        // never re-anchor, re-resolve or restart it — that made the car feel
+        // unresponsive/delayed.
+        if (fromExternalController &&
+            playerDelegate.isInitialized() &&
+            player.playWhenReady &&
+            isEffectivelyPlaying()
+        ) {
+            return@onMain
+        }
         ensureForegroundService()
         val focusGranted = requestMediaAudioFocus()
         if (fromExternalController && !focusGranted) {
@@ -4231,6 +4311,23 @@ class MusicPlayer @Inject constructor(
             return@onMain
         }
         if (retryInterruptedPlayback()) return@onMain
+        // A resolution for the selected track may already be in flight (user
+        // pressed Play again while it was resolving). Restarting it cancelled
+        // the network work every time, so repeated car/Bluetooth presses never
+        // finished.
+        val selectedKey = _state.value.current?.mediaIdKey()
+        if (selectedKey != null &&
+            playRequest?.isActive == true &&
+            resolvingMediaIds[selectedKey] == playRequestGeneration.get() &&
+            _state.value.isPlaying
+        ) {
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "external_play",
+                detail = "track=$selectedKey already_resolving=true",
+                result = "kept_existing_request",
+            )
+            return@onMain
+        }
         val pendingCurrent = _state.value.current
         val pausedMediaId = pausedResolutionMediaId
         if (pausedMediaId != null) {
@@ -4245,7 +4342,11 @@ class MusicPlayer @Inject constructor(
             pausedResolutionMediaId = null
 
             if (pausedIndex != null) {
-                resolveAndPlayQueueItem(pausedIndex)
+                resolveAndPlayQueueItem(
+                    index = pausedIndex,
+                    startPositionMs = _state.value.positionMs.coerceAtLeast(0L),
+                    manualNavigation = true,
+                )
                 return@onMain
             }
         }
@@ -4263,6 +4364,7 @@ class MusicPlayer @Inject constructor(
                 endlessDiscover = _state.value.isEndlessQueue,
                 startShuffled = _state.value.shuffleEnabled,
                 savedShuffleOrder = currentPlayOrder().takeIf { it.size == q.size }.orEmpty(),
+                allowFailureSkip = false,
             )
             return@onMain
         }
@@ -4322,10 +4424,21 @@ class MusicPlayer @Inject constructor(
                 }
             }
             _state.update { it.copy(error = null) }
+            // manualNavigation=true: this is the user/external Play resuming the
+            // song they are looking at. A failed re-resolve must hold with a
+            // retry error, never auto-skip to the next track.
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "resume_requires_resolution",
+                detail = "track=${_state.value.current?.title} pos=${preservedPosMs}ms " +
+                    "placeholder=${!hasNonPlaceholderUri} expired=$isDead error=$hasError " +
+                    "stale=$stalePausedRemoteStream networkChanged=$networkChangedSincePause external=$fromExternalController",
+                result = "resolving_same_track",
+            )
             resolveAndPlayQueueItem(
                 index = player.currentMediaItemIndex,
                 startPositionMs = preservedPosMs,
                 forceReResolve = stalePausedRemoteStream || networkChangedSincePause || isDead || hasError,
+                manualNavigation = true,
             )
             return@onMain
         }
@@ -4353,7 +4466,7 @@ class MusicPlayer @Inject constructor(
             val replayAt = lastPausedPositionMs.takeIf { position ->
                 position > 0L &&
                     lastPausedMediaId == currentId &&
-                    (playerDur <= 0L || position < playerDur - 1_000L)
+                    (playerDur <= 0L || position < playerDur - 300L)
             }
             if (replayAt != null && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
                 val index = player.currentMediaItemIndex
@@ -4442,11 +4555,14 @@ class MusicPlayer @Inject constructor(
             }
             lastPausedAtElapsedMs = SystemClock.elapsedRealtime()
             lastPausedOutputRouteKey = currentAudioRouteKey()
-            if (playerDelegate.isInitialized() && player.playbackState != Player.STATE_ENDED) {
-                lastPausedMediaId = player.currentMediaItem?.mediaId
-                lastPausedPositionMs = runCatching { player.currentPosition }
+            if (playerDelegate.isInitialized()) {
+                val pausedPos = runCatching { player.currentPosition }
                     .getOrDefault(0L)
                     .coerceAtLeast(0L)
+                if (pausedPos > 0L || player.playbackState != Player.STATE_ENDED) {
+                    lastPausedMediaId = player.currentMediaItem?.mediaId
+                    lastPausedPositionMs = pausedPos
+                }
             }
             _state.update { it.copy(isPlaying = false, isBuffering = false) }
             checkpointPodcastProgress()
@@ -4644,15 +4760,7 @@ class MusicPlayer @Inject constructor(
             recoverStalledPlayback("tap-on-dead-engine", forceYouTube = false)
             return@onMain
         }
-        val isPlayerActive = playerDelegate.isInitialized() &&
-            player.playbackState != Player.STATE_IDLE &&
-            player.playbackState != Player.STATE_ENDED &&
-            player.playerError == null &&
-            _state.value.error == null &&
-            (player.isPlaying || player.playWhenReady)
-        val playing = (_state.value.isPlaying && _state.value.error == null) ||
-            isPlayerActive ||
-            holdingUsb
+        val playing = isEffectivelyPlaying() || holdingUsb
         if (playing) pause() else resume()
     }
 
@@ -4662,6 +4770,29 @@ class MusicPlayer @Inject constructor(
         val track = snapshot.current ?: return false
         if (snapshot.error == null || track.isLocalTrack()) return false
         errorRetryCount = 0
+        // Retry the SAME song in place instead of rebuilding the whole queue
+        // through startResolvedQueuePlayback (which could mark the song
+        // unavailable and skip to the next one after repeated failures).
+        if (playerDelegate.isInitialized() && player.mediaItemCount > 0) {
+            val index = when {
+                player.currentMediaItemIndex in 0 until player.mediaItemCount -> player.currentMediaItemIndex
+                snapshot.currentIndex in 0 until player.mediaItemCount -> snapshot.currentIndex
+                else -> C.INDEX_UNSET
+            }
+            if (index != C.INDEX_UNSET) {
+                val startPos = runCatching { player.currentPosition }.getOrDefault(0L)
+                    .takeIf { it > 0L }
+                    ?: snapshot.positionMs.coerceAtLeast(0L)
+                _state.update { it.copy(error = null) }
+                resolveAndPlayQueueItem(
+                    index = index,
+                    startPositionMs = startPos,
+                    forceReResolve = true,
+                    manualNavigation = true,
+                )
+                return true
+            }
+        }
         val queue = snapshot.queue.ifEmpty { listOf(track) }
         startResolvedQueuePlayback(
             tracks = queue,
@@ -4670,6 +4801,7 @@ class MusicPlayer @Inject constructor(
             sourceLabel = snapshot.sourceLabel,
             endlessDiscover = snapshot.isEndlessQueue,
             startShuffled = snapshot.shuffleEnabled,
+            allowFailureSkip = false,
         )
         return true
     }
@@ -6847,20 +6979,34 @@ class MusicPlayer @Inject constructor(
         if (mediaId != null && resolvingMediaIds.containsKey(mediaId)) return
         // Tesla/Bluetooth Play -> A2DP wake can report ENDED for a fraction of
         // a second while the sink re-opens. Never treat that as "song over":
-        // rewind to the position the user resumed from and keep playing.
+        // hold the resumed song unless it has actually played out its remaining
+        // duration (the old position-based "atRealEnd" check skipped songs that
+        // were paused in their last seconds — "press play and it skips instead
+        // of finishing the song").
         val graceNow = SystemClock.elapsedRealtime()
         if (mediaId != null &&
             mediaId == resumeGraceMediaId &&
             graceNow < resumeGraceUntilMs
         ) {
             val pos = runCatching { player.currentPosition }.getOrDefault(0L)
-            val playerDur = runCatching { player.duration }.getOrDefault(0L)
-            val atRealEnd = playerDur > 0L && pos >= playerDur - 3_000L
-            if (!atRealEnd) {
+            val sinceResume = (graceNow - resumeGraceStartedAtMs).coerceAtLeast(0L)
+            val remaining = resumeGraceRemainingMs
+            val endedTooEarly = if (remaining > 0L) {
+                sinceResume + 1_000L < remaining
+            } else {
+                // Unknown duration: only hold an ENDED that arrives right at the start.
+                pos < 2_000L
+            }
+            if (endedTooEarly) {
                 val target = resumeGracePositionMs.coerceAtLeast(pos)
                 android.util.Log.i(
                     "MusicPlayer",
                     "Ignoring transient ENDED during external resume for '$mediaId' at ${pos}ms; holding ${target}ms",
+                )
+                com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                    action = "resume_grace_hold",
+                    detail = "mediaId=$mediaId pos=${pos}ms target=${target}ms sinceResume=${sinceResume}ms remaining=${remaining}ms",
+                    result = "holding_same_track",
                 )
                 lastSeekTargetMs = target
                 lastSeekAtElapsedMs = graceNow
@@ -6970,6 +7116,17 @@ class MusicPlayer @Inject constructor(
         if (mediaId == null) return
         val key = "$mediaId|$currentIndex|${player.mediaItemCount}|${player.shuffleModeEnabled}|${player.repeatMode}"
         val now = SystemClock.elapsedRealtime()
+        // Index-independent spacing: one natural end must never cascade into two
+        // advances (e.g. God's Plan ended, NUMB was resolved, then a transient
+        // ENDED on the replacement advanced again 341 ms later and skipped NUMB).
+        if (lastAutoAdvanceAtMs > 0L && now - lastAutoAdvanceAtMs < AUTO_ADVANCE_MIN_SPACING_MS) {
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "auto_advance",
+                detail = "suppressed_cascade track='${_state.value.current?.title.orEmpty().take(40)}' sinceLast=${now - lastAutoAdvanceAtMs}ms",
+                result = "suppressed",
+            )
+            return
+        }
         if (key == lastAutoAdvanceKey && now - lastAutoAdvanceAtMs < AUTO_ADVANCE_DEBOUNCE_MS) return
         lastAutoAdvanceKey = key
         lastAutoAdvanceAtMs = now
@@ -7270,13 +7427,24 @@ class MusicPlayer @Inject constructor(
         if (silentRecoveries.size > 64) silentRecoveries.clear()
         val attempt = (silentRecoveries[mediaId] ?: 0) + 1
         if (attempt > MAX_SILENT_RECOVERIES) {
-            scheduleUnavailableMediaSkip(
-                failedIndex = index,
-                failedMediaId = mediaId,
-                expectedGeneration = playRequestGeneration.get(),
-                failure = java.io.IOException("No audio output after $MAX_SILENT_RECOVERIES recovery attempts"),
-                allowAutoSkip = true,
-                exhausted = true,
+            // Watchdog timers alone are not proof the track is unplayable (a
+            // Bluetooth/AudioTrack handoff can stall for a while). Hold the song
+            // paused with a retry message instead of silently skipping to the
+            // next one; pressing Play retries this exact song in place.
+            silentRecoveries.remove(mediaId)
+            resetRenderWatchdog()
+            runCatching { player.pause() }
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    error = "Playback interrupted. Tap play to retry.",
+                )
+            }
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "silent_recovery_gave_up",
+                detail = "track='${_state.value.current?.title.orEmpty().take(40)}' attempts=$attempt pos=${runCatching { player.currentPosition }.getOrDefault(0L)}ms",
+                result = "held_paused",
             )
             return
         }
@@ -12413,6 +12581,8 @@ class MusicPlayer @Inject constructor(
         const val TAIL_PIN_TIMEOUT_MS = 5_000L
         /** Debounce so STATE_ENDED + ticker watchdog can't churn generations. */
         const val AUTO_ADVANCE_DEBOUNCE_MS = 3_000L
+        /** Minimum spacing between ANY two natural auto-advances (stops double-skips). */
+        const val AUTO_ADVANCE_MIN_SPACING_MS = 1_200L
         /** Poll cadence used while the downloader yields to an armed standby. */
         const val CURRENT_TRACK_CACHE_STANDBY_YIELD_MS = 500L
         /** UI-playing but ExoPlayer frozen (pos + buffer) this long means a
@@ -12423,6 +12593,10 @@ class MusicPlayer @Inject constructor(
         /** Playhead frozen while STATE_READY + isPlaying=true (e.g. wedged AudioTrack
          *  after a Bluetooth/headphone route transition) triggers fast self-recovery. */
         const val FROZEN_PLAYHEAD_TIMEOUT_MS = 2_500L
+        /** Frozen this long counts as "not actually playing" for MediaSession/AVRCP truth. */
+        const val FROZEN_PLAYHEAD_REPORT_MS = 1_800L
+        /** How long an external Play holds a transient ENDED before auto-advancing. */
+        const val RESUME_GRACE_WINDOW_MS = 8_000L
         /** Rendering with an advancing position yet no active music stream
          *  this long means gated output, not a startup gap (those last a
          *  second or two). User-muted-to-zero still counts as active, so

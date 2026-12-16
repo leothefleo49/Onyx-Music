@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.23] - 2026-12-15
+
+### Tesla / Bluetooth external Play, pause and skip fixes
+* **Pressing Play in the car no longer skips the paused song** (`MusicPlayer.resume`, `resolveAndPlayQueueItem`, `startResolvedQueuePlayback`): resuming the current track now uses `manualNavigation = true` so a failed re-resolve of a stale/expired stream holds the same song with a retry error instead of marking it unavailable and advancing to the next track. `retryInterruptedPlayback()` now retries the same song in place instead of rebuilding the whole queue (which could auto-skip after repeated failures).
+* **No more cascade skip on track change** (`handleNaturalTrackEnd`): a natural end can no longer advance twice within 1.2 s even when the player index changes (the 15:34 skip pattern: God's Plan ended, NUMB was prepared, then a transient ENDED on the replacement advanced again 341 ms later).
+* **Resume grace actually protects the resumed song** (`armResumeGrace`, `handleNaturalTrackEnd`): the grace window is 8 s, re-arms when a re-resolved stream takes over, and holds any ENDED that arrives earlier than the song's remaining duration — including songs paused in their final seconds, which previously skipped. A genuine end after the remaining time still advances normally. Pause snapshots now also capture ENDED-tail positions so Play finishes the last seconds instead of restarting/skipping.
+* **Stalled-audio watchdog no longer skips songs** (`recoverSilentAdvance`): after 3 failed recovery attempts the song is held paused with a retry message instead of silently auto-advancing.
+* **Truthful car/MediaSession state** (`isAudioActuallyPlayingForSession`, `publishSystemState`): a frozen playhead (ExoPlayer READY+isPlaying after a Bluetooth handoff but no audio advancing) now counts as not playing after 1.8 s, so AVRCP/Tesla shows Paused instead of a fake Playing progress bar; the drift watcher republishes the corrected state.
+* **Responsive, idempotent Bluetooth controls** (`MusicPlaybackService`): Play/Pause decisions use the engine's actual state (`isEffectivelyPlaying`) instead of a stale `state.isPlaying` flag; duplicate AVRCP Play/Pause deliveries within 180 ms are ignored; repeated Play presses while a resolve is already in flight no longer cancel and restart the network work; duplicate Play while audio is already advancing returns immediately; the post-Play verification check moved from 1.1 s to 1.8 s so it stops interrupting normal A2DP wake-ups.
+* **Cold-start media button crash fixed** (`MusicPlaybackService.onStartCommand`): a Play from a car/Bluetooth button while the process is dead could trip `ForegroundServiceDidNotStartInTimeException` (found in the Dec 13 crash record from `MediaButtonReceiver`) because the rich notification was built before claiming the foreground slot. `onStartCommand` now claims it immediately with a minimal notification and upgrades right after.
+* **More external-control logging**: `external_play`, `external_toggle`, `resume_requires_resolution`, `resume_grace_hold`, `auto_advance suppressed`, and `silent_recovery_gave_up` events record what was expected vs what happened for the next bundle.
+
+### Startup and sync polish
+* **Liked Songs full pagination no longer runs on every process start** (`YtLikedSongsSync`): the last remote pull time is persisted (`onyx_yt_liked_last_pull_v1`), so a 3,500-song Liked Music playlist (35 `/browse` pages) is only fetched on first launch, an account change, pending likes, or when visible after the cooldown.
+* **1.6.22 startup fixes retained**: bounded playlist videoId backfill, downloads scan skipping known files, serialized Hub address probes, and automatic diagnostics upload to Onyx Hub 0.2.7.
+
 ## [1.6.22] - 2026-12-15
 
 ### Stops the startup network/disk storm (verified on-device)

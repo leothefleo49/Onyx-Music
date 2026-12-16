@@ -343,6 +343,10 @@ internal fun MusicPlayer.takeOverPlayback(
     startPositionMs: Long = 0L,
     forceRestart: Boolean = false,
 ) {
+        // A manual/external takeover (including a resume that had to re-resolve
+        // its expired stream) gets a fresh grace window so a transient ENDED
+        // during the Bluetooth wake-up cannot skip the song.
+        if (forceRestart) armResumeGrace(expectedMediaId, startPositionMs.coerceAtLeast(0L))
         val alreadyAudible = player.currentMediaItemIndex == index &&
             player.currentMediaItem?.mediaId == expectedMediaId &&
             (player.isPlaying || player.currentPosition > 1_500L)

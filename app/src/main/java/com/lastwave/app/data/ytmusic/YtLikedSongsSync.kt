@@ -142,12 +142,18 @@ class YtLikedSongsSync @Inject constructor(
     @Volatile private var started = false
     private val lastRemotePullAtMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val forceNextRemotePull = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lastPulledAccountKey = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
     @Synchronized
     fun start() {
         if (started) return
         started = true
         applicationScope.launch(Dispatchers.IO) {
+            // Restore the remote-pull timestamp before serving requests: every
+            // cold process start used to reset it to 0 and paginate the entire
+            // Liked Music playlist (35 /browse pages for 3,500 songs) even when
+            // it had just synced seconds earlier.
+            loadLastRemotePull()
             for (ignored in requests) {
                 delay(250)
                 try {
@@ -160,10 +166,26 @@ class YtLikedSongsSync @Inject constructor(
             }
         }
         applicationScope.launch {
-            auth.connection.map { it.likeAccountKey() }.distinctUntilChanged().collect {
-                lastRemotePullAtMs.set(0L)
-                forceNextRemotePull.set(true)
-                requestSync()
+            var seenKey: String? = null
+            var firstEmission = true
+            auth.connection.map { it.likeAccountKey() }.distinctUntilChanged().collect { key ->
+                if (firstEmission) {
+                    firstEmission = false
+                    seenKey = key
+                    // Cold start: only force a full pull when this is a different
+                    // account than the one the persisted timestamp belongs to.
+                    if (key != null && key != lastPulledAccountKey.get()) {
+                        lastRemotePullAtMs.set(0L)
+                        forceNextRemotePull.set(true)
+                        requestSync()
+                    }
+                } else if (key != seenKey) {
+                    seenKey = key
+                    lastRemotePullAtMs.set(0L)
+                    lastPulledAccountKey.set(null)
+                    forceNextRemotePull.set(true)
+                    requestSync()
+                }
             }
         }
         applicationScope.launch { playlists.changes.collect { requestSync() } }
@@ -382,11 +404,13 @@ class YtLikedSongsSync @Inject constructor(
             val lastPull = lastRemotePullAtMs.get()
             val shouldPullRemote = !respectRemoteCooldown ||
                 (submitted.isNotEmpty() && !hasMoreReady && (lastPull == 0L || nowMs - lastPull >= SUBMITTED_PULL_COOLDOWN_MS)) ||
-                lastPull == 0L ||
+                (lastPull == 0L && AppVisibility.isVisible) ||
                 forceNextRemotePull.getAndSet(false) ||
                 (AppVisibility.isVisible && nowMs - lastPull >= REMOTE_PULL_COOLDOWN_MS)
             if (!shouldPullRemote) return@sync
             lastRemotePullAtMs.set(nowMs)
+            lastPulledAccountKey.set(account)
+            persistLastRemotePull(account, nowMs)
             val result = innerTube.fetchPlaylist("LM") ?: return@sync
             if (auth.connection.value != connection) return@sync
             val remote = result.tracks.map { song ->
@@ -466,6 +490,24 @@ class YtLikedSongsSync @Inject constructor(
         dataStore.edit { it[JOURNAL_KEY] = json.encodeToString(journal) }
     }
 
+    private suspend fun loadLastRemotePull() {
+        runCatching {
+            val raw = dataStore.data.recoverPreferences("YtLikedSongsSync").first()[LAST_PULL_KEY] ?: return
+            val key = raw.substringBeforeLast('|', "")
+            val ts = raw.substringAfterLast('|', "").toLongOrNull() ?: return
+            if (key.isNotBlank() && ts > 0L) {
+                lastPulledAccountKey.set(key)
+                lastRemotePullAtMs.set(ts)
+            }
+        }
+    }
+
+    private suspend fun persistLastRemotePull(account: String, atMs: Long) {
+        runCatching {
+            dataStore.edit { it[LAST_PULL_KEY] = "$account|$atMs" }
+        }
+    }
+
     private fun isRetryDue(change: PendingYouTubeLike, nowMs: Long): Boolean {
         if (change.attempts <= 0 || change.lastAttemptAtMs <= 0L) return true
         val backoffMs = when (change.attempts) {
@@ -479,6 +521,8 @@ class YtLikedSongsSync @Inject constructor(
 
     private companion object {
         val JOURNAL_KEY = stringPreferencesKey("yt_liked_songs_journal_v1")
+        // "onyx_" prefix keeps this device-local timestamp out of Hub settings sync.
+        val LAST_PULL_KEY = stringPreferencesKey("onyx_yt_liked_last_pull_v1")
         // Fetching Liked Music pages through the whole account every 15-30s was
         // a continuous browse storm (38,000+ /browse calls in one day) and
         // competed with playback. Likes are still written immediately; remote

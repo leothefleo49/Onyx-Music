@@ -236,6 +236,8 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     private var headsetHookClickJob: Job? = null
     private var headsetHookClickCount: Int = 0
     @Volatile internal var lastExternalSkipAtMs = 0L
+    /** AVRCP/car units sometimes deliver the same Play/Pause key twice for one press. */
+    private var lastPlayPauseKeyAtMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -303,6 +305,14 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                             runCatching { musicPlayer.restoreSessionIfNeeded() }
                         }
                         runCatching { this@apply.isActive = true }
+                        val before = musicPlayer.state.value
+                        com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                            action = "external_play",
+                            detail = "track='${before.current?.title.orEmpty().take(40)}' pos=${before.positionMs}ms " +
+                                "statePlaying=${before.isPlaying} buffering=${before.isBuffering} " +
+                                "error=${before.error != null} pendingRequest=${musicPlayer.hasPendingPlayRequest()}",
+                            result = "requested",
+                        )
                         musicPlayer.resume(fromExternalController = true)
                         // Immediately reflect truthful state (BUFFERING/PLAYING/PAUSED) and verify
                         // shortly after so Tesla never runs an optimistic fake progress bar.
@@ -380,8 +390,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                                                     headsetHookClickCount = 0
                                                     when (clicks) {
                                                         1 -> {
-                                                            val st = musicPlayer.state.value
-                                                            if (st.isPlaying) onPause() else onPlay()
+                                                            if (musicPlayer.isEffectivelyPlaying()) onPause() else onPlay()
                                                         }
                                                         2 -> onSkipToNext()
                                                         else -> if (clicks >= 3) onSkipToPrevious()
@@ -390,8 +399,22 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                                             }
                                         }
                                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                            // One physical/AVRCP press can arrive twice; toggling
+                                            // twice looked like the button did nothing. Also decide
+                                            // using the engine's actual state: a stale
+                                            // state.isPlaying=true turned "Play" into "Pause".
+                                            val now = SystemClock.elapsedRealtime()
+                                            if (now - lastPlayPauseKeyAtMs < 180L) return true
+                                            lastPlayPauseKeyAtMs = now
                                             val st = musicPlayer.state.value
-                                            if (st.isPlaying) onPause() else onPlay()
+                                            val treatAsPlaying = musicPlayer.isEffectivelyPlaying()
+                                            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                                                action = "external_toggle",
+                                                detail = "enginePlaying=$treatAsPlaying statePlaying=${st.isPlaying} " +
+                                                    "buffering=${st.isBuffering} error=${st.error != null}",
+                                                result = if (treatAsPlaying) "pause" else "play",
+                                            )
+                                            if (treatAsPlaying) onPause() else onPlay()
                                         }
                                         KeyEvent.KEYCODE_MEDIA_PLAY -> onPlay()
                                         KeyEvent.KEYCODE_MEDIA_PAUSE -> onPause()
@@ -605,12 +628,18 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         avrcpVerifyJob?.cancel()
         avrcpVerifyJob = scope.launch {
             repeat(2) { attempt ->
-                // Allow 1.1s before the first check so Bluetooth A2DP / LE Audio sinks waking
-                // from sniff mode finish AVDTP START without being interrupted mid-handshake.
-                delay(if (attempt == 0) 1_100L else 2_000L)
+                // Allow A2DP / LE Audio sinks waking from sniff mode to finish their
+                // handshake before deciding a Play did not take. 1.1s was shorter than
+                // many car head-unit wake-ups, so the "retry" interrupted good starts.
+                delay(if (attempt == 0) 1_800L else 2_500L)
                 val st = musicPlayer.state.value
                 val actuallyPlaying = musicPlayer.isAudioActuallyPlayingForSession(st)
-                if (attempt == 0 && st.isPlaying && !st.isBuffering && !actuallyPlaying) {
+                if (attempt == 0 &&
+                    !st.isBuffering &&
+                    !musicPlayer.hasPendingPlayRequest() &&
+                    st.isPlaying &&
+                    !actuallyPlaying
+                ) {
                     android.util.Log.w("MusicPlaybackService", "External Play did not reach live audio rendering (attempt 1) - retrying resume & syncing AVRCP")
                     musicPlayer.resume(fromExternalController = true)
                 }
@@ -909,6 +938,31 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
 
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android gives startForegroundService() (e.g. a cold-start Play from a
+        // Tesla/Bluetooth media button) only ~5 s to see startForeground().
+        // Hilt + session + artwork setup can exceed that on a slow cold start
+        // (ForegroundServiceDidNotStartInTimeException). Claim the slot with a
+        // minimal notification immediately; promoteForPlayback() upgrades it to
+        // the rich notification right after.
+        if (intent != null) {
+            val fastClaimed = runCatching {
+                val snapshot = musicPlayer.state.value
+                val quick = minimalPlaybackNotification(
+                    title = snapshot.current?.title ?: "Onyx Music",
+                    text = snapshot.current?.artist ?: "Starting playback…",
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        quick,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, quick)
+                }
+            }.isSuccess
+            if (fastClaimed) foregroundClaimed = true
+        }
         // Promote to foreground only when playback is actually active. A
         // pause/stop/no-op command must not force a media-playback FGS; when an
         // action such as PLAY starts playback the state collector promotes the
