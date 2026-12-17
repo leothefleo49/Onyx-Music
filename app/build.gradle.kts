@@ -248,8 +248,8 @@ android {
         buildConfigField("int", "SHELL_VERSION", "2")
         minSdk = (project.findProperty("minSdk") as? String)?.toIntOrNull() ?: 29
         targetSdk = 35
-        versionCode = 79
-        versionName = "1.6.30"
+        versionCode = 80
+        versionName = "1.6.31"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         (project.findProperty("targetAbis") as? String)?.let { prop ->

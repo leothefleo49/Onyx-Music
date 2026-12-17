@@ -898,6 +898,13 @@ class MusicPlayer @Inject constructor(
     val signalPath: StateFlow<SignalPathReport> = _signalPath.asStateFlow()
     val usbDacState: StateFlow<UsbDacMonitor.State> = usbDacMonitor.state
     internal val resolvingMediaIds = ConcurrentHashMap<String, Long>()
+    // Loader placeholder resolution circuit breaker: a dead/unmatchable track used
+    // to be re-resolved by Media3 for minutes (117 loader attempts / 11 min in
+    // device logs). Remember failures, back off, and skip/hold after one terminal or
+    // two transient failures instead of hammering the network forever.
+    private val placeholderResolveAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val placeholderResolveCooldownUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val placeholderUnplayableReported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal val preparedStreams = ConcurrentHashMap<String, ResolvedStream>()
 
     /**
@@ -1717,8 +1724,13 @@ class MusicPlayer @Inject constructor(
             }
 
             val confirmedUnplayable = isExplicitlyUnplayableFailure(error)
+            // A track already proven unplayable before any audible playback must not
+            // burn MAX_PLAYBACK_RETRIES more resolve attempts; route it straight to
+            // the unavailable/skip path.
+            val skipDeadImmediately = confirmedUnplayable && !playedAudibly
 
             if (currentTrack != null &&
+                !skipDeadImmediately &&
                 errorRetryCount < MAX_PLAYBACK_RETRIES &&
                 (failedLocalStream || failedLosslessStream || confirmedUnplayable || isRetryablePlaybackFailure(error))
             ) {
@@ -1980,6 +1992,7 @@ class MusicPlayer @Inject constructor(
         val resolving = ResolvingDataSource.Factory(playbackDataSourceFactory) { dataSpec ->
             try {
             val placeholder = dataSpec.uri.takeIf { it.scheme == "lastwave" }
+            var lastPlaceholderFailure: Throwable? = null
             val resolvedPlaceholder = placeholder?.let { uri ->
                 val videoId = uri.lastPathSegment.takeIf { uri.host == "youtube" }
                 val title = uri.getQueryParameter("title").orEmpty()
@@ -2010,6 +2023,13 @@ class MusicPlayer @Inject constructor(
                 } ?: throw java.io.IOException("Refusing title-only placeholder resolve")
                 // Media3 can open the next item before its transition callback.
                 // Resolve queue placeholders on its loader thread as well.
+                val placeholderKey = track.mediaIdKey() + "|" + track.title + "|" + track.artist
+                val cooldownUntil = placeholderResolveCooldownUntilMs[placeholderKey] ?: 0L
+                if (SystemClock.elapsedRealtime() < cooldownUntil) {
+                    throw java.io.IOException(
+                        "No playable match found for ${track.title} by ${track.artist} (resolution cooldown)",
+                    )
+                }
                 val bypassLossless = track.mediaIdKey() in losslessBypassMediaIds
                 // An already-prepared stream for this track skips the blocking
                 // re-resolve entirely (worst-case loader stall was 30-90s).
@@ -2040,6 +2060,9 @@ class MusicPlayer @Inject constructor(
                                     claimPlayback = track.mediaIdKey() == _state.value.current?.mediaIdKey(),
                                 )
                             }?.also { resolved ->
+                                placeholderResolveAttempts.remove(placeholderKey)
+                                placeholderResolveCooldownUntilMs.remove(placeholderKey)
+                                placeholderUnplayableReported.remove(placeholderKey)
                                 logStreamEvent("loader-prepared", resolved, retry = 0)
                                 android.util.Log.i("MusicPlayer", "[MEDIA3] loader resolved '${track.title}' key=${resolved.cacheKey} codec=${resolved.audioCodec}")
                                 applicationScope.launch(Dispatchers.Main.immediate) {
@@ -2075,13 +2098,54 @@ class MusicPlayer @Inject constructor(
                         }
                     }.getOrElse { failure ->
                         losslessBypassMediaIds += track.mediaIdKey()
-                        logResolutionFailure(track, "loader-resolve", 0, failure)
+                        lastPlaceholderFailure = failure
+                        val attempts = placeholderResolveAttempts.merge(placeholderKey, 1, Int::plus) ?: 1
+                        val explicit = isExplicitlyUnplayableFailure(failure)
+                        // One log entry is enough; the old code logged 117 identical
+                        // failures into the flight recorder over 11 minutes.
+                        if (attempts == 1 || attempts == 3 || attempts % 10 == 0) {
+                            logResolutionFailure(track, "loader-resolve", attempts, failure)
+                        }
+                        val maxAttempts = if (explicit) 1 else 2
+                        if (attempts >= maxAttempts) {
+                            placeholderResolveCooldownUntilMs[placeholderKey] =
+                                SystemClock.elapsedRealtime() + 5 * 60_000L
+                            if (placeholderUnplayableReported.size > 200) placeholderUnplayableReported.clear()
+                            if (placeholderUnplayableReported.add(placeholderKey)) {
+                                com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                                    action = "placeholder_unplayable",
+                                    detail = "track='${track.title.take(40)}' attempts=$attempts explicit=$explicit " +
+                                        "error=${(failure.message ?: failure.javaClass.simpleName).take(100)}",
+                                    result = "skipping_or_holding",
+                                )
+                                onMain {
+                                    val snapshot = _state.value
+                                    val currentKey = snapshot.current?.mediaIdKey()
+                                    val activeMediaId = player.currentMediaItem?.mediaId
+                                    if (currentKey == track.mediaIdKey() || activeMediaId == track.mediaIdKey()) {
+                                        val failedIndex = player.currentMediaItemIndex
+                                            .takeIf { it in 0 until player.mediaItemCount } ?: snapshot.currentIndex
+                                        scheduleUnavailableMediaSkip(
+                                            failedIndex = failedIndex,
+                                            failedMediaId = activeMediaId ?: track.mediaIdKey(),
+                                            expectedGeneration = playRequestGeneration.get(),
+                                            failure = failure,
+                                            allowAutoSkip = true,
+                                            exhausted = true,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         null
                     }
                 }
             }
             if (placeholder != null && resolvedPlaceholder == null) {
-                throw java.io.IOException("Unable to resolve stream for ${placeholder.getQueryParameter("title") ?: placeholder}")
+                throw java.io.IOException(
+                    "Unable to resolve stream for ${placeholder.getQueryParameter("title") ?: placeholder}",
+                    lastPlaceholderFailure,
+                )
             }
             val stream = resolvedPlaceholder ?: dataSpec.key?.let(preparedStreams::get)
                 ?: preparedStreams.values.firstOrNull { it.url == dataSpec.uri.toString() }

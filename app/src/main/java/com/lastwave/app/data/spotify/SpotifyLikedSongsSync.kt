@@ -33,6 +33,35 @@ private const val TAG = "SpotifyLiveSync"
 private const val PREFS_NAME = "onyx_spotify_liked_sync_v1"
 private const val KEY_ENTRIES = "liked_entries_json"
 private const val KEY_LAST_SYNC = "last_sync_ms"
+private const val KEY_TOTAL_COUNT = "liked_total_count"
+private const val KEY_LAST_FULL_FETCH = "last_full_fetch_ms"
+private const val FULL_LIKES_MIN_INTERVAL_MS = 10L * 60_000L
+
+/**
+ * Decides whether a non-forced foreground resume must re-paginate every Spotify
+ * Liked Song. Comparing the API totalCount directly with cachedEntries.size
+ * re-fetched all 76 pages on every resume whenever the parser dropped an
+ * unavailable/local item; use the stored API total instead and throttle.
+ */
+internal fun shouldFullRefreshLikedSongs(
+    force: Boolean,
+    cachedCount: Int,
+    cachedTopId: String?,
+    cachedTotalCount: Int,
+    headTotalCount: Int?,
+    headTopId: String?,
+    cacheAgeMs: Long,
+    lastFullFetchAtMs: Long,
+    nowMs: Long,
+    minIntervalMs: Long = FULL_LIKES_MIN_INTERVAL_MS,
+): Boolean {
+    if (force || cachedCount == 0) return true
+    if (nowMs - lastFullFetchAtMs < minIntervalMs) return false
+    if (headTotalCount == null) return cacheAgeMs >= STALE_LIKES_FALLBACK_MS
+    val topChanged = headTopId != null && cachedTopId != null && headTopId != cachedTopId
+    val totalChanged = cachedTotalCount > 0 && headTotalCount != cachedTotalCount
+    return topChanged || totalChanged
+}
 // Spotify's REST API 429s quickly when a large library is re-paginated.
 // Writes still happen immediately; background reconciliation is gentler.
 private const val FOREGROUND_POLL_MS = 300_000L
@@ -101,6 +130,8 @@ class SpotifyLikedSongsSync @Inject constructor(
 
     private val entriesLock = Any()
     private var cachedEntries: MutableList<CachedSpotifyLike> = mutableListOf()
+    @Volatile private var cachedTotalCount: Int = 0
+    @Volatile private var lastFullLikesFetchAtMs: Long = 0L
     private var spotifyIdByNormKey: MutableMap<String, String> = mutableMapOf()
     /** Per-entry marker lists cached by title/artist/id so rebuildMarkers only
      *  computes the one entry that changed instead of re-normalising hundreds. */
@@ -242,30 +273,48 @@ class SpotifyLikedSongsSync @Inject constructor(
                 if (force) spotifyPlaylistImporter.invalidateCache()
 
                 // 1. Sync Spotify Liked Songs -> heart markers & unified Liked Songs tracks
+                val nowForCheck = System.currentTimeMillis()
                 val (cachedCount, cachedTopId) = synchronized(entriesLock) {
                     cachedEntries.size to cachedEntries.firstOrNull()?.spotifyId
                 }
-                val cacheAgeMs = System.currentTimeMillis() - _lastSyncedAtMs.value
-                val inPartialBackoff = !force && System.currentTimeMillis() < partialLikesBackoffUntilMs
+                val cacheAgeMs = nowForCheck - _lastSyncedAtMs.value
+                val inPartialBackoff = !force && nowForCheck < partialLikesBackoffUntilMs
                 val needsFullLikesFetch = if (inPartialBackoff) {
                     false
                 } else if (force || cachedCount == 0) {
                     true
                 } else {
                     val head = runCatching { spotifyPlaylistImporter.fetchLikedSongsHeadSnapshot() }.getOrNull()
-                    if (head == null) {
-                        // Never permanently freeze likes sync if head check fails transiently;
-                        // retry full sync via Web API fallback once cache is stale.
-                        cacheAgeMs >= STALE_LIKES_FALLBACK_MS
-                    } else {
-                        head.totalCount != cachedCount ||
-                            (head.topTrackId != null && head.topTrackId != cachedTopId)
-                    }
+                    shouldFullRefreshLikedSongs(
+                        force = false,
+                        cachedCount = cachedCount,
+                        cachedTopId = cachedTopId,
+                        cachedTotalCount = cachedTotalCount,
+                        headTotalCount = head?.totalCount,
+                        headTopId = head?.topTrackId,
+                        cacheAgeMs = cacheAgeMs,
+                        lastFullFetchAtMs = lastFullLikesFetchAtMs,
+                        nowMs = nowForCheck,
+                    )
                 }
+                if (needsFullLikesFetch) lastFullLikesFetchAtMs = nowForCheck
 
                 if (needsFullLikesFetch && !spotifyPlaylistImporter.isRateLimited()) {
-                    runCatching { spotifyPlaylistImporter.fetchLikedSongsWithStatus(forceRefresh = true) }
+                    runCatching {
+                        spotifyPlaylistImporter.fetchLikedSongsWithStatus(
+                            forceRefresh = true,
+                            cancelWhenBackgrounded = true,
+                        )
+                    }
                         .onSuccess { fetchResult ->
+                            if (fetchResult.abortedByBackground) {
+                                // Leaving Onyx mid-pagination is not a partial/rate-limit
+                                // failure: keep the existing cache untouched and let the next
+                                // foreground resume start cleanly without backoff.
+                                lastFullLikesFetchAtMs = 0L
+                                Log.i(TAG, "Spotify Liked Songs live sync paused while backgrounded")
+                                return@onSuccess
+                            }
                             val entries = fetchResult.entries
                             if (entries.isNotEmpty()) {
                                 val prevSize = _likedCount.value
@@ -285,6 +334,7 @@ class SpotifyLikedSongsSync @Inject constructor(
                                     if (fetchResult.isComplete) {
                                         partialLikesBackoffUntilMs = 0L
                                         cachedEntries = incoming.toMutableList()
+                                        if (fetchResult.totalCount > 0) cachedTotalCount = fetchResult.totalCount
                                     } else {
                                         // Partial fetch (e.g. HTTP 429 mid-pagination) must NEVER
                                         // wipe older cached Spotify likes — merge additively instead
@@ -308,6 +358,7 @@ class SpotifyLikedSongsSync @Inject constructor(
                                 Log.i(TAG, "Live-synced ${entries.size} Spotify Liked Songs (complete=${fetchResult.isComplete})")
                             } else if (fetchResult.isComplete && cachedCount > 0) {
                                 synchronized(entriesLock) { cachedEntries.clear() }
+                                if (fetchResult.totalCount > 0) cachedTotalCount = fetchResult.totalCount
                                 rebuildMarkersAndPersist()
                                 FeedPlaylistDetailViewModel.invalidateCache("sp_liked")
                             }
@@ -323,7 +374,7 @@ class SpotifyLikedSongsSync @Inject constructor(
                 // 40 counts via separate Pathfinder reads on every foreground resume flooded the
                 // network and stalled startup. Counts come from the 1-2 call Web API enrichment
                 // when available, or are hydrated lazily (persisted in-memory) from Library.
-                if (!spotifyPlaylistImporter.isRateLimited()) {
+                if (AppVisibility.isForeground && !spotifyPlaylistImporter.isRateLimited()) {
                     runCatching {
                         spotifyPlaylistImporter.fetchUserPlaylists(
                             forceRefresh = true,
@@ -354,9 +405,11 @@ class SpotifyLikedSongsSync @Inject constructor(
                         }
                 }
 
-                val now = System.currentTimeMillis()
-                _lastSyncedAtMs.value = now
-                prefs.edit().putLong(KEY_LAST_SYNC, now).apply()
+                if (AppVisibility.isForeground) {
+                    val now = System.currentTimeMillis()
+                    _lastSyncedAtMs.value = now
+                    prefs.edit().putLong(KEY_LAST_SYNC, now).apply()
+                }
             } finally {
                 _isSyncing.value = false
             }
@@ -468,6 +521,8 @@ class SpotifyLikedSongsSync @Inject constructor(
         runCatching {
             val raw = prefs.getString(KEY_ENTRIES, null).orEmpty()
             _lastSyncedAtMs.value = prefs.getLong(KEY_LAST_SYNC, 0L)
+            cachedTotalCount = prefs.getInt(KEY_TOTAL_COUNT, 0)
+            lastFullLikesFetchAtMs = prefs.getLong(KEY_LAST_FULL_FETCH, 0L)
             if (raw.isNotBlank()) {
                 val decoded = json.decodeFromString<List<CachedSpotifyLike>>(raw)
                 synchronized(entriesLock) {
@@ -482,7 +537,11 @@ class SpotifyLikedSongsSync @Inject constructor(
         rebuildMarkers()
         runCatching {
             val snapshot = synchronized(entriesLock) { cachedEntries.toList() }
-            prefs.edit().putString(KEY_ENTRIES, json.encodeToString(snapshot)).apply()
+            prefs.edit()
+                .putString(KEY_ENTRIES, json.encodeToString(snapshot))
+                .putInt(KEY_TOTAL_COUNT, cachedTotalCount)
+                .putLong(KEY_LAST_FULL_FETCH, lastFullLikesFetchAtMs)
+                .apply()
         }
     }
 
@@ -530,6 +589,8 @@ class SpotifyLikedSongsSync @Inject constructor(
         _likedCount.value = 0
         _livePlaylists.value = emptyList()
         _lastSyncedAtMs.value = 0L
+        cachedTotalCount = 0
+        lastFullLikesFetchAtMs = 0L
         prefs.edit().clear().apply()
     }
 }

@@ -1012,12 +1012,17 @@ class SpotifyPlaylistImporter @Inject constructor(
     data class SpotifyLikedFetchResult(
         val entries: List<SpotifyLikedTrackEntry>,
         val isComplete: Boolean,
+        val totalCount: Int = 0,
+        val abortedByBackground: Boolean = false,
     )
 
     suspend fun fetchLikedSongsWithIds(forceRefresh: Boolean = false): List<SpotifyLikedTrackEntry> =
         fetchLikedSongsWithStatus(forceRefresh).entries
 
-    suspend fun fetchLikedSongsWithStatus(forceRefresh: Boolean = false): SpotifyLikedFetchResult = withContext(Dispatchers.IO) {
+    suspend fun fetchLikedSongsWithStatus(
+        forceRefresh: Boolean = false,
+        cancelWhenBackgrounded: Boolean = false,
+    ): SpotifyLikedFetchResult = withContext(Dispatchers.IO) {
         val token = spotifyAuthRepository.getPersonalToken()
             ?: throw IllegalStateException("Spotify account is not connected.")
         val clientToken = spotifyAuthRepository.getClientToken()
@@ -1027,8 +1032,15 @@ class SpotifyPlaylistImporter @Inject constructor(
         var totalCount = Int.MAX_VALUE
         var pages = 0
         var pathfinderComplete = false
+        var abortedForBackground = false
 
         while (offset < totalCount && pages < MAX_LIKED_PAGES) {
+            // Interactive resume sync must stop dead when the user leaves Onyx;
+            // fetchLibraryTracks is exempt from the background metadata gate.
+            if (cancelWhenBackgrounded && !com.lastwave.app.util.AppVisibility.isForeground) {
+                abortedForBackground = true
+                break
+            }
             pages++
             val variables = """{"offset":$offset,"limit":50}"""
             val body = pathfinderGet("fetchLibraryTracks", variables, HASH_FETCH_LIBRARY_TRACKS, token, clientToken)
@@ -1097,15 +1109,23 @@ class SpotifyPlaylistImporter @Inject constructor(
             if (pages % 5 == 0) kotlinx.coroutines.delay(50L)
         }
 
+        val resolvedTotal = if (totalCount == Int.MAX_VALUE) 0 else totalCount
         if (entries.isNotEmpty() && pathfinderComplete) {
-            return@withContext SpotifyLikedFetchResult(entries, isComplete = true)
+            return@withContext SpotifyLikedFetchResult(entries, isComplete = true, totalCount = resolvedTotal)
         }
         // Fallback to standard Spotify Web API /v1/me/tracks if Pathfinder hash rotated or truncated
-        val webResult = if (!isRateLimited() && !isWebApiRateLimited()) fetchLikedSongsViaWebApiWithStatus(token) else null
+        val webResult = if (!abortedForBackground && !isRateLimited() && !isWebApiRateLimited()) {
+            fetchLikedSongsViaWebApiWithStatus(token, cancelWhenBackgrounded = cancelWhenBackgrounded)
+        } else null
         if (webResult != null && (webResult.isComplete || webResult.entries.size > entries.size)) {
             return@withContext webResult
         }
-        SpotifyLikedFetchResult(entries, isComplete = pathfinderComplete)
+        SpotifyLikedFetchResult(
+            entries = entries,
+            isComplete = pathfinderComplete,
+            totalCount = resolvedTotal,
+            abortedByBackground = abortedForBackground,
+        )
     }
 
     /** Two-way Spotify heart sync (save/remove track in Spotify Liked Songs via Web API). */
@@ -1299,13 +1319,22 @@ class SpotifyPlaylistImporter @Inject constructor(
         )
     }
 
-    private fun fetchLikedSongsViaWebApiWithStatus(token: String): SpotifyLikedFetchResult {
+    private fun fetchLikedSongsViaWebApiWithStatus(
+        token: String,
+        cancelWhenBackgrounded: Boolean = false,
+    ): SpotifyLikedFetchResult {
         if (isWebApiRateLimited()) return SpotifyLikedFetchResult(emptyList(), isComplete = false)
         val entries = mutableListOf<SpotifyLikedTrackEntry>()
         var nextUrl: String? = "https://api.spotify.com/v1/me/tracks?limit=50"
         var pages = 0
         var complete = false
+        var totalCount = 0
+        var abortedForBackground = false
         while (!nextUrl.isNullOrBlank() && pages < MAX_LIKED_PAGES) {
+            if (cancelWhenBackgrounded && !com.lastwave.app.util.AppVisibility.isForeground) {
+                abortedForBackground = true
+                break
+            }
             pages++
             val req = Request.Builder()
                 .url(nextUrl)
@@ -1324,6 +1353,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 }
             }.getOrNull() ?: break
             val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: break
+            root["total"]?.jsonPrimitive?.intOrNull?.let { totalCount = it }
             val items = root["items"]?.jsonArray.orEmpty()
             for (el in items) {
                 val itemObj = el as? JsonObject ?: continue
@@ -1359,7 +1389,12 @@ class SpotifyPlaylistImporter @Inject constructor(
                 break
             }
         }
-        return SpotifyLikedFetchResult(entries, isComplete = complete)
+        return SpotifyLikedFetchResult(
+            entries = entries,
+            isComplete = complete,
+            totalCount = totalCount,
+            abortedByBackground = abortedForBackground,
+        )
     }
 
     internal fun parseIsoTimestampMillis(iso: String?): Long? {
