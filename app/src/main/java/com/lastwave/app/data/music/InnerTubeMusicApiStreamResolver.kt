@@ -817,10 +817,17 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
         val streaming = root.obj("streamingData")
         val videoDetails = root.obj("videoDetails")
         val resolvedVideoTitle = videoDetails?.string("title")?.trim()?.takeIf { it.isNotBlank() }
-        val resolvedVideoAuthor = videoDetails?.string("author")
-            ?.replace(Regex("(?i)\\s*-\\s*topic$"), "")
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
+        val rawVideoAuthor = videoDetails?.string("author")
+        val videoDescription = videoDetails?.string("shortDescription")
+            ?: root.obj("microformat")?.obj("playerMicroformatRenderer")?.string("description")
+        // Topic uploads often report the distributor as author ("Release - Topic").
+        // Prefer real credits from the description so stored-id verification
+        // accepts the exact video instead of rejecting it as "poisoned".
+        val resolvedVideoAuthor = TextMatch.resolveYoutubeArtist(
+            rawAuthor = rawVideoAuthor,
+            videoTitle = resolvedVideoTitle,
+            description = videoDescription,
+        )?.takeIf { it.isNotBlank() }
         val resolvedVideoLengthMs = videoDetails?.string("lengthSeconds")
             ?.toLongOrNull()
             ?.takeIf { it > 0L }

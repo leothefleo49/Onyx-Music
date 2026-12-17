@@ -56,6 +56,12 @@ internal data class BeatMatchMemorySnapshot(
     val previews: Map<String, String> = emptyMap(),
     /** videoId -> catalog-metadata verdict (still describes the wanted track). */
     val identity: Map<String, Boolean> = emptyMap(),
+    /**
+     * Schema version of the rejection/identity verdicts. Bump when matching
+     * logic fixes a class of false negatives so stale rejections are discarded.
+     * v2: Topic-channel artist credits fix (Release - Topic).
+     */
+    val verdictVersion: Int = 0,
 )
 
 internal object BeatMatchVerifier {
@@ -111,6 +117,7 @@ internal object BeatMatchVerifier {
     }
     @Volatile private var memoryWriter: ((String) -> Unit)? = null
     @Volatile private var lastPersistedMemory: String? = null
+    private const val VERDICT_VERSION = 2
 
     /**
      * Wires persistence (MusicPlayer points this at the playback SharedPreferences).
@@ -132,18 +139,23 @@ internal object BeatMatchVerifier {
         val snapshot = runCatching {
             memoryJson.decodeFromString(BeatMatchMemorySnapshot.serializer(), json)
         }.getOrNull() ?: return
+        val staleRejections = snapshot.verdictVersion < VERDICT_VERSION
         confirmedVideoIdByKey.clear()
         confirmedVideoIdByKey.putAll(snapshot.confirmed)
         rejectedVideoIdsByKey.clear()
-        snapshot.rejected.forEach { (key, ids) ->
-            rejectedVideoIdsByKey[key] =
-                Collections.synchronizedSet(linkedSetOf<String>().apply { addAll(ids) })
+        storedIdIdentityByKey.clear()
+        if (!staleRejections) {
+            snapshot.rejected.forEach { (key, ids) ->
+                rejectedVideoIdsByKey[key] =
+                    Collections.synchronizedSet(linkedSetOf<String>().apply { addAll(ids) })
+            }
+            storedIdIdentityByKey.putAll(snapshot.identity)
         }
         previewUrlByTrackKey.clear()
         previewUrlByTrackKey.putAll(snapshot.previews)
-        storedIdIdentityByKey.clear()
-        storedIdIdentityByKey.putAll(snapshot.identity)
-        lastPersistedMemory = json
+        // Stale verdicts stay dropped; the next real verdict writes a v2
+        // snapshot so the poisoned ids can never come back after a restart.
+        lastPersistedMemory = if (staleRejections) null else json
     }
 
     /** Serializes the current trust memory for persistence. */
@@ -156,6 +168,7 @@ internal object BeatMatchVerifier {
             },
             previews = previewUrlByTrackKey.toMap(),
             identity = storedIdIdentityByKey.toMap(),
+            verdictVersion = VERDICT_VERSION,
         ),
     )
 

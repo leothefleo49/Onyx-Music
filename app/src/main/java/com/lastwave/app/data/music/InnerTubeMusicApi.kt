@@ -2741,14 +2741,18 @@ class InnerTubeMusicApi @Inject constructor(
         fun extractTrackFromPlayerRoot(root: JsonObject): YouTubeMusicTrack? {
             val videoDetails = root.obj("videoDetails") ?: return null
             var title = videoDetails.string("title")?.trim()
-            var artist = videoDetails.string("author")?.trim()
+            val rawAuthor = videoDetails.string("author")?.trim()
+            val description = videoDetails.string("shortDescription")
+                ?: root.obj("microformat")?.obj("playerMicroformatRenderer")?.string("description")
             val durationSec = videoDetails.string("lengthSeconds")?.toIntOrNull()?.takeIf { it > 0 }
             val thumbs = videoDetails.obj("thumbnail")?.array("thumbnails")
             val artworkUrl = thumbs?.lastOrNull()?.let { (it as? JsonObject)?.string("url") }?.highResolutionArtwork()
-            if (title.isNullOrBlank() || artist.isNullOrBlank()) return null
-            if (artist.endsWith(" - Topic", ignoreCase = true)) {
-                artist = artist.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
-            }
+            if (title.isNullOrBlank() || rawAuthor.isNullOrBlank()) return null
+            // Topic uploads often expose a distributor name ("Release - Topic")
+            // as author; take the real artist credits from the description, or
+            // return null so the next player client can answer instead of
+            // poisoning the correct videoId with a bogus artist.
+            var artist = TextMatch.resolveYoutubeArtist(rawAuthor, title, description) ?: return null
             if (title.contains(" - ")) {
                 val parts = title.split(" - ", limit = 2)
                 val prefix = parts[0].trim()
@@ -2847,20 +2851,20 @@ class InnerTubeMusicApi @Inject constructor(
             if (jsonStr.isNotBlank()) {
                 val obj = json.parseToJsonElement(jsonStr).jsonObject
                 val rawTitle = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-                val author = obj["author_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    .replace(Regex("(?i)\\s*-\\s*topic$"), "")
-                    .trim()
                 val thumbnail = obj["thumbnail_url"]?.jsonPrimitive?.contentOrNull ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
+                val rawAuthor = obj["author_name"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                val resolvedArtist = TextMatch.resolveYoutubeArtist(rawAuthor, rawTitle, null)
+                    ?: return@withContext null
                 var finalTitle = rawTitle
-                var finalArtist = author.ifBlank { "YouTube Music" }
+                var finalArtist = resolvedArtist
                 if (rawTitle.contains(" - ")) {
                     val split = rawTitle.split(" - ", limit = 2)
                     val prefix = split[0].trim()
                     val suffix = split[1].trim()
-                    val authorMatchesPrefix = author.isBlank() ||
-                        TextMatch.isGenericOrLabelArtist(author) ||
-                        TextMatch.normalize(author) == TextMatch.normalize(prefix)
+                    val authorMatchesPrefix = resolvedArtist.isBlank() ||
+                        TextMatch.isGenericOrLabelArtist(resolvedArtist) ||
+                        TextMatch.normalize(resolvedArtist) == TextMatch.normalize(prefix)
                     if (suffix.isNotBlank() && authorMatchesPrefix && TextMatch.takes(suffix).isEmpty()) {
                         finalArtist = prefix
                         finalTitle = suffix

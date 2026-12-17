@@ -546,6 +546,9 @@ fun PlaylistDetailScreen(
                             ),
                             elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp, pressedElevation = 8.dp),
                             modifier = Modifier
+                                // Fill the spare width between Shuffle and Download so
+                                // playlists never show an awkward empty gap at the row's end.
+                                .weight(1f)
                                 .height(50.dp)
                                 .padding(horizontal = 2.dp)
                                 .graphicsLayer {

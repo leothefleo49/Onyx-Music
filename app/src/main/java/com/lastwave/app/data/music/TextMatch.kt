@@ -82,6 +82,72 @@ internal object TextMatch {
         "tips official", "saregama", "universal music", "warner music",
     )
 
+    /**
+     * Auto-generated YouTube Topic channels are frequently named after the
+     * distributor/label ("Release - Topic", "Label - Topic"), not the artist.
+     * Stripping the suffix then yields a word like "Release" that no artist
+     * verification can ever match, causing the exact, correct videoId to be
+     * rejected as "poisoned" and then excluded from rematching.
+     */
+    private val UNINFORMATIVE_ARTIST_NAMES = setOf(
+        "release", "topic", "label", "labels", "records", "recordings",
+        "distribution", "youtube music", "auto generated", "auto-generated",
+        "provided to youtube", "music", "official",
+    )
+
+    fun isUninformativeArtistName(raw: String?): Boolean {
+        val value = raw?.trim().orEmpty()
+        if (value.isBlank()) return true
+        val stripped = value.replace(TOPIC_SUFFIX_REGEX, "").trim()
+        val norm = normalize(stripped)
+        if (norm.isBlank()) return true
+        if (norm in UNINFORMATIVE_ARTIST_NAMES) return true
+        return isGenericOrLabelArtist(stripped)
+    }
+
+    /**
+     * Reads the label-delivery credit line that YouTube Topic uploads carry in
+     * their description: "HONEY PIE FUNK ? Habazane ? nulled. ? Hwungii".
+     */
+    fun topicArtistFromDescription(title: String?, description: String?): String? {
+        val desc = description?.trim().orEmpty()
+        if (desc.isBlank()) return null
+        val titleNorm = title?.trim()?.takeIf { it.isNotBlank() }?.let(::normalize).orEmpty()
+        val lines = desc.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(8)
+        for (line in lines) {
+            val parts = line.split('?', '?', '|').map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size < 2) continue
+            val lineTitle = parts.first()
+            val lineTitleNorm = normalize(lineTitle)
+            if (titleNorm.isNotBlank()) {
+                val titleMatches = lineTitleNorm == titleNorm ||
+                    (minOf(lineTitleNorm.length, titleNorm.length) >= 4 &&
+                        (titleNorm.contains(lineTitleNorm) || lineTitleNorm.contains(titleNorm)))
+                if (!titleMatches) continue
+            }
+            val artists = parts.drop(1)
+                .map { it.trim().trim('&', ',', ';', '-', '?', '?').trim() }
+                .filter { it.isNotBlank() && !it.equals("topic", ignoreCase = true) }
+            if (artists.isNotEmpty()) return artists.joinToString(", ")
+        }
+        return null
+    }
+
+    /** Resolves a real artist credit for a YouTube video, handling Topic channels. */
+    fun resolveYoutubeArtist(
+        rawAuthor: String?,
+        videoTitle: String?,
+        description: String?,
+    ): String? {
+        val author = rawAuthor?.trim().orEmpty()
+        if (author.isBlank()) return null
+        if (!author.endsWith("- Topic", ignoreCase = true)) return author
+        topicArtistFromDescription(videoTitle, description)?.takeIf { it.isNotBlank() }?.let { return it }
+        val stripped = author.replace(TOPIC_SUFFIX_REGEX, "").trim()
+        if (isUninformativeArtistName(stripped)) return null
+        return stripped
+    }
+
     /** Channel / uploader branding words that expose cover/lofi/piano accounts (e.g. "Lofi Girl", "Relaxing Piano Covers"). */
     private val COVER_CHANNEL_WORDS = setOf(
         "lofi", "piano", "relaxing", "relax", "chill", "chillout", "sleep", "lullaby",

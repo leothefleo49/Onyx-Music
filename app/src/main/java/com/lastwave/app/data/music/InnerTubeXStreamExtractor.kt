@@ -304,15 +304,17 @@ class InnerTubeXStreamExtractor @Inject constructor(
             ?.let { readString(it, "getTitle") }
             ?.trim()
             ?.takeIf { it.isNotBlank() }
-        val metaArtist = mediaMetadata
+        val rawMetaArtist = mediaMetadata
             ?.let {
                 readString(it, "getArtist")?.takeIf(String::isNotBlank)
                     ?: readString(it, "getAuthor")?.takeIf(String::isNotBlank)
                     ?: readString(it, "getChannelName")?.takeIf(String::isNotBlank)
             }
-            ?.replace(Regex("(?i)\\s*-\\s*topic$"), "")
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
+        val metaArtist = TextMatch.resolveYoutubeArtist(
+            rawAuthor = rawMetaArtist,
+            videoTitle = metaTitle,
+            description = null,
+        )?.takeIf { it.isNotBlank() }
         val profile = profileId.ifBlank { clientName.ifBlank { "INNERTUBEX" } }
         return YouTubeAudioStream(
             videoId = videoId,

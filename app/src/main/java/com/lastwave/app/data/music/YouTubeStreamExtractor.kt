@@ -64,10 +64,11 @@ class YouTubeStreamExtractor @Inject constructor(
         )
         if (ordered.isEmpty()) throw IOException("YouTube returned no playable audio stream for $videoId")
         val resolvedTitle = runCatching { info.name }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }
-        val resolvedArtist = runCatching { info.uploaderName }.getOrNull()
-            ?.replace(Regex("(?i)\\s*-\\s*topic$"), "")
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
+        val resolvedArtist = TextMatch.resolveYoutubeArtist(
+            rawAuthor = runCatching { info.uploaderName }.getOrNull(),
+            videoTitle = resolvedTitle,
+            description = null,
+        )?.takeIf { it.isNotBlank() }
         val candidates = ordered.map { stream ->
             stream.toYouTubeAudioStream(videoId, info.duration, now, resolvedTitle, resolvedArtist)
         }.filter {

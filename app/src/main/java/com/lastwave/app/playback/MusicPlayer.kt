@@ -11927,12 +11927,16 @@ class MusicPlayer @Inject constructor(
         if (!isNamedTrackForVerification(track)) return true
         val titleText = rawTitle?.trim()?.takeIf { it.isNotBlank() } ?: return true
         var cleanTitle = titleText
-        var cleanArtist = rawArtist?.replace(Regex("(?i)\\s*-\\s*topic$"), "")?.trim().orEmpty()
+        val rawArtistText = rawArtist?.trim().orEmpty()
+        var cleanArtist = rawArtistText.replace(Regex("(?i)\\s*-\\s*topic$"), "").trim()
+        val artistUnverifiable = rawArtistText.isBlank() ||
+            com.lastwave.app.data.music.TextMatch.isUninformativeArtistName(rawArtistText)
+        var titleArtistPrefix: String? = null
         if (cleanTitle.contains(" - ")) {
             val split = cleanTitle.split(" - ", limit = 2)
             val prefix = split[0].trim()
             val suffix = split[1].trim()
-            val uploaderMatchesPrefix = cleanArtist.isBlank() ||
+            val uploaderMatchesPrefix = artistUnverifiable || cleanArtist.isBlank() ||
                 com.lastwave.app.data.music.TextMatch.isGenericOrLabelArtist(cleanArtist) ||
                 com.lastwave.app.data.music.TextMatch.normalize(cleanArtist) ==
                 com.lastwave.app.data.music.TextMatch.normalize(prefix)
@@ -11940,6 +11944,7 @@ class MusicPlayer @Inject constructor(
                 com.lastwave.app.data.music.TextMatch.takes(suffix).isEmpty()
             ) {
                 cleanArtist = prefix
+                titleArtistPrefix = prefix
                 cleanTitle = suffix
             }
         }
@@ -11949,7 +11954,14 @@ class MusicPlayer @Inject constructor(
         val candidate = YouTubeMusicTrack(
             videoId = videoId,
             title = cleanTitle,
-            artist = cleanArtist,
+            // Auto-generated Topic uploads occasionally expose only a generic
+            // distributor name ("Release"/"Release - Topic"). When the artist is
+            // unverifiable, still enforce exact title/take/duration without
+            // falsely rejecting the official upload of this exact track.
+            // Keep an explicit "Artist - Song" prefix as the claimed artist so a
+            // mismatched uploader still fails verification; only fall back to the
+            // wanted artist for plain-title Topic uploads with no real author.
+            artist = if (artistUnverifiable && titleArtistPrefix == null) track.artist else cleanArtist,
             durationSeconds = streamDurationMs?.takeIf { it > 0L }?.let { ((it + 500L) / 1_000L).toInt() },
         )
         return com.lastwave.app.data.music.TextMatch.isCatalogCandidate(
