@@ -1433,16 +1433,27 @@ class SpotifyPlaylistImporter @Inject constructor(
         )
     }
 
-    /** Depth-first walk over the parsed JSON tree, visiting every object once. */
+    /**
+     * Depth-first walk over the parsed JSON tree in document order.
+     *
+     * Children must be pushed in reverse: the old implementation appended
+     * values/array entries in forward order and popped from the end, which
+     * visited every JSON array backwards. Spotify embed trackList arrays came
+     * out reversed, so pasted-link imports saved playlists in reverse order.
+     */
     private fun walk(root: JsonElement, visit: (JsonObject) -> Unit) {
-        val pending = mutableListOf(root)
+        val pending = ArrayDeque<JsonElement>()
+        pending.addLast(root)
         while (pending.isNotEmpty()) {
-            when (val current = pending.removeAt(pending.size - 1)) {
+            when (val current = pending.removeLast()) {
                 is JsonObject -> {
                     visit(current)
-                    pending.addAll(current.values)
+                    val values = current.values.toList()
+                    for (i in values.indices.reversed()) pending.addLast(values[i])
                 }
-                is JsonArray -> pending.addAll(current)
+                is JsonArray -> {
+                    for (i in current.indices.reversed()) pending.addLast(current[i])
+                }
                 else -> Unit
             }
         }

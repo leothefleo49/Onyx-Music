@@ -278,11 +278,7 @@ fun PlaylistScreen(
                         ) { selectedPlaylists = setOf() }
                     } else {
                         com.lastwave.app.ui.recognition.MusicRecognitionButton(key = "recognition_library")
-                        HeaderActionIcon(
-                            Icons.Filled.Link,
-                            "Import playlist from a Spotify link",
-                            onOpenExternalImportLink,
-                        )
+                        // Link import lives once on this screen as the card below; no duplicate corner icon.
                         HeaderActionIcon(
                             Icons.Filled.Add,
                             stringResource(R.string.pl_create_cd),

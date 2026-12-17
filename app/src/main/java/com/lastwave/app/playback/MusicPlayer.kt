@@ -3670,6 +3670,11 @@ class MusicPlayer @Inject constructor(
             durationOwnerMediaId = selectedTrack.mediaIdKey()
             persistPlaybackSession()
         }
+        // Register the selected item the same way resolveAndPlayQueueItem does.
+        // Without this, duplicate external Play presses (Tesla resends Play) while
+        // a restored queue was still resolving restarted the whole network resolve.
+        val selectedMediaId = selectedTrack.mediaIdKey()
+        resolvingMediaIds[selectedMediaId] = generation
         playRequest = applicationScope.launch(Dispatchers.IO) {
             try {
                 // Always resolve through the local-first path, even when the
@@ -3737,7 +3742,13 @@ class MusicPlayer @Inject constructor(
                     PlaybackStartupLog.prepareStart()
                     resetRenderWatchdog()
                     player.prepare()
-                    if (playWhenReady) player.play() else player.pause()
+                    if (playWhenReady) {
+                        // Re-arm at the moment playback really starts: a slow resolve
+                        // (e.g. expired stream after Tesla reconnect) used to outlive
+                        // the grace armed by resume(), letting a transient ENDED skip.
+                        armResumeGrace(playbackTrack.mediaIdKey(), targetStartCue)
+                        player.play()
+                    } else player.pause()
                     enrichUpcomingQueue(selectedIndex)
                     resolved?.let { stream ->
                         if (!stream.isLossless && stream.audioCodec != "DOLBY ATMOS") {
@@ -3851,7 +3862,10 @@ class MusicPlayer @Inject constructor(
                             }
                             player.repeatMode = _state.value.repeatMode
                             player.prepare()
-                            if (playWhenReady) player.play() else player.pause()
+                            if (playWhenReady) {
+                                armResumeGrace(fallbackTrack.mediaIdKey(), fallbackStartCue)
+                                player.play()
+                            } else player.pause()
                             enrichUpcomingQueue(selectedIndex)
                             if (endlessDiscover) {
                                 appendMissingDiscoverTracks(discoverRepository.getCachedFeed().map(GeneratedTrack::toPlayableTrack))
@@ -3948,6 +3962,8 @@ class MusicPlayer @Inject constructor(
                         }
                     }
                 }
+            } finally {
+                resolvingMediaIds.remove(selectedMediaId, generation)
             }
         }
     }
@@ -4248,9 +4264,9 @@ class MusicPlayer @Inject constructor(
         // instead of auto-advancing to the next track.
         val graceMediaId = runCatching {
             if (playerDelegate.isInitialized()) {
-                player.currentMediaItem?.mediaId ?: _state.value.current?.videoId
+                player.currentMediaItem?.mediaId ?: _state.value.current?.mediaIdKey()
             } else {
-                _state.value.current?.videoId
+                _state.value.current?.mediaIdKey()
             }
         }.getOrNull()
         armResumeGrace(
@@ -12633,7 +12649,11 @@ class MusicPlayer @Inject constructor(
             remainingMs: Long,
             positionMs: Long,
         ): Boolean = if (remainingMs > 0L) {
-            sinceResumeMs + 1_000L < remainingMs
+            // Shorter tracks/tails need a proportional tolerance: a 0.8s tail
+            // with a 1s fixed margin could never be held, so a transient ENDED
+            // right after reconnect skipped the song.
+            val tolerance = minOf(1_000L, (remainingMs / 2).coerceAtLeast(250L))
+            sinceResumeMs + tolerance < remainingMs
         } else {
             // Unknown duration: only hold an ENDED that arrives right at the start.
             positionMs < 2_000L

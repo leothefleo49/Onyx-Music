@@ -236,8 +236,84 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     private var headsetHookClickJob: Job? = null
     private var headsetHookClickCount: Int = 0
     @Volatile internal var lastExternalSkipAtMs = 0L
+    private var lastExternalSkipDirection: String = ""
     /** AVRCP/car units sometimes deliver the same Play/Pause key twice for one press. */
     private var lastPlayPauseKeyAtMs = 0L
+    private var externalPauseJob: Job? = null
+    internal var carSearchJob: Job? = null
+
+    private fun cancelDeferredExternalPause() {
+        externalPauseJob?.cancel()
+        externalPauseJob = null
+    }
+
+    private fun logExternalControl(action: String, detail: String, result: String = "requested") {
+        com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+            action = action,
+            detail = detail,
+            result = result,
+        )
+    }
+
+    private fun pauseNowFromExternal(source: String) {
+        cancelDeferredExternalPause()
+        avrcpVerifyJob?.cancel()
+        musicPlayer.pause()
+        publishSystemState(musicPlayer.state.value, force = true)
+        val st = musicPlayer.state.value
+        logExternalControl(
+            "external_pause",
+            "source=$source track='${st.current?.title.orEmpty().take(40)}' pos=${st.positionMs}ms",
+            "paused",
+        )
+    }
+
+    private fun handleExternalPause(source: String) {
+        val st = musicPlayer.state.value
+        val defer = shouldDeferExternalPause(
+            hasPendingPlayRequest = musicPlayer.hasPendingPlayRequest(),
+            isBuffering = st.isBuffering,
+        )
+        if (!defer) {
+            pauseNowFromExternal(source)
+            return
+        }
+        if (externalPauseJob?.isActive == true) {
+            logExternalControl("external_pause", "source=$source", "duplicate_deferred")
+            return
+        }
+        logExternalControl(
+            "external_pause",
+            "source=$source track='${st.current?.title.orEmpty().take(40)}' resolving=true",
+            "deferred_for_burst",
+        )
+        externalPauseJob = scope.launch {
+            delay(EXTERNAL_PAUSE_BURST_GRACE_MS)
+            externalPauseJob = null
+            pauseNowFromExternal("deferred:$source")
+        }
+    }
+
+    private fun handleExternalSkip(direction: String, move: () -> Unit) {
+        val now = SystemClock.elapsedRealtime()
+        if (isDuplicateExternalSkip(lastExternalSkipAtMs, lastExternalSkipDirection, now, direction)) {
+            logExternalControl("external_skip", "dir=$direction", "duplicate_ignored")
+            return
+        }
+        lastExternalSkipAtMs = now
+        lastExternalSkipDirection = direction
+        cancelDeferredExternalPause()
+        avrcpVerifyJob?.cancel()
+        val st = musicPlayer.state.value
+        logExternalControl(
+            "external_skip",
+            "dir=$direction track='${st.current?.title.orEmpty().take(40)}' pos=${st.positionMs}ms",
+            "requested",
+        )
+        promoteForPlayback()
+        move()
+        publishSystemState(musicPlayer.state.value, force = true)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -298,6 +374,9 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                 setPlaybackToLocal(android.media.AudioManager.STREAM_MUSIC)
                 setCallback(object : MediaSessionCompat.Callback() {
                     override fun onPlay() {
+                        // A newer Play cancels any deferred Pause from a fast Play/Pause burst
+                        // while a resolve was still in flight.
+                        cancelDeferredExternalPause()
                         // Promote to foreground immediately on external Play (Tesla / Bluetooth AVRCP)
                         // so Android 12-17 background limits never throttle network resolution or audio.
                         promoteForPlayback()
@@ -320,29 +399,18 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                         scheduleExternalPlayVerification()
                     }
                     override fun onPause() {
-                        avrcpVerifyJob?.cancel()
-                        musicPlayer.pause()
-                        publishSystemState(musicPlayer.state.value, force = true)
+                        handleExternalPause("session_pause")
                     }
                     override fun onSkipToNext() {
-                        avrcpVerifyJob?.cancel()
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastExternalSkipAtMs < 250L) return
-                        lastExternalSkipAtMs = now
-                        promoteForPlayback()
-                        musicPlayer.next()
-                        publishSystemState(musicPlayer.state.value, force = true)
+                        handleExternalSkip("next") { musicPlayer.next() }
                     }
                     override fun onSkipToPrevious() {
-                        avrcpVerifyJob?.cancel()
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastExternalSkipAtMs < 250L) return
-                        lastExternalSkipAtMs = now
-                        promoteForPlayback()
-                        musicPlayer.previous()
-                        publishSystemState(musicPlayer.state.value, force = true)
+                        handleExternalSkip("previous") { musicPlayer.previous() }
                     }
-                    override fun onSeekTo(pos: Long) = musicPlayer.seekTo(pos)
+                    override fun onSeekTo(pos: Long) {
+                        logExternalControl("external_seek", "pos=${pos}ms", "requested")
+                        musicPlayer.seekTo(pos)
+                    }
                     override fun onFastForward() {
                         val st = musicPlayer.state.value
                         val dur = st.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
@@ -441,8 +509,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                     // notification's own Stop action and ACTION_STOP still do
                     // the destructive stop.
                     override fun onStop() {
-                        avrcpVerifyJob?.cancel()
-                        musicPlayer.pause()
+                        pauseNowFromExternal("session_stop")
                     }
                     override fun onSkipToQueueItem(id: Long) = musicPlayer.seekToQueueItem(id.toInt())
                     override fun onSetShuffleMode(shuffleMode: Int) {
@@ -460,6 +527,8 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                     }
                     override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
                         if (mediaId == OriginOsMusicCard.EMPTY_LIST_MEDIA_ID) return
+                        cancelDeferredExternalPause()
+                        logExternalControl("external_play_media_id", "mediaId=${mediaId.orEmpty().take(60)}")
                         mediaId?.let { playCarMediaId(OriginOsMusicCard.queueMediaIdOf(it)) }
                     }
                     override fun onSetRating(rating: RatingCompat?) {
@@ -475,8 +544,11 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                         }
                     }
                     override fun onPlayFromSearch(query: String?, extras: Bundle?) {
+                        cancelDeferredExternalPause()
+                        val resolvedQuery = resolveCarSearchQuery(query, extras)
+                        logExternalControl("voice_search", "query='${resolvedQuery.take(80)}'", "requested")
                         promoteForPlayback()
-                        playCarSearch(resolveCarSearchQuery(query, extras))
+                        playCarSearch(resolvedQuery)
                     }
                 })
                 setSessionActivity(openAppPendingIntent())
@@ -1073,6 +1145,8 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         // this is the last chance to get buffered log records onto disk.
         com.lastwave.app.diagnostics.AppLog.flush()
         detectorJob?.cancel()
+        externalPauseJob?.cancel()
+        externalPauseJob = null
         avrcpVerifyJob?.cancel()
         avrcpSyncJob?.cancel()
         artworkJob?.cancel()

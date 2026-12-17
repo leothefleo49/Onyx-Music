@@ -14,6 +14,8 @@ import com.lastwave.app.data.search.SearchTab
 import com.lastwave.app.data.ytmusic.YtMusicLibraryManager
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -143,21 +145,65 @@ class AndroidAutoMediaLibrary @Inject constructor(
     suspend fun playSearch(query: String, player: MusicPlayer): Boolean {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank()) return false
+        val normalized = cleanQuery.lowercase().trim()
+        val stripped = normalized
+            .removePrefix("play ")
+            .removePrefix("put on ")
+            .trim()
+        val state = player.state.value
+
+        // Restart/replay commands (e.g. Tesla/Grok "restart the song") need no
+        // network lookup and must never advance to another track.
+        if (normalized in RESTART_PHRASES || stripped in RESTART_PHRASES) {
+            if (state.current != null) {
+                player.seekTo(0L)
+                player.resume()
+                return true
+            }
+        }
+        val searchQuery = stripped.takeIf { it.isNotBlank() && it != normalized } ?: cleanQuery
+
+        // Already in the current queue? Jump straight there instead of a slower
+        // network search that could return a different/live version.
+        val wanted = searchQuery.lowercase().trim()
+        if (state.queue.isNotEmpty() && wanted.isNotBlank()) {
+            val index = state.queue.indexOfFirst { track ->
+                val title = track.title.lowercase().trim()
+                val artist = track.artist.lowercase().trim()
+                title == wanted ||
+                    "$title $artist" == wanted ||
+                    "$title - $artist" == wanted
+            }
+            if (index >= 0) {
+                currentCoroutineContext().ensureActive()
+                if (index == state.currentIndex) {
+                    player.seekTo(0L)
+                    player.resume()
+                } else {
+                    player.seekToQueueItem(index)
+                }
+                return true
+            }
+        }
 
         // Check if query directly matches a local or YouTube playlist name
         val matchingPlaylist = runCatching {
             val playlists = getMergedPlaylists()
-            playlists.firstOrNull { it.title.equals(cleanQuery, ignoreCase = true) }
-                ?: playlists.firstOrNull { it.title.contains(cleanQuery, ignoreCase = true) }
+            playlists.firstOrNull { it.title.equals(searchQuery, ignoreCase = true) }
+                ?: playlists.firstOrNull { it.title.equals(cleanQuery, ignoreCase = true) }
+                ?: playlists.firstOrNull { it.title.contains(searchQuery, ignoreCase = true) }
         }.getOrNull()
 
         if (matchingPlaylist != null) {
+            currentCoroutineContext().ensureActive()
             return playPlaylist(matchingPlaylist.id, 0, player)
         }
 
-        val tracks = searchTracks(cleanQuery)
+        val tracks = searchTracks(searchQuery)
         if (tracks.isEmpty()) return false
-        player.playQueue(tracks, sourceLabel = "Voice search: $cleanQuery")
+        // A cancelled/older voice command must not replace a newer request's queue.
+        currentCoroutineContext().ensureActive()
+        player.playQueue(tracks, sourceLabel = "Voice search: $searchQuery")
         return true
     }
 
@@ -352,5 +398,21 @@ class AndroidAutoMediaLibrary @Inject constructor(
         private const val SEARCH_PREFIX = "search:"
         private const val MAX_CACHED_SEARCHES = 6
         private const val MAX_SEARCH_RESULTS = 30
+        private val RESTART_PHRASES = setOf(
+            "restart",
+            "restart song",
+            "restart this song",
+            "restart the song",
+            "replay",
+            "replay song",
+            "replay this song",
+            "restart the track",
+            "replay this track",
+            "start over",
+            "start the song over",
+            "from the beginning",
+            "play again",
+            "play it again",
+        )
     }
 }

@@ -98,6 +98,7 @@ class UniversalHistorySyncManager @Inject constructor(
     private val videoReclassifyTriggered = AtomicBoolean(false)
     private val lastAutoSyncAtMs = AtomicLong(0L)
     private val spotifyHistoryBackoffUntilMs = AtomicLong(0L)
+private val spotifyHistoryRateLimitStrikes = java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
      * One-time upgrade pass (gated by SharedPreferences) that:
@@ -159,6 +160,9 @@ class UniversalHistorySyncManager @Inject constructor(
         if (activeJob?.isActive == true) return
         val settings = runCatching { scrobblerPreferences.settings.first() }.getOrNull() ?: return
         if (!force && !settings.autoSyncHistoryEnabled) return
+        // Background polling of Spotify's REST endpoint just produced a 429
+        // every 15 minutes with the screen off; only auto-poll interactively.
+        if (!force && !com.lastwave.app.util.AppVisibility.isForeground) return
         val now = System.currentTimeMillis()
         if (!force && now - lastAutoSyncAtMs.get() < AUTO_SYNC_MIN_GAP_MS) return
         lastAutoSyncAtMs.set(now)
@@ -621,10 +625,15 @@ class UniversalHistorySyncManager @Inject constructor(
         val bodyText = okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 if (resp.code == 429) {
-                    val retrySec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                    val headerRetrySec = resp.header("Retry-After")?.trim()?.toLongOrNull()
                         ?.coerceIn(60L, 600L) ?: 180L
-                    spotifyHistoryBackoffUntilMs.set(System.currentTimeMillis() + retrySec * 1000L)
-                    Log.w(TAG, "Spotify recently-played rate-limited (HTTP 429) — backing off ${retrySec}s")
+                    // Repeated 429s used to retry every 15 minutes forever. Escalate
+                    // 5m -> 10m -> 20m ... capped at 6h, reset on success.
+                    val strikes = spotifyHistoryRateLimitStrikes.incrementAndGet().coerceAtMost(8)
+                    val escalatedSec = (300L shl (strikes - 1)).coerceAtMost(6 * 3600L)
+                    val backoffSec = maxOf(headerRetrySec, escalatedSec)
+                    spotifyHistoryBackoffUntilMs.set(System.currentTimeMillis() + backoffSec * 1000L)
+                    Log.w(TAG, "Spotify recently-played rate-limited (HTTP 429) — backing off ${backoffSec}s")
                 }
                 if (!silent) {
                     val errText = if (resp.code == 429) {
@@ -643,6 +652,7 @@ class UniversalHistorySyncManager @Inject constructor(
                 }
                 return
             }
+            spotifyHistoryRateLimitStrikes.set(0)
             resp.body?.string().orEmpty()
         }
         val root = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull() ?: return

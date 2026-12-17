@@ -461,7 +461,7 @@ class OnyxSyncManager @Inject constructor(
             // Event-driven pushes handle likes, playlist edits, stats and
             // settings edits only need a low-frequency safety net. This tick
             // rebuilds every local document, so keep it off the hot battery path.
-            delay(60_000)
+            delay(if (com.lastwave.app.util.AppVisibility.isForeground) 60_000L else 300_000L)
         }
     }
 
@@ -473,7 +473,7 @@ class OnyxSyncManager @Inject constructor(
             }
             // Saves and streamed SSE changes arrive through eventLoop; this is
             // only the fallback when the stream is blocked by a proxy.
-            delay(60_000)
+            delay(if (com.lastwave.app.util.AppVisibility.isForeground) 60_000L else 300_000L)
         }
     }
 
@@ -490,7 +490,7 @@ class OnyxSyncManager @Inject constructor(
                     runCatching { pullOnce(state) }.onFailure { setError(it) }
                 }
             }.onFailure { setError(it) }
-            delay(3_000)
+            delay(if (com.lastwave.app.util.AppVisibility.isForeground) 3_000L else 60_000L)
         }
     }
 
@@ -501,7 +501,7 @@ class OnyxSyncManager @Inject constructor(
             if (state != null && state.enabled) {
                 runCatching { flushRemoteDownloads(resolveState(state)) }.onFailure { setError(it) }
             }
-            delay(20_000)
+            delay(if (com.lastwave.app.util.AppVisibility.isForeground) 20_000L else 120_000L)
         }
     }
 
@@ -511,7 +511,7 @@ class OnyxSyncManager @Inject constructor(
             if (state != null && state.enabled && state.syncMusic) {
                 runCatching { uploadPendingAudio(resolveState(state)) }.onFailure { setError(it) }
             }
-            delay(45_000)
+            delay(if (com.lastwave.app.util.AppVisibility.isForeground) 45_000L else 180_000L)
         }
     }
 

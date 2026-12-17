@@ -225,6 +225,23 @@ class TeslaBluetoothAndQueueReplayTest {
             ),
         ).isFalse()
 
+        // Short tail (0.8s left): a transient ENDED 100ms after reconnect is held,
+        // while a genuine end after playing the remaining 0.8s advances normally.
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 100L,
+                remainingMs = 800L,
+                positionMs = 120_000L,
+            ),
+        ).isTrue()
+        assertThat(
+            MusicPlayer.isTransientEndedDuringResumeGrace(
+                sinceResumeMs = 900L,
+                remainingMs = 800L,
+                positionMs = 120_800L,
+            ),
+        ).isFalse()
+
         // Unknown duration: hold only an ENDED that arrives right at the start.
         assertThat(
             MusicPlayer.isTransientEndedDuringResumeGrace(
@@ -238,6 +255,39 @@ class TeslaBluetoothAndQueueReplayTest {
                 sinceResumeMs = 4_000L,
                 remainingMs = 0L,
                 positionMs = 5_000L,
+            ),
+        ).isFalse()
+    }
+
+    @Test
+    fun `rapid external controls coalesce pauses while resolving and dedupe same-direction skips`() {
+        assertThat(shouldDeferExternalPause(hasPendingPlayRequest = true, isBuffering = false)).isTrue()
+        assertThat(shouldDeferExternalPause(hasPendingPlayRequest = false, isBuffering = true)).isTrue()
+        assertThat(shouldDeferExternalPause(hasPendingPlayRequest = false, isBuffering = false)).isFalse()
+
+        assertThat(
+            isDuplicateExternalSkip(
+                lastSkipAtMs = 1_000L,
+                lastDirection = "next",
+                nowMs = 1_200L,
+                direction = "next",
+            ),
+        ).isTrue()
+        assertThat(
+            isDuplicateExternalSkip(
+                lastSkipAtMs = 1_000L,
+                lastDirection = "next",
+                nowMs = 1_400L,
+                direction = "next",
+            ),
+        ).isFalse()
+        // A direction change is a deliberate correction, never a duplicate.
+        assertThat(
+            isDuplicateExternalSkip(
+                lastSkipAtMs = 1_000L,
+                lastDirection = "next",
+                nowMs = 1_100L,
+                direction = "previous",
             ),
         ).isFalse()
     }

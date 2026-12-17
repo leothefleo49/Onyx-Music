@@ -198,7 +198,10 @@ private suspend fun MusicPlaybackService.fetchOriginOsLrc(track: PlayableTrack):
 private const val ORIGIN_OS_DURATION_WAIT_MS = 8_000L
 
 internal fun MusicPlaybackService.playCarMediaId(mediaId: String) {
-        scope.launch {
+        // Latest navigation/voice request wins; an older lookup finishing late
+        // must never replace the track the user just asked for.
+        carSearchJob?.cancel()
+        carSearchJob = scope.launch {
             val played = runCatching {
                 withContext(Dispatchers.IO) { androidAutoLibrary.playMediaId(mediaId, musicPlayer) }
             }.onFailure { error ->
@@ -209,7 +212,16 @@ internal fun MusicPlaybackService.playCarMediaId(mediaId: String) {
     }
 
 internal fun MusicPlaybackService.playCarSearch(query: String) {
-        scope.launch {
+        // Fast voice commands (Grok/Assistant/Tesla) can arrive back-to-back. Cancel
+        // the previous lookup so a slow earlier response cannot hijack playback after
+        // the newer command has already started its track.
+        carSearchJob?.cancel()
+        carSearchJob = scope.launch {
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "voice_search",
+                detail = "query='${query.take(80)}'",
+                result = "searching",
+            )
             val played = runCatching {
                 withContext(Dispatchers.IO) {
                     if (query.isBlank()) {
@@ -220,11 +232,23 @@ internal fun MusicPlaybackService.playCarSearch(query: String) {
                     }
                 }
             }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
                 android.util.Log.w("MusicPlaybackService", "Voice search failed", error)
             }.getOrDefault(false)
             if (!played) {
+                com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                    action = "voice_search",
+                    detail = "query='${query.take(80)}'",
+                    result = "no_match",
+                )
                 publishCarPlaybackError("No playable tracks found")
                 demoteIfIdle()
+            } else {
+                com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                    action = "voice_search",
+                    detail = "query='${query.take(80)}'",
+                    result = "playing",
+                )
             }
         }
     }

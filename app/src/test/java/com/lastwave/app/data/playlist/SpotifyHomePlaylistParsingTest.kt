@@ -129,6 +129,19 @@ class SpotifyHomePlaylistParsingTest {
     }
 
     @Test
+    fun `embed fallback keeps original Spotify track order`() {
+        val html = """<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"uri":"spotify:playlist:orderTest","title":"Order Test","trackList":[{"uri":"spotify:track:first","title":"First Song","subtitle":"Artist A","duration":180000},{"uri":"spotify:track:second","title":"Second Song","subtitle":"Artist B","duration":200000},{"uri":"spotify:track:third","title":"Third Song","subtitle":"Artist C","duration":220000}]}}}}}}</script></body></html>"""
+        val result = importer().parseEmbedPage(html)
+        assertThat(result.title).isEqualTo("Order Test")
+        assertThat(result.rows.map { it.title })
+            .containsExactly("First Song", "Second Song", "Third Song")
+            .inOrder()
+        assertThat(result.rows.map { it.spotifyId })
+            .containsExactly("first", "second", "third")
+            .inOrder()
+    }
+
+    @Test
     fun `web player query hash reads both declaration formats`() {
         val legacy = """["fetchSomething","query","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",null]"""
         val named = """name:"home",operation:"query",sha256Hash:"abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd""""
