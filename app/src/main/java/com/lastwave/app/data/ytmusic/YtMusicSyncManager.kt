@@ -99,7 +99,7 @@ class YtMusicSyncManager @Inject constructor(
         // for "excessive cpu" (diagnostics, LG L-51A, reason 9).
         applicationScope.launch {
             delay(INITIAL_DELAY_MS)
-            if (AppVisibility.isVisible) runCatching { syncNow("startup") }
+            if (AppVisibility.isForeground) runCatching { syncNow("startup") }
         }
 
         // Standing heartbeat — catches anything missed while offline and
@@ -107,7 +107,7 @@ class YtMusicSyncManager @Inject constructor(
         applicationScope.launch {
             while (true) {
                 delay(PERIODIC_INTERVAL_MS)
-                if (AppVisibility.isVisible) runCatching { syncNow("periodic") }
+                if (AppVisibility.isForeground) runCatching { syncNow("periodic") }
             }
         }
     }

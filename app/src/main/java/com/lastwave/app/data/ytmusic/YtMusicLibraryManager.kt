@@ -140,8 +140,8 @@ class YtMusicLibraryManager @Inject constructor(
         // InnerTube has no push subscription. Cooldown-guarded resume + 2-minute foreground
         // polling keeps connected playlists fresh without hammering /youtubei/v1/browse.
         applicationScope.launch {
-            AppVisibility.visibilityFlow.collect { visible ->
-                if (visible && auth.connection.value.isConnected) {
+            AppVisibility.foregroundFlow.collect { foreground ->
+                if (foreground && auth.connection.value.isConnected) {
                     val elapsed = System.currentTimeMillis() - lastRefreshAtMs.get()
                     if (elapsed >= RESUME_REFRESH_COOLDOWN_MS) {
                         refresh()
@@ -152,7 +152,7 @@ class YtMusicLibraryManager @Inject constructor(
         applicationScope.launch {
             while (true) {
                 delay(REALTIME_REFRESH_MS)
-                if (AppVisibility.isVisible && auth.connection.value.isConnected) {
+                if (AppVisibility.isForeground && auth.connection.value.isConnected) {
                     val elapsed = System.currentTimeMillis() - lastRefreshAtMs.get()
                     if (elapsed >= REALTIME_REFRESH_MS - 5_000L) {
                         refresh()

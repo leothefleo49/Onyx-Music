@@ -1182,6 +1182,8 @@ internal suspend fun InnerTubeMusicApi.findBestMatchImpl(
         excludedVideoIds: Set<String> = emptySet(),
         /** Catalog length of the wanted recording; favours the same cut. */
         expectedDurationMs: Long? = null,
+        /** Bulk match callers disable the extra fallback searches to bound request count. */
+        allowQueryFallbacks: Boolean = true,
     ): YouTubeMusicTrack {
         val cleanArtist = artist.takeUnless { it.equals("Unknown artist", ignoreCase = true) }.orEmpty()
         // Same title and artist can be different recordings (album vs single
@@ -1194,6 +1196,7 @@ internal suspend fun InnerTubeMusicApi.findBestMatchImpl(
             query = query,
             limit = 30,
             prefetchStreams = prefetchStreams,
+            allowFallbacks = allowQueryFallbacks,
         )
         val isCandidateMatch: (YouTubeMusicTrack) -> Boolean = { candidate ->
             // Hard vetoes first: never pass `candidate.artist` into `isSameTake`,
@@ -1216,9 +1219,18 @@ internal suspend fun InnerTubeMusicApi.findBestMatchImpl(
             searchTitle,
         ).distinct().filter { it != query }
         val best = pick(results)
-            ?: fallbackQueries.firstNotNullOfOrNull { fallback ->
-                pick(searchSongs(query = fallback, limit = 30, prefetchStreams = prefetchStreams))
-            }
+            ?: (if (allowQueryFallbacks) {
+                fallbackQueries.firstNotNullOfOrNull { fallback ->
+                    pick(
+                        searchSongs(
+                            query = fallback,
+                            limit = 30,
+                            prefetchStreams = prefetchStreams,
+                            allowFallbacks = false,
+                        ),
+                    )
+                }
+            } else null)
             ?: throw IOException("No reliable YouTube Music match found for $title by $artist")
         return best.also {
             if (matchCache.size > MAX_MATCH_CACHE_ENTRIES) matchCache.clear()
@@ -1231,8 +1243,15 @@ internal suspend fun InnerTubeMusicApi.findBestMatchOrNullImpl(
         artist: String,
         prefetchStreams: Boolean = false,
         expectedDurationMs: Long? = null,
+        allowQueryFallbacks: Boolean = true,
     ): YouTubeMusicTrack? = try {
-        findBestMatchImpl(title, artist, prefetchStreams, expectedDurationMs = expectedDurationMs)
+        findBestMatchImpl(
+            title,
+            artist,
+            prefetchStreams,
+            expectedDurationMs = expectedDurationMs,
+            allowQueryFallbacks = allowQueryFallbacks,
+        )
     } catch (cancellation: kotlinx.coroutines.CancellationException) {
         throw cancellation
     } catch (_: Exception) {

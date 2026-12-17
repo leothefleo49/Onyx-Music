@@ -122,6 +122,7 @@ class RecommendationRepository @Inject constructor(
                             artists,
                             prefetchStreams = false,
                             expectedDurationMs = expectedDurationMs,
+                            allowQueryFallbacks = false,
                         )
                     }
                 }

@@ -69,7 +69,7 @@ class SpotifyPlaylistImporter @Inject constructor(
     private val dynamicHashes = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val homeSpT: String = java.util.UUID.randomUUID().toString().replace("-", "")
     private val cacheTtlMs = 20L * 1000L
-    private val playlistCountTtlMs = 5L * 60L * 1000L
+    private val playlistCountTtlMs = 30L * 60L * 1000L
 
     fun isRateLimited(nowMs: Long = System.currentTimeMillis()): Boolean =
         nowMs < rateLimitedUntilMs.get()
@@ -81,7 +81,8 @@ class SpotifyPlaylistImporter @Inject constructor(
         if (playlistId.isNullOrBlank()) {
             userPlaylistsCache = null
             playlistCache.clear()
-            playlistCountCache.clear()
+            // Track counts are tiny and expensive (one Pathfinder read each); keep
+            // them across list refreshes so startup/resume never re-runs the N+1.
         } else {
             userPlaylistsCache = null
             playlistCache.remove(playlistId)
@@ -93,7 +94,6 @@ class SpotifyPlaylistImporter @Inject constructor(
     /** Drops cached Spotify playlist track lists under Android low-memory pressure. */
     fun trimMemoryCache() {
         playlistCache.clear()
-        playlistCountCache.clear()
         userPlaylistsCache = null
     }
 
@@ -423,6 +423,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 .header("Authorization", "Bearer $token")
                 .header("User-Agent", DESKTOP_USER_AGENT)
                 .header("Accept", "application/json")
+                .header("app-platform", "WebPlayer")
             if (!clientToken.isNullOrBlank()) builder.header("Client-Token", clientToken)
             var retry = false
             try {
@@ -467,7 +468,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                 throw e
             } catch (e: IOException) {
                 Log.w(TAG, "$operation I/O error (attempt ${attempt + 1}): ${e.message}")
-                retry = true
+                // Our own background-pause gate is not a transient network error;
+                // retrying three times just wastes seconds and battery.
+                retry = !e.message.orEmpty().contains("paused while app is in background")
             }
             if (!retry) return null
             if (attempt < PATHFINDER_ATTEMPTS - 1) kotlinx.coroutines.delay(500L * (attempt + 1))
@@ -518,7 +521,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val deduped = collected.distinctBy { it.id }
                 // Enrich missing counts / snapshot_id / owner from Web API in 1-2 fast calls
                 // when any playlist omitted trackCount or snapshotId (common on libraryV3).
-                if (resolveMissingCounts && !isRateLimited() && !isWebApiRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
+                if (!isRateLimited() && !isWebApiRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
                     val webMeta = runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
                         .associateBy { it.id }
                     if (webMeta.isNotEmpty()) {
@@ -580,14 +583,14 @@ class SpotifyPlaylistImporter @Inject constructor(
                 return@withContext playlists
             }
 
-            // Hydrate ALL remaining missing counts (up to 40) with per-item partial retention
-            // so slow items never wipe out counts that already resolved! Home-feed
-            // (Made For You) items have no library count and are skipped here so
-            // each refresh stays one cheap Home request instead of 40 lookups.
-            val missingIds = playlists.filter { it.trackCount == null && !it.isFromSpotifyHome }.take(40).mapTo(HashSet()) { it.id }
+            // Hydrate a small batch (up to 12) of remaining missing counts only when a
+            // caller explicitly asks for it (Library refresh), keeping each refresh
+            // bounded. The tiny count cache survives invalidations for 30 minutes, so
+            // repeated opens normally cost zero extra requests.
+            val missingIds = playlists.filter { it.trackCount == null && !it.isFromSpotifyHome }.take(12).mapTo(HashSet()) { it.id }
             val resolvedCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
             val semaphore = Semaphore(USER_PLAYLIST_COUNT_CONCURRENCY)
-            kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+            kotlinx.coroutines.withTimeoutOrNull(4_000L) {
                 coroutineScope {
                     missingIds.map { pid ->
                         async {
@@ -644,23 +647,29 @@ class SpotifyPlaylistImporter @Inject constructor(
         }
         val timeZone = runCatching { java.util.TimeZone.getDefault()?.id }.getOrNull()
             ?.takeIf { it.isNotBlank() } ?: "UTC"
-        // Spotify's Home operation variables gained fields over time (facet can
-        // be null, newer bundles expect teaserEligible). Try the current shape
-        // first and fall back to the richer shape when the first returns no data.
+        // Exact 2026 web-player shape first (sp_t comes from a missing cookie => "",
+        // includeHomeChapterVideoCards is the remote-config flag, default false;
+        // includeEpisodeContentRatingsV2 is required by the current operation),
+        // then older/leaner shapes as fallbacks.
         val variableVariants = listOf(
+            """{"includeHomeChapterVideoCards":false,"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"","facet":"","sectionItemsLimit":20,"includeEpisodeContentRatingsV2":false}""",
+            """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"","facet":"","sectionItemsLimit":20,"includeEpisodeContentRatingsV2":false}""",
             """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":"","sectionItemsLimit":12}""",
             """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":null,"sectionItemsLimit":10,"teaserEligible":false}""",
         )
         var parsed: List<SpotifyUserPlaylist> = emptyList()
         for ((index, variables) in variableVariants.withIndex()) {
-            val getBody = pathfinderGet(operation, variables, hash, token, clientToken)
-            val body = getBody ?: pathfinderPostHome(variables, hash, token, clientToken)
+            // Prefer POST pathfinder/v2 for the Home operation (current web
+            // player); fall back to GET v1 for older bundles.
+            val postBody = pathfinderPostHome(variables, hash, token, clientToken)
+            val getBody = if (postBody == null) pathfinderGet(operation, variables, hash, token, clientToken) else null
+            val body = postBody ?: getBody
             val parsedNow = parseHomePlaylists(body.orEmpty())
             Log.i(
                 TAG,
-                "home feed variant ${index + 1}: via=${if (getBody != null) "GET" else "POST"} " +
+                "home feed variant ${index + 1}: via=${if (postBody != null) "POST" else if (getBody != null) "GET" else "none"} " +
                     "chars=${body?.length ?: 0} hasSections=${body?.contains("sectionContainer") == true} " +
-                    "parsed=${parsedNow.size}",
+                    "parsed=${parsedNow.size} bodyHead=${body?.take(120)?.replace("\n", " ").orEmpty()}",
             )
             if (parsedNow.isNotEmpty()) {
                 parsed = parsedNow
@@ -690,6 +699,9 @@ class SpotifyPlaylistImporter @Inject constructor(
             .header("User-Agent", DESKTOP_USER_AGENT)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
+            .header("app-platform", "WebPlayer")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
             .apply { if (!clientToken.isNullOrBlank()) header("Client-Token", clientToken) }
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
             .build()

@@ -34,6 +34,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.json.Json
@@ -163,8 +165,9 @@ class InnerTubeMusicApi @Inject constructor(
         artist: String,
         prefetchStreams: Boolean = false,
         expectedDurationMs: Long? = null,
+        allowQueryFallbacks: Boolean = true,
     ): YouTubeMusicTrack? =
-        findBestMatchOrNullImpl(title, artist, prefetchStreams, expectedDurationMs)
+        findBestMatchOrNullImpl(title, artist, prefetchStreams, expectedDurationMs, allowQueryFallbacks)
     suspend fun findDownloadCandidates(
         title: String,
         artist: String,
@@ -1539,6 +1542,7 @@ class InnerTubeMusicApi @Inject constructor(
         query: String,
         limit: Int = 30,
         prefetchStreams: Boolean = false,
+        allowFallbacks: Boolean = true,
     ): List<YouTubeMusicTrack> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         var config = getWebConfig()
@@ -1571,12 +1575,12 @@ class InnerTubeMusicApi @Inject constructor(
         }
         var filtered = searchOrEmpty("EgWKAQIIAWoKEAkQBRAKEAMQBA==")
         // Unfiltered POST only when the filtered search came back empty (rare miss).
-        var results = if (filtered.isEmpty()) {
+        var results = if (filtered.isEmpty() && allowFallbacks) {
             searchOrEmpty(null)
         } else {
             filtered
         }
-        if (results.isEmpty()) {
+        if (results.isEmpty() && allowFallbacks) {
             webConfig = null
             val freshVisitor = fetchFreshVisitorData()
             if (isValidVisitorData(freshVisitor)) {
@@ -1592,6 +1596,8 @@ class InnerTubeMusicApi @Inject constructor(
         }
         val candidates = if (results.isNotEmpty()) {
             results
+        } else if (!allowFallbacks) {
+            emptyList()
         } else {
             // Fallback: in regions or on networks where YouTube Music (WEB_REMIX) is blocked/restricted,
             // query YouTube's standard web endpoint using the WEB client.
@@ -3047,6 +3053,10 @@ class InnerTubeMusicApi @Inject constructor(
     ): JsonObject {
         // Set after a 400: resend once with a context InnerTube always accepts.
         var cleanContextRetry = false
+        // Background-sync tagging is scoped to the coroutine (withBackgroundSync),
+        // never process-wide: one playlist reconciliation must not exempt an
+        // unrelated feed/search storm from the background metadata gate.
+        val backgroundSyncRequest = currentCoroutineContext()[BackgroundSyncElement.Key] != null
         fun buildRequest(): Request {
             val requestBody = if (cleanContextRetry) body.withCleanClientContext() else body
             val sanitizedBody = if (!authenticated && requestBody["context"]?.jsonObject?.contains("user") == true) {
@@ -3068,7 +3078,7 @@ class InnerTubeMusicApi @Inject constructor(
                 .header("X-YouTube-Client-Name", CLIENT_IDS[clientName] ?: clientName)
                 .header("X-YouTube-Client-Version", clientVersion)
                 .apply {
-                    if (isBackgroundSyncActive) {
+                    if (backgroundSyncRequest) {
                         header("X-Onyx-Background-Sync", "1")
                     }
                     if (url.contains("/youtubei/v1/player")) {
@@ -3361,21 +3371,15 @@ class InnerTubeMusicApi @Inject constructor(
          * Playlist reconciliation runs in the background after a sync pull.
          * Its InnerTube reads must not be mistaken for an abandoned feed that
          * is hammering YouTube. The network gate allows requests carrying the
-         * header set while this counter is non-zero.
+         * header only inside this coroutine context, so unrelated feed/search
+         * calls running concurrently never inherit the exemption.
          */
-        private val backgroundSyncDepth = java.util.concurrent.atomic.AtomicInteger(0)
-
-        internal val isBackgroundSyncActive: Boolean
-            get() = backgroundSyncDepth.get() > 0
-
-        suspend fun <T> withBackgroundSync(block: suspend () -> T): T {
-            backgroundSyncDepth.incrementAndGet()
-            return try {
-                block()
-            } finally {
-                backgroundSyncDepth.decrementAndGet()
-            }
+        private object BackgroundSyncElement : AbstractCoroutineContextElement(Key) {
+            object Key : CoroutineContext.Key<BackgroundSyncElement>
         }
+
+        suspend fun <T> withBackgroundSync(block: suspend () -> T): T =
+            withContext(BackgroundSyncElement) { block() }
 
         /** Continuation pages followed for a full artist release grid. */
         const val ARTIST_RELEASE_MAX_PAGES = 10

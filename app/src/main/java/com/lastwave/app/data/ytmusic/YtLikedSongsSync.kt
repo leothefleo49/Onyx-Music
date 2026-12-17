@@ -230,8 +230,8 @@ class YtLikedSongsSync @Inject constructor(
             }
         }
         applicationScope.launch {
-            AppVisibility.visibilityFlow.collect { visible ->
-                if (visible) {
+            AppVisibility.foregroundFlow.collect { foreground ->
+                if (foreground) {
                     val elapsed = System.currentTimeMillis() - lastRemotePullAtMs.get()
                     if (elapsed >= FOREGROUND_PULL_MS) {
                         forceNextRemotePull.set(true)
@@ -242,14 +242,14 @@ class YtLikedSongsSync @Inject constructor(
         }
         applicationScope.launch {
             while (true) {
-                delay(if (AppVisibility.isVisible) 30_000L else 120_000L)
+                delay(if (AppVisibility.isForeground) 30_000L else 120_000L)
                 // Background work is needed only while a saved user action is due for retry;
                 // foreground idle refresh is throttled to every 5 minutes to avoid VLLM browse storms.
                 try {
                     val nowMs = System.currentTimeMillis()
                     val hasReadyPending = readJournal().pending.any { isRetryDue(it, nowMs) }
                     val elapsed = nowMs - lastRemotePullAtMs.get()
-                    if (hasReadyPending || (AppVisibility.isVisible && elapsed >= FOREGROUND_PULL_MS)) {
+                    if (hasReadyPending || (AppVisibility.isForeground && elapsed >= FOREGROUND_PULL_MS)) {
                         requestSync()
                     }
                 } catch (error: CancellationException) {
@@ -447,9 +447,9 @@ class YtLikedSongsSync @Inject constructor(
             val lastPull = lastRemotePullAtMs.get()
             val shouldPullRemote = !respectRemoteCooldown ||
                 (submitted.isNotEmpty() && !hasMoreReady && (lastPull == 0L || nowMs - lastPull >= SUBMITTED_PULL_COOLDOWN_MS)) ||
-                (lastPull == 0L && AppVisibility.isVisible) ||
+                (lastPull == 0L && AppVisibility.isForeground) ||
                 forceNextRemotePull.getAndSet(false) ||
-                (AppVisibility.isVisible && nowMs - lastPull >= FOREGROUND_PULL_MS)
+                (AppVisibility.isForeground && nowMs - lastPull >= FOREGROUND_PULL_MS)
             if (!shouldPullRemote) return@sync
             lastRemotePullAtMs.set(nowMs)
             lastPulledAccountKey.set(account)

@@ -22,16 +22,29 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object AppVisibility {
     private val startedActivities = AtomicInteger(0)
+    private val resumedActivities = AtomicInteger(0)
     private val installed = AtomicBoolean(false)
     private val resumedActivityRef = AtomicReference<WeakReference<Activity>?>(null)
     private val _visibilityFlow = MutableStateFlow(false)
+    private val _foregroundFlow = MutableStateFlow(false)
 
     /** Reactive foreground visibility flow for instant resume-triggered live sync. */
     val visibilityFlow: StateFlow<Boolean> = _visibilityFlow.asStateFlow()
 
+    /**
+     * Emits true only while an activity is actually resumed (interactive), not merely
+     * started behind a lock screen or while the display is off. Network sync jobs use
+     * this so a system broadcast or lock-screen launch cannot start a background storm.
+     */
+    val foregroundFlow: StateFlow<Boolean> = _foregroundFlow.asStateFlow()
+
     /** True while at least one activity is started (visible to the user). */
     val isVisible: Boolean
         get() = startedActivities.get() > 0
+
+    /** True while at least one activity is resumed and interactive. */
+    val isForeground: Boolean
+        get() = resumedActivities.get() > 0
 
     /** Currently resumed foreground activity, if any (safe for foreground-only launches). */
     val resumedActivity: Activity?
@@ -58,12 +71,16 @@ object AppVisibility {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
             override fun onActivityResumed(activity: Activity) {
                 resumedActivityRef.set(WeakReference(activity))
+                resumedActivities.incrementAndGet()
+                _foregroundFlow.value = true
             }
             override fun onActivityPaused(activity: Activity) {
                 val current = resumedActivityRef.get()?.get()
                 if (current === activity) {
                     resumedActivityRef.set(null)
                 }
+                val left = resumedActivities.updateAndGet { (it - 1).coerceAtLeast(0) }
+                if (left == 0) _foregroundFlow.value = false
             }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) {

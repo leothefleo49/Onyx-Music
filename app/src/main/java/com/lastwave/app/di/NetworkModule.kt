@@ -169,6 +169,17 @@ object NetworkModule {
             }
             if (isMetadata) metadataSlots.acquire()
             try {
+                // A burst created while Home was briefly visible used to drain its whole
+                // queued backlog after the app went to the background. Re-check after the
+                // slot wait so abandoned metadata work stops immediately.
+                if (isMetadata &&
+                    !backgroundSync &&
+                    !com.lastwave.app.util.AppVisibility.isVisible &&
+                    SystemClock.elapsedRealtime() - lastVisibleAt > 3_000L &&
+                    isHeavyBackgroundMetadata(request)
+                ) {
+                    throw java.io.IOException("Onyx metadata paused while app is in background")
+                }
                 val started = SystemClock.elapsedRealtime()
                 try {
                     val response = chain.proceed(request)

@@ -63,6 +63,7 @@ class RecommendationRepositoryTest {
                 artist = any(),
                 prefetchStreams = any(),
                 expectedDurationMs = any(),
+                allowQueryFallbacks = false,
             )
         } returns youtubeTrack1
 
@@ -74,6 +75,7 @@ class RecommendationRepositoryTest {
                 artist = "Main Artist feat. Featured Artist, Second Guest",
                 prefetchStreams = false,
                 expectedDurationMs = 210000L,
+                allowQueryFallbacks = false,
             )
         }
     }
@@ -97,6 +99,7 @@ class RecommendationRepositoryTest {
                 artist = any(),
                 prefetchStreams = any(),
                 expectedDurationMs = any(),
+                allowQueryFallbacks = false,
             )
         } returns youtubeTrack1
 
@@ -108,6 +111,7 @@ class RecommendationRepositoryTest {
                 artist = "Main Artist",
                 prefetchStreams = false,
                 expectedDurationMs = 180000L,
+                allowQueryFallbacks = false,
             )
         }
     }
@@ -121,9 +125,9 @@ class RecommendationRepositoryTest {
             SpotifyWebSearchResponse.TracksContainer.TrackItem(id = "sp3", name = "Song 3", artists = listOf(SpotifyWebSearchResponse.TracksContainer.TrackItem.ArtistItem("A3"))),
         )
         coEvery { spotify.recommendationsFor(any(), any(), any(), any()) } returns candidates
-        coEvery { innerTube.findBestMatchOrNull("Song 1", any(), any(), any()) } returns youtubeTrack1
-        coEvery { innerTube.findBestMatchOrNull("Song 2", any(), any(), any()) } returns youtubeTrack2
-        coEvery { innerTube.findBestMatchOrNull("Song 3", any(), any(), any()) } returns youtubeTrack3
+        coEvery { innerTube.findBestMatchOrNull("Song 1", any(), any(), any(), false) } returns youtubeTrack1
+        coEvery { innerTube.findBestMatchOrNull("Song 2", any(), any(), any(), false) } returns youtubeTrack2
+        coEvery { innerTube.findBestMatchOrNull("Song 3", any(), any(), any(), false) } returns youtubeTrack3
 
         val result = repo.relatedFor(seedVideoId = "seed", title = "Seed", artist = "Artist")
 
@@ -138,7 +142,7 @@ class RecommendationRepositoryTest {
             SpotifyWebSearchResponse.TracksContainer.TrackItem(id = "sp1", name = "Song 1", artists = listOf(SpotifyWebSearchResponse.TracksContainer.TrackItem.ArtistItem("A1"))),
         )
         coEvery { spotify.recommendationsFor(any(), any(), any(), any()) } returns candidates
-        coEvery { innerTube.findBestMatchOrNull("Song 1", any(), any(), any()) } returns youtubeTrack1
+        coEvery { innerTube.findBestMatchOrNull("Song 1", any(), any(), any(), false) } returns youtubeTrack1
         coEvery {
             relatedGraph.relatedFor("seed", limit = 4, prefetchStreams = false)
         } returns listOf(youtubeTrack1, youtubeTrack2, youtubeTrack3)
@@ -158,7 +162,7 @@ class RecommendationRepositoryTest {
             SpotifyWebSearchResponse.TracksContainer.TrackItem(id = "sp1", name = "Song 1", artists = listOf(SpotifyWebSearchResponse.TracksContainer.TrackItem.ArtistItem("A1"))),
         )
         coEvery { spotify.recommendationsFor(any(), any(), any(), any()) } returns candidates
-        coEvery { innerTube.findBestMatchOrNull("Song 1", any(), any(), any()) } returns youtubeTrack1
+        coEvery { innerTube.findBestMatchOrNull("Song 1", any(), any(), any(), false) } returns youtubeTrack1
 
         val result = repo.relatedFor(seedVideoId = "", title = "Seed", artist = "Artist")
 
@@ -183,7 +187,7 @@ class RecommendationRepositoryTest {
         coEvery { spotify.recommendationsFor(any(), any(), any(), any()) } returns listOf(
             SpotifyWebSearchResponse.TracksContainer.TrackItem(id = "sp", name = "Obscure"),
         )
-        coEvery { innerTube.findBestMatchOrNull(any(), any(), any(), any()) } returns null
+        coEvery { innerTube.findBestMatchOrNull(any(), any(), any(), any(), false) } returns null
 
         val result = repo.relatedFor(seedVideoId = "seed", title = "Song", artist = "Artist")
 

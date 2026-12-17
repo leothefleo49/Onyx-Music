@@ -25,6 +25,7 @@ import com.lastwave.app.playback.toPlayableTrack
 import com.lastwave.app.data.music.toPlayableTrack
 import com.lastwave.app.data.recommend.RecommendationRepository
 import com.lastwave.app.data.ytmusic.YtMusicAuthManager
+import com.lastwave.app.util.AppVisibility
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -356,6 +358,12 @@ class FeedViewModel @Inject constructor(
                     defaultContinuationToken = if (refreshing) null else it.defaultContinuationToken,
                     chipBackgroundUrl = if (refreshing) null else it.chipBackgroundUrl,
                 )
+            }
+            // A lock-screen / broadcast launch can create the activity without ever
+            // resuming it. Do not fire the heavy Home batch until the user actually
+            // unlocks and Onyx is interactive; resume as soon as it is.
+            if (!AppVisibility.isForeground) {
+                AppVisibility.foregroundFlow.first { it }
             }
             val startedAt = android.os.SystemClock.elapsedRealtime()
             try {

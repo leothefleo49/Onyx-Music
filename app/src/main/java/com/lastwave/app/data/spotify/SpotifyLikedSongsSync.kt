@@ -65,7 +65,7 @@ private data class CachedSpotifyLike(
  * deletes Spotify likes during YouTube Music reconciliation), exposes them both
  * as cross-service heart markers AND as playable [GeneratedTrack] items for
  * Onyx's unified Liked Songs playlist, and reacts instantly when returning from
- * Spotify via [AppVisibility.visibilityFlow] plus a 20s foreground heartbeat.
+ * Spotify via [AppVisibility.foregroundFlow] plus a 5-minute foreground heartbeat.
  */
 @Singleton
 class SpotifyLikedSongsSync @Inject constructor(
@@ -195,10 +195,11 @@ class SpotifyLikedSongsSync @Inject constructor(
             }
         }
 
-        // 2. Instant resume sync whenever user switches back to Onyx from Spotify (lightweight head check)
+        // 2. Instant resume sync whenever the user actually brings Onyx back on screen
+        // (resumed, interactive activity ? not a lock-screen/broadcast process start).
         applicationScope.launch(Dispatchers.IO) {
-            AppVisibility.visibilityFlow.collect { visible ->
-                if (!visible || !isConnectedCached) return@collect
+            AppVisibility.foregroundFlow.collect { foreground ->
+                if (!foreground || !isConnectedCached) return@collect
                 val elapsed = System.currentTimeMillis() - _lastSyncedAtMs.value
                 if (elapsed >= RESUME_SYNC_COOLDOWN_MS) {
                     runCatching { syncNow(force = false) }
@@ -206,11 +207,11 @@ class SpotifyLikedSongsSync @Inject constructor(
             }
         }
 
-        // 3. Polite foreground heartbeat (every 3 min while Onyx is on screen)
+        // 3. Polite foreground heartbeat (every 5 min while Onyx is on screen)
         applicationScope.launch(Dispatchers.IO) {
             while (true) {
                 delay(FOREGROUND_POLL_MS)
-                if (!AppVisibility.isVisible || !isConnectedCached) continue
+                if (!AppVisibility.isForeground || !isConnectedCached) continue
                 val elapsed = System.currentTimeMillis() - _lastSyncedAtMs.value
                 if (elapsed >= FOREGROUND_POLL_MS - 5_000L) {
                     runCatching { syncNow(force = false) }
@@ -227,9 +228,14 @@ class SpotifyLikedSongsSync @Inject constructor(
      * eliminating Spotify HTTP 429 rate-limit storms while staying live when songs are added.
      */
     suspend fun syncNow(force: Boolean = true) {
+        // Never paginate Spotify while the process is only running for a broadcast, a
+        // package-update notification, or a lock-screen launch. Onyx fetches the live
+        // library as soon as an interactive screen resumes.
+        if (!AppVisibility.isForeground) return
         if (!spotifyPreferences.isConnected.first()) return
         if (spotifyPlaylistImporter.isRateLimited()) return
         syncMutex.withLock {
+            if (!AppVisibility.isForeground) return@withLock
             if (spotifyPlaylistImporter.isRateLimited()) return@withLock
             _isSyncing.value = true
             try {
@@ -312,14 +318,16 @@ class SpotifyLikedSongsSync @Inject constructor(
                         }
                 }
 
-                // 2. Sync Spotify User Playlists -> live Library list & invalidate changed detail caches
+                // 2. Sync Spotify User Playlists -> live Library list & invalidate changed detail caches.
+                // Never hydrate per-playlist track counts here: libraryV3 omits them and resolving
+                // 40 counts via separate Pathfinder reads on every foreground resume flooded the
+                // network and stalled startup. Counts come from the 1-2 call Web API enrichment
+                // when available, or are hydrated lazily (persisted in-memory) from Library.
                 if (!spotifyPlaylistImporter.isRateLimited()) {
-                    val hasMissingCounts = _livePlaylists.value.isEmpty() ||
-                        _livePlaylists.value.any { !it.isFromSpotifyHome && (it.trackCount == null || it.snapshotId == null) }
                     runCatching {
                         spotifyPlaylistImporter.fetchUserPlaylists(
                             forceRefresh = true,
-                            resolveMissingCounts = force || hasMissingCounts,
+                            resolveMissingCounts = false,
                         )
                     }
                         .onSuccess { playlists ->
