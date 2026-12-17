@@ -126,4 +126,61 @@ class DiagnosticsAndCircuitBreakerTest {
         }
         assertThat(AutoBugDetector.bugs.value.map { it.code }).contains("HTTP_ERROR_STORM")
     }
+
+    @Test
+    fun autoBugDetector_ignoresBenignExternalPlayAndEmptyErrorTelemetryButStillFlagsRealFaults() {
+        val t0 = 1_770_000_000_000L
+        AutoBugDetector.observe(
+            FlightEvent(
+                seq = 1L,
+                tsMs = t0,
+                monoMs = 0L,
+                category = FlightRecorder.CAT_PLAYBACK,
+                action = "external_play",
+                detail = "track='Standby' pos=135886ms statePlaying=false buffering=false error=false pendingRequest=false",
+                result = "requested",
+                screen = "main_shell",
+            ),
+        )
+        AutoBugDetector.observe(
+            FlightEvent(
+                seq = 2L,
+                tsMs = t0 + 100L,
+                monoMs = 100L,
+                category = FlightRecorder.CAT_PLAYBACK,
+                action = "Stream",
+                detail = "stage=next-prepared videoId=abc123 client=WEB itag=251 mime=audio/webm expiry=fresh retry=0 http=0 error=",
+                result = "",
+                screen = "main_shell",
+            ),
+        )
+        AutoBugDetector.observe(
+            FlightEvent(
+                seq = 3L,
+                tsMs = t0 + 200L,
+                monoMs = 200L,
+                category = FlightRecorder.CAT_PLAYBACK,
+                action = "QualitySwitch",
+                detail = "track='Song' q=27 outcome=no-candidate gateMs=1200 resolveMs=-1 validationMs=-1",
+                result = "",
+                screen = "main_shell",
+            ),
+        )
+        assertThat(AutoBugDetector.bugs.value).isEmpty()
+
+        // A real stream failure must still be reported as PLAYBACK_FAULT.
+        AutoBugDetector.observe(
+            FlightEvent(
+                seq = 4L,
+                tsMs = t0 + 300L,
+                monoMs = 300L,
+                category = FlightRecorder.CAT_PLAYBACK,
+                action = "Stream",
+                detail = "stage=loader-resolve videoId=abc123 client=unresolved itag=-1 mime=unknown expiry=unknown retry=0 http=0 error=IOException",
+                result = "",
+                screen = "main_shell",
+            ),
+        )
+        assertThat(AutoBugDetector.bugs.value.map { it.code }).contains("PLAYBACK_FAULT")
+    }
 }

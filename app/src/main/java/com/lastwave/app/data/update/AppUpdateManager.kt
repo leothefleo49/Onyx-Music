@@ -22,6 +22,7 @@ import androidx.core.content.FileProvider
 import com.lastwave.app.BuildConfig
 import com.lastwave.app.MainShellActivity
 import com.lastwave.app.R
+import com.lastwave.app.data.onyx.OnyxSyncManager
 import com.lastwave.app.data.repository.ThemeRepository
 import com.lastwave.app.playback.MusicPlayer
 import com.lastwave.app.ui.common.renderOnyxLogoBitmap
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -117,6 +119,7 @@ class AppUpdateManager @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val themeRepository: dagger.Lazy<ThemeRepository>,
     private val musicPlayer: dagger.Lazy<MusicPlayer>,
+    private val onyxSyncManager: dagger.Lazy<OnyxSyncManager>,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1242,6 +1245,20 @@ class AppUpdateManager @Inject constructor(
             pendingConfirmationIntent = null
             pendingConfirmationAutoLaunched = false
             manualSessionAwaitingCallback = !silentBackground
+
+            // Right before the installer session is committed: save the current
+            // logs to the Hub PC first, then reset phone logs so the new version
+            // starts clean. Bounded wait; a failed backup keeps the logs and
+            // never blocks the update itself.
+            if (targetVersion != getCurrentVersion()) {
+                runCatching {
+                    withTimeoutOrNull(45_000L) {
+                        onyxSyncManager.get().backupAndResetLogsBeforeUpdate(targetVersion)
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Pre-update log backup failed: ${err.message}")
+                }
+            }
             session.commit(callback.intentSender)
 
             _updateInfo.update {

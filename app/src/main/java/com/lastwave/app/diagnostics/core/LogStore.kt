@@ -104,6 +104,19 @@ class LogStore(
         writer = null
     }
 
+    /**
+     * Closes the active file and deletes every retained operational log. The
+     * next append opens a fresh file with the normal header. Called by the
+     * single writer thread (through [LogWriter.reset]) right before an update.
+     */
+    fun resetAll() {
+        close()
+        writer = null
+        current = null
+        bytesWritten = 0
+        files().forEach { runCatching { it.delete() } }
+    }
+
     /** Reopens [record]'s newest existing file, or creates one if none exists. */
     private fun openForAppend(atMillis: Long) {
         val existing = files().firstOrNull()

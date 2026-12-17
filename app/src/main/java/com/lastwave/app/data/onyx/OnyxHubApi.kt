@@ -282,7 +282,9 @@ class OnyxHubApi @Inject constructor(
         baseUrl: String,
         token: String,
         bundle: java.io.File,
+        callTimeoutSeconds: Long = 120L,
     ) = withContext(Dispatchers.IO) {
+        val callTimeout = callTimeoutSeconds.coerceIn(5L, 120L)
         val request = Request.Builder()
             .url("${normalizeBaseUrl(baseUrl)}/api/v1/diagnostics")
             .header("Authorization", "Bearer $token")
@@ -290,8 +292,8 @@ class OnyxHubApi @Inject constructor(
             .post(bundle.asRequestBody("application/zip".toMediaType()))
             .build()
         client.newBuilder()
-            .readTimeout(60, TimeUnit.SECONDS)
-            .callTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(minOf(60L, callTimeout), TimeUnit.SECONDS)
+            .callTimeout(callTimeout, TimeUnit.SECONDS)
             .build()
             .newCall(request)
             .execute()

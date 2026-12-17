@@ -223,6 +223,11 @@ class OnyxSyncManager @Inject constructor(
     @Volatile
     private var verifiedAtMs: Long = 0L
 
+    // When no candidate URL answered, pause re-probing briefly so concurrent
+    // loops do not storm unreachable LAN/Tailscale addresses.
+    @Volatile
+    private var lastResolveFailureAtMs: Long = 0L
+
     // Several loops (push, pull, SSE, downloads, uploads) call resolveState
     // concurrently. Without serializing, a fresh network change let every
     // coroutine probe every unreachable candidate at once (208 /api/health
@@ -316,8 +321,8 @@ class OnyxSyncManager @Inject constructor(
         if (urls.isEmpty()) return false
         val ordered = urls.sortedWith(
             compareBy(
-                { if (it.startsWith("https://")) 0 else 1 },
-                ::serverUrlPriority,
+                { url: String -> if (url.startsWith("https://")) 0 else 1 },
+                { url: String -> serverUrlPriority(url, false) },
             ),
         )
         val name = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
@@ -378,20 +383,33 @@ class OnyxSyncManager @Inject constructor(
      */
     private suspend fun resolveState(input: OnyxAccountState): OnyxAccountState = resolveMutex.withLock {
         val base = input.baseUrl.trim().trimEnd('/')
-        // Always try the last known-good URL first (it may be the Tailscale or
-        // public HTTPS address), then the remaining candidates by LAN score.
-        val candidates = (listOf(base) + input.serverUrls.map { it.trim().trimEnd('/') }.sortedBy(::serverUrlPriority))
-            .filter { it.isNotBlank() }
-            .distinct()
-        if (candidates.isEmpty()) return@withLock input
         val now = System.currentTimeMillis()
         if (base.isNotBlank() && base == verifiedUrl && now - verifiedAtMs < VERIFY_WINDOW_MS) {
             return@withLock input
         }
+        // When every candidate just failed (for example the phone left home
+        // Wi-Fi and the saved LAN URLs are dead), wait before probing the whole
+        // list again. Otherwise each loop (push/pull/events/downloads) hammers
+        // unreachable private IPs and floods the network error log.
+        if (lastResolveFailureAtMs > 0L && now - lastResolveFailureAtMs < RESOLVE_FAILURE_BACKOFF_MS) {
+            return@withLock input
+        }
+        val onWifi = isOnWifiNetwork()
+        // Always try the last known-good URL first, then the remaining
+        // candidates. On Wi-Fi LAN addresses win; on cellular the public HTTPS
+        // and Tailscale (100.x) addresses come first and LAN IPs last so the
+        // phone does not sit in 1.5s connect timeouts for dead home addresses.
+        val others = input.serverUrls
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .sortedBy { serverUrlPriority(it, onWifi) }
+        val candidates = (listOf(base) + others).filter { it.isNotBlank() }.distinct()
+        if (candidates.isEmpty()) return@withLock input
         for (url in candidates) {
             if (!api.isReachable(url)) continue
             verifiedUrl = url
             verifiedAtMs = now
+            lastResolveFailureAtMs = 0L
             if (url != base) {
                 accountStore.setBaseUrl(url)
             }
@@ -400,11 +418,31 @@ class OnyxSyncManager @Inject constructor(
             return@withLock next
         }
         verifiedUrl = null
+        lastResolveFailureAtMs = now
         input
     }
 
-    private fun serverUrlPriority(url: String): Int {
+    private fun isOnWifiNetwork(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            ?: return@runCatching true
+        val network = cm.activeNetwork ?: return@runCatching false
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(true)
+
+    private fun serverUrlPriority(url: String, onWifi: Boolean): Int {
         val host = url.substringAfter("://", url).substringBefore('/').substringBefore(':')
+        val isLan = host.startsWith("192.168.") || host.startsWith("10.") ||
+            host.matches(Regex("172\\.(1[6-9]|2[0-9]|3[01])\\..*"))
+        if (!onWifi) {
+            return when {
+                isLan -> 8
+                host.startsWith("100.") -> 1
+                url.startsWith("https://") -> 0
+                else -> 2
+            }
+        }
         return when {
             host.startsWith("192.168.") -> 0
             host.startsWith("10.") -> 1
@@ -495,6 +533,77 @@ class OnyxSyncManager @Inject constructor(
                 )
             }
             delay(6 * 60 * 60 * 1000L)
+        }
+    }
+
+    /**
+     * Runs right before an update APK is handed to the Android installer:
+     * 1. uploads a full diagnostics bundle to the paired Hub PC so the logs
+     *    from the outgoing version are always stored on the PC first;
+     * 2. only after that upload succeeds, resets every on-device log (flight
+     *    timeline, operational log, crashes, auto-bug list) so the next
+     *    version starts clean.
+     *
+     * Returns true when the backup upload succeeded and local logs were reset.
+     * If the Hub is unreachable the logs are kept (never lost) and the update
+     * still proceeds.
+     */
+    suspend fun backupAndResetLogsBeforeUpdate(targetVersion: String): Boolean {
+        val diag = com.lastwave.app.diagnostics.FlightRecorder
+        diag.recordImportOrSync(
+            source = "update.pre_install",
+            action = "log_backup",
+            detail = "target=$targetVersion from ${com.lastwave.app.BuildConfig.VERSION_NAME}",
+            result = "started",
+        )
+        val state = resolveState(accountStore.state.first())
+        if (!state.isSignedIn || state.baseUrl.isBlank()) {
+            diag.recordImportOrSync("update.pre_install", "log_backup", "target=$targetVersion", "skipped_not_signed_in")
+            return false
+        }
+        val bundle = com.lastwave.app.diagnostics.DebugBundleExporter.buildAutoUploadBundle(context)
+        if (bundle == null) {
+            diag.recordImportOrSync("update.pre_install", "log_backup", "target=$targetVersion", "bundle_failed")
+            return false
+        }
+        return try {
+            // Hard-cap the upload at 30s so a stuck Hub connection can never
+            // delay the update prompt for long; the blocking OkHttp call aborts
+            // on its own callTimeout, and logs are kept when it fails.
+            api.uploadDiagnostics(state.baseUrl, state.token, bundle, callTimeoutSeconds = 30L)
+            val uploadedBytes = bundle.length()
+            // Logs are safely stored on the Hub PC. Reset the phone right
+            // before the installer session is committed.
+            val reset = com.lastwave.app.diagnostics.DiagnosticsReset.resetLocalLogs(context)
+            val prefs = context.getSharedPreferences("onyx_diagnostics_upload", Context.MODE_PRIVATE)
+            val versionCode = runCatching {
+                val info = context.packageManager.getPackageInfo(context.packageName, 0)
+                if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode
+                else @Suppress("DEPRECATION") info.versionCode.toLong()
+            }.getOrDefault(0L)
+            prefs.edit()
+                .putLong("last_upload_at", System.currentTimeMillis())
+                .putLong("last_version_code", versionCode)
+                .putBoolean("reset_after_backup", reset)
+                .apply()
+            // This single record lands in the fresh log and documents the handoff.
+            diag.recordImportOrSync(
+                source = "update.pre_install",
+                action = "log_backup",
+                detail = "target=$targetVersion uploaded=$uploadedBytes bytes reset=$reset",
+                result = if (reset) "ok_reset" else "uploaded_reset_failed",
+            )
+            reset
+        } catch (error: Exception) {
+            diag.recordImportOrSync(
+                source = "update.pre_install",
+                action = "log_backup",
+                detail = "target=$targetVersion ${error.javaClass.simpleName}: ${error.message.orEmpty().take(120)}",
+                result = "not_uploaded_logs_kept",
+            )
+            false
+        } finally {
+            runCatching { bundle.delete() }
         }
     }
 
@@ -1331,6 +1440,7 @@ class OnyxSyncManager @Inject constructor(
 
     private companion object {
         const val VERIFY_WINDOW_MS = 5 * 60_000L
+private const val RESOLVE_FAILURE_BACKOFF_MS = 20_000L
 
         val blockedSettingKeys = setOf(
             "state",

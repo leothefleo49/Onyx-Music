@@ -65,6 +65,19 @@ class LogWriter(
         }
     }
 
+    /**
+     * Drops queued records from the outgoing version and wipes retained log
+     * files on disk so the next version starts with a clean, small log. The
+     * writer thread keeps running; the next append creates a new file.
+     */
+    fun reset() {
+        synchronized(this) {
+            queue.drain(Int.MAX_VALUE)
+            store.resetAll()
+            tail.clear()
+        }
+    }
+
     private fun loop() {
         while (running) {
             synchronized(this) {

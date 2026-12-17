@@ -12047,15 +12047,23 @@ class MusicPlayer @Inject constructor(
         retry: Int,
         error: Throwable,
     ) {
+        // Include a short, single-line failure reason so an empty-videoId search
+        // failure ("No playable match found", "Timed out resolving audio", an
+        // HTTP status, ...) is distinguishable in flight logs without a stack.
+        val reason = error.message.orEmpty()
+            .replace(Regex("\\s+"), " ")
+            .replace(Regex("(?i)(token|key|sig|signature)=[^&\\s]+"), "\$1=***")
+            .take(120)
+            .ifBlank { "none" }
         PlaybackDiagnostics.event(
             "Stream",
             "stage=$stage videoId=${track.videoId.orEmpty()} client=unresolved itag=-1 " +
                 "mime=unknown expiry=unknown retry=$retry http=${error.httpStatusCodeOrNull() ?: 0} " +
-                "error=${error.javaClass.simpleName}",
+                "error=${error.javaClass.simpleName} reason=$reason",
         )
         android.util.Log.e(
             "MusicPlayer",
-            "Playback stream failure at $stage (${error.javaClass.simpleName})",
+            "Playback stream failure at $stage (${error.javaClass.simpleName}): $reason",
         )
     }
 

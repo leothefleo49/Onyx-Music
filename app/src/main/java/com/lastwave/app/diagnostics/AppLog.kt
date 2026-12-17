@@ -90,6 +90,14 @@ object AppLog {
         runCatching { sink?.writer?.flush() }
     }
 
+    /**
+     * Deletes the operational log files and clears the crash line tail. Only
+     * call this after the logs have been exported/uploaded somewhere safe.
+     */
+    fun resetStore() {
+        runCatching { sink?.writer?.reset() }
+    }
+
     private fun record(level: LogLevel, tag: String, message: String, throwable: Throwable?) {
         // logcat first: it must keep working even if disk logging is not installed.
         when (level) {

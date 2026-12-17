@@ -623,15 +623,22 @@ class SpotifyPlaylistImporter @Inject constructor(
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
         val timeZone = runCatching { java.util.TimeZone.getDefault()?.id }.getOrNull()
             ?.takeIf { it.isNotBlank() } ?: "UTC"
-        val variables = """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":"","sectionItemsLimit":12}"""
-        val body = pathfinderGet(
-            com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION,
-            variables,
-            hash,
-            token,
-            clientToken,
-        ) ?: pathfinderPostHome(variables, hash, token, clientToken)
-        return parseHomePlaylists(body.orEmpty())
+        val operation = com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION
+        // Spotify's Home operation variables gained fields over time (facet can
+        // be null, newer bundles expect teaserEligible). Try the current shape
+        // first and fall back to the richer shape when the first returns no data.
+        val variableVariants = listOf(
+            """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":"","sectionItemsLimit":12}""",
+            """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":null,"sectionItemsLimit":10,"teaserEligible":false}""",
+        )
+        var parsed: List<SpotifyUserPlaylist> = emptyList()
+        for (variables in variableVariants) {
+            val body = pathfinderGet(operation, variables, hash, token, clientToken)
+                ?: pathfinderPostHome(variables, hash, token, clientToken)
+            parsed = parseHomePlaylists(body.orEmpty())
+            if (parsed.isNotEmpty()) break
+        }
+        return parsed
     }
 
     /** POST fallback for Pathfinder operations that reject the v1 GET form. */

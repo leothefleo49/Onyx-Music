@@ -134,17 +134,27 @@ object AutoBugDetector {
 
                 FlightRecorder.CAT_PLAYBACK -> {
                     lastUnansweredTap = null
+                    val actionLower = event.action.lowercase(Locale.US)
+                    val resultLower = event.result.lowercase(Locale.US)
+                    // Normal external/route telemetry carries fields like "statePlaying=false"
+                    // and "error=false". Those are healthy states, never playback faults.
+                    val benignAction = actionLower == "external_play" || actionLower == "external_toggle" ||
+                        actionLower == "volume_changed" || actionLower == "audio_route_changed" ||
+                        actionLower.startsWith("bt_device_") || actionLower == "bt_broadcast" ||
+                        actionLower == "next-prepared" || actionLower == "qualityswitch"
                     val lower = "${event.action} ${event.detail} ${event.result}".lowercase(Locale.US)
-                    // Strip benign empty key-value fields like "error=" or "error=none" from PlaybackDiagnostics
-                    // telemetry (e.g. stage=next-prepared http=0 error=) so normal preloads aren't flagged as faults.
+                    // Strip benign key-value fields like "error=", "error=false" or "statePlaying=false" from
+                    // PlaybackDiagnostics telemetry so normal playbacks/preloads aren't flagged as faults.
                     val sanitized = lower
-                        .replace(Regex("""\berror=\s*(?:none|null)?(?=\s|$)"""), " ")
-                    if (sanitized.contains("stall") ||
-                        sanitized.contains("error") ||
+                        .replace(Regex("""\b(?:error|buffering|pendingrequest|stateplaying|paused|muted)=(?:false|true|0|none|null)?(?=\s|$)"""), " ")
+                    val explicitFailure = resultLower == "error" || resultLower == "failed" || resultLower == "stall" ||
+                        sanitized.contains("stall") ||
                         sanitized.contains("failed") ||
                         sanitized.contains("unable to resolve") ||
-                        sanitized.contains("timeout")
-                    ) {
+                        sanitized.contains("timeout") ||
+                        Regex("""\berror=(?!false\b|0\b|none\b|null\b)\S+""").containsMatchIn(lower)
+                    val shouldReport = if (benignAction) explicitFailure else (sanitized.contains("error") || explicitFailure)
+                    if (shouldReport) {
                         reportLocked(
                             severity = "HIGH",
                             code = "PLAYBACK_FAULT",
