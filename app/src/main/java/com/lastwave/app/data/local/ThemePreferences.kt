@@ -57,7 +57,7 @@ data class ThemePrefs(
     val accentMode: AccentMode = AccentMode.MANUAL,
     val amoled: Boolean = false,
     /** iOS-style liquid-glass materials. Enabled by default. */
-    val liquidGlass: Boolean = true,
+    val liquidGlass: Boolean = android.os.Build.VERSION.SDK_INT < 36,
     /** Which surfaces may use glass while [liquidGlass] is on. Empty = none. */
     val glassSurfaces: Set<String> = GlassSurface.allIds,
     /** Optional compact Material 3 floating dock instead of the standard bottom tabs. */
@@ -105,7 +105,7 @@ class ThemePreferences @Inject constructor(
                 accentHighlight = p.readSafely(Keys.ACCENT_HIGHLIGHT),
                 accentMode = AccentMode.fromStorage(p.readSafely(Keys.ACCENT_MODE)),
                 amoled = p.readSafely(Keys.AMOLED) ?: false,
-                liquidGlass = p.readSafely(Keys.LIQUID_GLASS) ?: true,
+                liquidGlass = (p.readSafely(Keys.LIQUID_GLASS) ?: true) && (android.os.Build.VERSION.SDK_INT < 36),
                 glassSurfaces = p.readSafely(Keys.GLASS_SURFACES)
                     ?.split(",")?.filter { it.isNotBlank() }?.toSet()
                     ?: GlassSurface.allIds,

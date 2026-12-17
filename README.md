@@ -4,6 +4,17 @@
 
 Onyx Music is derived from [Clash-Projects/LastWave-Native](https://github.com/Clash-Projects/LastWave-Native) and preserves full GNU General Public License v3.0 (GPL-3.0) licensing, commit history, and upstream attribution (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
+## Repository layout (single repo)
+
+Everything for Onyx lives in this one repository and ships from one release:
+
+- **Android app** — repository root (Gradle project, `app/`, `audio/`, `scripts/`).
+- **[`desktop/`](desktop/)** — Onyx Music Desktop (Tauri + Svelte + Rust) source. It bundles the Hub binary and shares version numbers with Android.
+- **[`hub/`](hub/)** — Onyx Hub (Go, single binary) with the embedded cross-platform **Onyx Web PWA** (`hub/web/app/`, served at `/app/`). No separate PWA repository is needed.
+- **[`docs/`](docs/)** — supporting pages such as the legacy Last.fm OAuth redirect (`docs/lastfm/auth-callback.html`).
+
+Each `vX.Y.Z` GitHub Release in `leothefleo49/Onyx-Music` carries the Android APKs/AAB, the Desktop installer/MSI/portable build, the Hub EXE, the updater `latest.json`, checksums and the full source archive. The old `Onyx-Music-Desktop` and `Onyx-Hub` repositories are archived.
+
 ## Core Highlights
 
 - **Audiophile Audio Engine:** 24-bit Hi-Res Lossless FLAC addon support, Bit-Perfect USB DAC output, 15-band Parametric EQ + AutoEQ headphone presets, ReplayGain/LUFS normalization, DSD/soxr HQ resampling, and tempo/pitch control.

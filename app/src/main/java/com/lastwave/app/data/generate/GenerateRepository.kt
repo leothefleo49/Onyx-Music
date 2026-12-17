@@ -478,7 +478,7 @@ class GenerateRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.d(TAG, "Could not read saved-playlist tracks", error)
+                Log.d(TAG, "Could not read saved-playlist tracks" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptySet()
             }
         }
@@ -661,7 +661,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "YouTube Music radio error", error)
+                Log.d(TAG, "YouTube Music radio error" + ": " + (error.message ?: error.javaClass.simpleName))
             }
         }
 
@@ -675,7 +675,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "Last.fm similar-track fallback unavailable", error)
+                Log.d(TAG, "Last.fm similar-track fallback unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptyList()
             }
         } else {
@@ -762,7 +762,7 @@ class GenerateRepository @Inject constructor(
                             } catch (cancellation: CancellationException) {
                                 throw cancellation
                             } catch (error: Exception) {
-                                Log.d(TAG, "artist.gettoptracks failed for $similarArtist", error)
+                                Log.d(TAG, "artist.gettoptracks failed for $similarArtist" + ": " + (error.message ?: error.javaClass.simpleName))
                                 emptyList()
                             }
                         }
@@ -771,7 +771,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "Last.fm similar-artist source unavailable", error)
+                Log.d(TAG, "Last.fm similar-artist source unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptyList()
             }
         }
@@ -790,7 +790,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "YouTube artist radio source unavailable", error)
+                Log.d(TAG, "YouTube artist radio source unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptyList()
             }
         }
@@ -822,7 +822,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "YouTube tag source unavailable", error)
+                Log.d(TAG, "YouTube tag source unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptyList()
             }
         }
@@ -852,7 +852,7 @@ class GenerateRepository @Inject constructor(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            Log.d(TAG, "YouTube mix source unavailable", error)
+            Log.d(TAG, "YouTube mix source unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
             emptyList()
         }
         // Personal/public home mixes as seeds. Bounded to 2 playlists fetched
@@ -900,14 +900,14 @@ class GenerateRepository @Inject constructor(
                             val d = call(mapOf("method" to "track.getsimilar", "track" to t.name, "artist" to t.artist, "limit" to kotlin.math.ceil(total / 6.0).toInt().toString()))
                             GenerateJson.normalise(d["similartracks"]?.jsonObject?.get("track"))
                         } catch (e: Exception) {
-                            Log.d(TAG, "fetchMix similar-to-recent miss", e)
+                            Log.d(TAG, "fetchMix similar-to-recent miss" + ": " + (e.message ?: e.javaClass.simpleName))
                             emptyList()
                         }
                     }
                 }.awaitAll().flatten()
             }
             similarToRecent.forEach { weighted += Weighted(it, 3) }
-        } catch (e: Exception) { Log.d(TAG, "fetchMix bucket A miss", e) }
+        } catch (e: Exception) { Log.d(TAG, "fetchMix bucket A miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
         } // end Last.fm Bucket A (supplementary only)
 
         // ── YouTube taste expansion (primary): each YT seed grows its own
@@ -940,7 +940,7 @@ class GenerateRepository @Inject constructor(
             val period = if (r < 0.4) "1month" else if (r < 0.7) "3month" else if (r < 0.9) "6month" else "12month"
             val topD = call(mapOf("method" to "user.gettoptracks", "user" to username(), "period" to period, "limit" to "30"))
             GenerateJson.normalise(topD["toptracks"]?.jsonObject?.get("track")).forEach { weighted += Weighted(it, 2) }
-        } catch (e: Exception) { Log.d(TAG, "fetchMix bucket B miss", e) }
+        } catch (e: Exception) { Log.d(TAG, "fetchMix bucket B miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
 
         // Bucket B2 — weight 2: top artists -> similar-artist top tracks
         try {
@@ -949,7 +949,7 @@ class GenerateRepository @Inject constructor(
             val d = call(mapOf("method" to "user.gettopartists", "user" to username(), "period" to period, "limit" to "30"))
             val lastFmTopArtists = GenerateJson.namesOf(d["topartists"]?.jsonObject?.get("artist"))
             if (lastFmTopArtists.isNotEmpty()) topArtists = lastFmTopArtists
-        } catch (e: Exception) { Log.d(TAG, "fetchMix bucket B2 top-artists miss", e) }
+        } catch (e: Exception) { Log.d(TAG, "fetchMix bucket B2 top-artists miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
 
         val bucketB2 = coroutineScope {
             topArtists.shuffled().take(3).map { artist ->
@@ -967,14 +967,14 @@ class GenerateRepository @Inject constructor(
                                         val d = call(mapOf("method" to "artist.gettoptracks", "artist" to saName, "limit" to maxOf(4, kotlin.math.ceil(total / 12.0).toInt()).toString(), "page" to page.toString()))
                                         GenerateJson.normalise(d["toptracks"]?.jsonObject?.get("track"))
                                     } catch (e: Exception) {
-                                        Log.d(TAG, "fetchMix similar-artist toptracks miss", e)
+                                        Log.d(TAG, "fetchMix similar-artist toptracks miss" + ": " + (e.message ?: e.javaClass.simpleName))
                                         emptyList()
                                     }
                                 }
                             }.awaitAll().flatten()
                         }
                         perArtist.forEach { result += Weighted(it, 2) }
-                    } catch (e: Exception) { Log.d(TAG, "fetchMix artist.getsimilar miss for $artist", e) }
+                    } catch (e: Exception) { Log.d(TAG, "fetchMix artist.getsimilar miss for $artist" + ": " + (e.message ?: e.javaClass.simpleName)) }
                     result
                 }
             }.awaitAll().flatten()
@@ -993,7 +993,7 @@ class GenerateRepository @Inject constructor(
                     val td2 = call(mapOf("method" to "tag.gettoptracks", "tag" to tag, "limit" to kotlin.math.ceil(total * 0.4).toInt().toString(), "page" to page.toString()))
                     GenerateJson.normalise(td2["tracks"]?.jsonObject?.get("track")).forEach { weighted += Weighted(it, 1) }
                 }
-            } catch (e: Exception) { Log.d(TAG, "fetchMix bucket C miss", e) }
+            } catch (e: Exception) { Log.d(TAG, "fetchMix bucket C miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
         }
         } // end Last.fm Buckets B/B2/C (supplementary only)
 
@@ -1046,7 +1046,7 @@ class GenerateRepository @Inject constructor(
                     val known = pool.mapTo(mutableSetOf()) { it.key }
                     pool = pool + extra.filter { it.key !in known }
                 }
-            } catch (e: Exception) { Log.d(TAG, "fetchMix YT fallback miss", e) }
+            } catch (e: Exception) { Log.d(TAG, "fetchMix YT fallback miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
         }
 
         // Fallback 2: Last.fm similar artists only when connected.
@@ -1059,9 +1059,9 @@ class GenerateRepository @Inject constructor(
                     try {
                         val d = call(mapOf("method" to "artist.gettoptracks", "artist" to saName, "limit" to "6"))
                         pool = pool + GenerateJson.normalise(d["toptracks"]?.jsonObject?.get("track"))
-                    } catch (e: Exception) { Log.d(TAG, "fetchMix fallback similar-artist miss", e) }
+                    } catch (e: Exception) { Log.d(TAG, "fetchMix fallback similar-artist miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
                 }
-            } catch (e: Exception) { Log.d(TAG, "fetchMix fallback miss", e) }
+            } catch (e: Exception) { Log.d(TAG, "fetchMix fallback miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
         }
 
         // Fallback 3: public charts guarantee a full mix for guest/offline.
@@ -1329,7 +1329,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "YouTube recommendation source unavailable", error)
+                Log.d(TAG, "YouTube recommendation source unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptyList()
             }
         }
@@ -1340,7 +1340,7 @@ class GenerateRepository @Inject constructor(
             try {
                 val lovedRes = call(mapOf("method" to "user.getlovedtracks", "user" to username(), "limit" to "200"))
                 GenerateJson.normalise(lovedRes["lovedtracks"]?.jsonObject?.get("track")).forEach { blacklist.add(it.key) }
-            } catch (e: Exception) { Log.d(TAG, "fetchRecommendations loved-tracks miss", e) }
+            } catch (e: Exception) { Log.d(TAG, "fetchRecommendations loved-tracks miss" + ": " + (e.message ?: e.javaClass.simpleName)) }
         }
         val savedPlaylistKeys = savedPlaylistTrackKeys()
 
@@ -1363,7 +1363,7 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "Last.fm recommendation engine unavailable", error)
+                Log.d(TAG, "Last.fm recommendation engine unavailable" + ": " + (error.message ?: error.javaClass.simpleName))
                 emptyList()
             }
         } else {
@@ -1569,7 +1569,7 @@ class GenerateRepository @Inject constructor(
                     recordHeard(it.name, it.artist, it.youtubeVideoIdOrNull(), it.key)
                 }
             } catch (e: Exception) {
-                Log.d(TAG, "fetchNeverHeardTracks loved tracks fetch failed", e)
+                Log.d(TAG, "fetchNeverHeardTracks loved tracks fetch failed" + ": " + (e.message ?: e.javaClass.simpleName))
             }
             try {
                 val recentRes = call(mapOf("method" to "user.getrecenttracks", "user" to username(), "limit" to "200"))
@@ -1578,7 +1578,7 @@ class GenerateRepository @Inject constructor(
                     recordHeard(it.name, it.artist, it.youtubeVideoIdOrNull(), it.key)
                 }
             } catch (e: Exception) {
-                Log.d(TAG, "fetchNeverHeardTracks recent tracks fetch failed", e)
+                Log.d(TAG, "fetchNeverHeardTracks recent tracks fetch failed" + ": " + (e.message ?: e.javaClass.simpleName))
             }
         }
 
@@ -1635,7 +1635,7 @@ class GenerateRepository @Inject constructor(
                 val discovery = fetchYouTubeDiscovery(tasteTracks.shuffled().take(10), limit = maxOf(40, total * 3))
                 candidatePool.addAll(discovery)
             } catch (e: Exception) {
-                Log.d(TAG, "Never-heard YT discovery failed", e)
+                Log.d(TAG, "Never-heard YT discovery failed" + ": " + (e.message ?: e.javaClass.simpleName))
             }
         }
 
@@ -1679,7 +1679,7 @@ class GenerateRepository @Inject constructor(
                     val tagTracks = fetchTagTracks(tag, limit = 20)
                     candidatePool.addAll(tagTracks)
                 } catch (e: Exception) {
-                    Log.d(TAG, "Never-heard tag tracks failed", e)
+                    Log.d(TAG, "Never-heard tag tracks failed" + ": " + (e.message ?: e.javaClass.simpleName))
                 }
             }
         }

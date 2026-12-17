@@ -350,7 +350,7 @@ class ThemeRepository @Inject constructor(
             mode = AccentMode.MANUAL,
             accentColorHex = "#E03030",
             useCustomFont = true,
-            liquidGlass = true,
+            liquidGlass = android.os.Build.VERSION.SDK_INT < 36,
             md3NavBar = false,
             hideNavTabs = false,
             isLastWaveTheme = false,

@@ -1713,8 +1713,12 @@ fun SettingsScreen(
                                             iconContainer = MaterialTheme.colorScheme.primaryContainer,
                                             iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                                             title = stringResource(R.string.settings_liquid_glass),
-                                            subtitle = stringResource(R.string.settings_liquid_glass_sub),
-                                            checked = theme?.liquidGlass ?: true,
+                                            subtitle = if (android.os.Build.VERSION.SDK_INT >= 36) {
+                                                "Off on Android 16+ to keep the Vulkan renderer stable and avoid GPU crashes"
+                                            } else {
+                                                stringResource(R.string.settings_liquid_glass_sub)
+                                            },
+                                            checked = theme?.liquidGlass == true,
                                             onCheckedChange = viewModel::setLiquidGlass,
                                             position = position,
                                             isHighlighted = (highlightedSettingId == "appearance.liquid_glass"),

@@ -108,3 +108,10 @@ signing/
 
 # Built release artifacts (published on GitHub Releases, not in git)
 release-apks/
+
+# Monorepo: desktop + hub build artifacts (sources in desktop/ and hub/)
+desktop/node_modules/
+desktop/target/
+desktop/dist/
+desktop/src-tauri/target/
+hub/onyx-hub*.exe

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Onyx Music",
+  "version": "1.6.28",
+  "identifier": "com.leothefleo49.onyxmusic.desktop",
+  "build": {
+    "beforeDevCommand": "bun run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "bun run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Onyx Music",
+        "width": 1100,
+        "height": 660,
+        "center": true,
+        "maximized": true,
+        "minWidth": 600,
+        "minHeight": 330,
+        "decorations": false,
+        "transparent": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "category": "Music",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": [
+      "assets/po_token.html"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "frameworks": [
+        "frameworks/Mpv.framework",
+        "frameworks/Avcodec.framework",
+        "frameworks/Avfilter.framework",
+        "frameworks/Avformat.framework",
+        "frameworks/Avutil.framework",
+        "frameworks/Swresample.framework",
+        "frameworks/Swscale.framework",
+        "frameworks/Mbedcrypto.framework",
+        "frameworks/Mbedtls.framework",
+        "frameworks/Mbedx509.framework"
+      ]
+    }
+  }
+}

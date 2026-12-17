@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "assets/po_token.html": "assets/po_token.html",
+      "resources/onyx-hub.exe": "onyx-hub.exe",
+      "resources/libmpv/": "libmpv/"
+    }
+  }
+}

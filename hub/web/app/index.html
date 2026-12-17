@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#08090c">
+  <meta name="description" content="Onyx Music on the web: your synced library, downloads and Jam rooms on any device.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Onyx">
+  <title>Onyx Music</title>
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/app/icon-192.png">
+  <link rel="apple-touch-icon" href="/app/apple-touch-icon.png">
+  <link rel="stylesheet" href="/app/app.css">
+</head>
+<body>
+<div id="app">
+
+  <header class="topbar">
+    <a class="brand" href="/app/" id="brand-link" aria-label="Onyx Music">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#b7f34a"/><path d="M12 9.2v13.6c0 .8.9 1.3 1.6.9l10-6.8c.6-.4.6-1.4 0-1.8l-10-6.8c-.7-.4-1.6.1-1.6.9z" fill="#0b0c10"/></svg>
+      <span class="brand-name">Onyx <em>Web</em></span>
+    </a>
+    <nav class="tabs hidden" id="tabs" aria-label="Sections">
+      <button class="tab active" data-tab="library">Library</button>
+      <button class="tab" data-tab="downloads">Downloads</button>
+      <button class="tab" data-tab="jam">Jam</button>
+      <button class="tab" data-tab="account">Devices</button>
+    </nav>
+    <div class="top-actions">
+      <button id="sync-pill" class="sync-pill hidden" title="Sync status">
+        <span class="sync-dot" id="sync-dot"></span><span id="sync-text">Synced</span>
+      </button>
+      <button id="install-btn" class="btn small primary hidden" title="Install Onyx Web as an app">Install</button>
+    </div>
+  </header>
+
+  <main id="main">
+
+    <!-- Sign in / register -->
+    <section id="auth-view" class="view auth-view">
+      <div class="auth-card">
+        <div class="auth-hero">
+          <svg class="hero-mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="18" fill="#b7f34a"/><path d="M24 18.4v27.2c0 1.6 1.8 2.6 3.2 1.8l20-13.6c1.2-.8 1.2-2.8 0-3.6l-20-13.6c-1.4-.8-3.2.2-3.2 1.8z" fill="#0b0c10"/></svg>
+          <div>
+            <h1>Onyx <span>Music</span></h1>
+            <p class="muted">Your playlists, downloads and Jam rooms from Onyx Hub, in any browser.</p>
+          </div>
+        </div>
+        <div class="auth-switch" role="tablist">
+          <button id="auth-tab-login" class="auth-tab active" type="button">Sign in</button>
+          <button id="auth-tab-register" class="auth-tab" type="button">Create account</button>
+        </div>
+        <form id="auth-form" class="auth-form" autocomplete="on" novalidate>
+          <label class="field">
+            <span>Username</span>
+            <input id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="your Onyx username" required>
+          </label>
+          <label class="field hidden" id="auth-display-field">
+            <span>Display name</span>
+            <input id="auth-display" name="displayName" type="text" autocomplete="name" placeholder="Shown on other devices">
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="auth-password" name="password" type="password" autocomplete="current-password" placeholder="At least 8 characters" required>
+          </label>
+          <label class="field">
+            <span>This device's name</span>
+            <input id="auth-device" name="deviceName" type="text" autocomplete="off" maxlength="64">
+          </label>
+          <p id="auth-error" class="form-error hidden" role="alert"></p>
+          <button id="auth-submit" class="btn primary wide" type="submit">Sign in</button>
+        </form>
+        <p class="auth-foot muted">Use the same Onyx account as your phone and PC. New devices can also join with the account password; nothing else needs to be installed.</p>
+      </div>
+    </section>
+
+    <!-- Library -->
+    <section id="library-view" class="view hidden">
+      <div class="library-layout">
+        <aside class="playlists-pane" id="playlists-pane">
+          <div class="pane-head">
+            <h2>Your library</h2>
+            <button id="refresh-lib" class="icon-btn" title="Sync now" aria-label="Sync now">⟳</button>
+          </div>
+          <input id="playlist-filter" class="input" type="search" placeholder="Filter playlists" autocomplete="off">
+          <div id="playlist-list" class="playlist-list"></div>
+        </aside>
+        <section class="tracks-pane" id="tracks-pane">
+          <div id="playlist-empty" class="empty">
+            <div class="empty-art">♪</div>
+            <p>Pick a playlist from your library to start listening.</p>
+          </div>
+          <div id="playlist-head" class="playlist-head hidden">
+            <button id="back-to-playlists" class="btn small mobile-only" type="button">← Playlists</button>
+            <div class="playlist-head-row">
+              <div class="cover big" id="playlist-cover"></div>
+              <div class="ph-meta">
+                <div class="eyebrow" id="playlist-kind">PLAYLIST</div>
+                <h1 id="playlist-title"></h1>
+                <div id="playlist-sub" class="muted"></div>
+                <div class="ph-actions">
+                  <button id="play-all" class="btn primary" type="button">▶ Play</button>
+                  <button id="shuffle-all" class="btn" type="button">⤨ Shuffle</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="track-tools" class="track-tools hidden">
+            <input id="track-filter" class="input" type="search" placeholder="Filter songs in this playlist" autocomplete="off">
+            <span id="track-count" class="muted"></span>
+          </div>
+          <div id="track-list" class="track-list"></div>
+          <button id="show-more-tracks" class="btn wide hidden" type="button">Show more</button>
+        </section>
+      </div>
+    </section>
+
+    <!-- Downloads -->
+    <section id="downloads-view" class="view hidden">
+      <div class="page">
+        <div class="page-head">
+          <div>
+            <div class="eyebrow">ONYX HUB</div>
+            <h1>Downloads</h1>
+            <p class="muted" id="downloads-sub">Tracks downloaded on your other devices, streamed from your Hub.</p>
+          </div>
+          <button id="play-downloads" class="btn primary" type="button">▶ Play all</button>
+        </div>
+        <div id="downloads-list" class="track-list"></div>
+        <button id="show-more-downloads" class="btn wide hidden" type="button">Show more</button>
+      </div>
+    </section>
+
+    <!-- Jam -->
+    <section id="jam-view" class="view hidden">
+      <div class="page">
+        <div id="jam-join" class="jam-join">
+          <div class="jam-hero">
+            <div class="eyebrow">LASTWAVE JAM</div>
+            <h1>Join a Jam room</h1>
+            <p class="muted">Listen along with whoever is hosting on Onyx Music. Enter the room code they shared with you. No app install needed.</p>
+          </div>
+          <form id="jam-join-form" class="jam-form" novalidate>
+            <label class="field">
+              <span>Room code</span>
+              <input id="jam-code" type="text" inputmode="text" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="e.g. AB12CD" required>
+            </label>
+            <label class="field">
+              <span>Your name in the room</span>
+              <input id="jam-name" type="text" maxlength="32" placeholder="Listener" required>
+            </label>
+            <p id="jam-error" class="form-error hidden" role="alert"></p>
+            <button class="btn primary wide" type="submit">Join room</button>
+          </form>
+          <p class="muted small">Jam rooms are hosted on <code>jam.clashgram.org</code>. Anyone with the code can listen; host or co-host controls depend on the room mode.</p>
+        </div>
+
+        <div id="jam-room" class="jam-room hidden">
+          <div class="jam-top">
+            <div class="jam-top-left">
+              <span id="jam-room-pill" class="pill">Room</span>
+              <span id="jam-status" class="status">Offline</span>
+            </div>
+            <div class="jam-top-right">
+              <button id="jam-enable" class="btn small primary hidden" type="button">🔊 Tap to listen</button>
+              <button id="jam-leave" class="btn small danger" type="button">Leave</button>
+            </div>
+          </div>
+          <div class="jam-grid">
+            <div class="jam-stage">
+              <div class="now-card">
+                <div class="now-art-wrap">
+                  <img id="jam-art" class="now-art" alt="" hidden>
+                  <div id="jam-art-ph" class="now-art-ph">♪</div>
+                </div>
+                <div class="now-info">
+                  <div id="jam-now-label" class="eyebrow">Waiting for the host</div>
+                  <h2 id="jam-title">Nothing playing yet</h2>
+                  <div id="jam-artist" class="muted">The room will start when the host presses play.</div>
+                  <div id="jam-stage-empty" class="stage-note hidden"></div>
+                  <div class="seek-row">
+                    <span id="jam-pos" class="time">0:00</span>
+                    <input id="jam-seek" class="range" type="range" min="0" max="1000" value="0" aria-label="Seek">
+                    <span id="jam-dur" class="time">0:00</span>
+                  </div>
+                  <div class="now-controls">
+                    <button id="jam-prev" class="icon-btn big" type="button" aria-label="Previous">⏮</button>
+                    <button id="jam-play" class="play-btn" type="button" aria-label="Play">▶</button>
+                    <button id="jam-next" class="icon-btn big" type="button" aria-label="Next">⏭</button>
+                    <span id="jam-mode-pill" class="pill subtle">Host controls</span>
+                  </div>
+                </div>
+              </div>
+              <div class="jam-youtube-wrap">
+                <div id="jam-yt-holder" class="yt-holder jam-slot"></div>
+                <p class="muted small">Playback in the browser uses the YouTube player. Some uploads block embedded playback; those still play in the host's Onyx app.</p>
+              </div>
+            </div>
+            <div class="jam-side">
+              <div class="panel">
+                <div class="panel-head"><h3>Up next</h3><span id="jam-queue-count" class="muted">0</span></div>
+                <div id="jam-queue" class="jam-queue"><div class="msg sys">The host hasn't shared a queue yet.</div></div>
+              </div>
+              <div class="panel">
+                <div class="panel-head"><h3>In the room</h3><span id="jam-people-count" class="muted">0</span></div>
+                <div id="jam-people" class="jam-people"><div class="msg sys">Nobody here yet.</div></div>
+              </div>
+              <div class="panel chat-panel">
+                <div class="panel-head"><h3>Chat</h3></div>
+                <div id="jam-chat" class="jam-chat"><div class="msg sys">No messages yet. Say hi.</div></div>
+                <form id="jam-chat-form" class="chat-form">
+                  <input id="jam-chat-input" class="input" type="text" maxlength="500" placeholder="Message the room" autocomplete="off">
+                  <button class="btn small primary" type="submit">Send</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Account / devices -->
+    <section id="account-view" class="view hidden">
+      <div class="page account-page">
+        <div class="page-head">
+          <div>
+            <div class="eyebrow">ONYX HUB</div>
+            <h1>Devices &amp; sync</h1>
+            <p class="muted" id="account-sub">—</p>
+          </div>
+          <button id="account-sync" class="btn primary" type="button">⟳ Sync now</button>
+        </div>
+
+        <div class="account-grid">
+          <div class="card">
+            <h3>Signed in</h3>
+            <div class="kv"><span>Account</span><b id="acct-name">—</b></div>
+            <div class="kv"><span>This device</span><b id="acct-device">—</b></div>
+            <div class="kv"><span>Server</span><b id="acct-server">—</b></div>
+            <div class="kv"><span>Last sync</span><b id="acct-last-sync">—</b></div>
+            <div class="kv"><span>Library</span><b id="acct-library">—</b></div>
+            <div class="card-actions">
+              <button id="account-signout" class="btn danger" type="button">Sign out</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Now playing on other devices</h3>
+            <div id="other-devices-now" class="other-now"><p class="muted">Nothing playing on your other Onyx devices right now.</p></div>
+          </div>
+
+          <div class="card wide-card">
+            <h3>Devices on this account</h3>
+            <div id="device-list" class="device-list"></div>
+          </div>
+
+          <div class="card wide-card">
+            <h3>Install Onyx Web</h3>
+            <p class="muted" id="install-help">Add Onyx to your home screen for a full-screen app with an icon. On iPhone or iPad, open this page in Safari, tap Share, then <b>Add to Home Screen</b>. On Android or desktop Chrome/Edge, use the Install button in the top bar or the browser's Install app menu.</p>
+            <div class="card-actions">
+              <button id="account-install" class="btn hidden" type="button">Install app</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Persistent local player bar -->
+  <footer id="player" class="player hidden" aria-label="Player">
+    <div id="queue-drawer" class="queue-drawer hidden">
+      <div class="panel-head"><h3>Queue</h3><button id="queue-close" class="icon-btn small" type="button" aria-label="Close queue">✕</button></div>
+      <div id="queue-list" class="queue-list"></div>
+    </div>
+    <div class="player-inner">
+      <div class="np">
+        <div class="np-art-wrap">
+          <img id="np-art" class="np-art" alt="" hidden>
+          <div id="np-art-ph" class="np-art-ph">♪</div>
+          <div id="yt-box" class="yt-holder np-yt hidden"></div>
+        </div>
+        <div class="np-meta">
+          <div id="np-title" class="np-title">Nothing playing</div>
+          <div id="np-artist" class="np-artist">Pick a song from your library</div>
+        </div>
+      </div>
+      <div class="player-center">
+        <div class="player-controls">
+          <button id="btn-shuffle" class="icon-btn small" type="button" title="Shuffle" aria-label="Shuffle">⤨</button>
+          <button id="btn-prev" class="icon-btn" type="button" title="Previous" aria-label="Previous">⏮</button>
+          <button id="btn-play" class="play-btn" type="button" title="Play" aria-label="Play">▶</button>
+          <button id="btn-next" class="icon-btn" type="button" title="Next" aria-label="Next">⏭</button>
+          <button id="btn-repeat" class="icon-btn small" type="button" title="Repeat" aria-label="Repeat">↻</button>
+        </div>
+        <div class="seek-row">
+          <span id="pos-time" class="time">0:00</span>
+          <input id="seek" class="range" type="range" min="0" max="1000" value="0" aria-label="Seek">
+          <span id="dur-time" class="time">0:00</span>
+        </div>
+      </div>
+      <div class="player-right">
+        <button id="btn-queue" class="icon-btn" type="button" title="Queue" aria-label="Queue">☰</button>
+        <div class="volume-wrap">
+          <button id="btn-mute" class="icon-btn small" type="button" title="Mute" aria-label="Mute">🔊</button>
+          <input id="volume" class="range vol" type="range" min="0" max="100" value="80" aria-label="Volume">
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</div>
+
+<!-- Single YouTube IFrame player: JS floats this element over the active slot (player bar or Jam view). -->
+<div id="yt-holder" class="yt-holder floating parked" aria-hidden="true"><div id="yt-player"></div></div>
+<audio id="audio" preload="metadata"></audio>
+<script src="/app/app.js" defer></script>
+</body>
+</html>

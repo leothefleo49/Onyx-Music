@@ -365,6 +365,11 @@ fun isDeviceGlassCapable(): Boolean {
     val view = LocalView.current
     if (view.isInEditMode) return false
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+    // Android 16+ renders HWUI with Skia Vulkan on many devices. The liquid-glass
+    // offscreen blur/lens backdrops put heavy pressure on that pipeline (Samsung
+    // One UI 8.5/Android 17 native SIGBUS in libhwui RenderThread + hundreds of MB
+    // of GPU textures), so glass stays off there unless a future release proves safe.
+    if (Build.VERSION.SDK_INT >= 36) return false
     if (!view.isHardwareAccelerated) return false
     val context = LocalContext.current
     val am = remember(context) {

@@ -151,6 +151,11 @@ class FeedRepository @Inject constructor(
     private val artistEntityCache = ConcurrentHashMap<String, FeedArtist>()
     private val verifiedAlbumCache = ConcurrentHashMap<String, FeedAlbum>()
     private val verifiedAlbumMisses = ConcurrentHashMap.newKeySet<String>()
+    // Keep the Spotify-seeded discovery seed stable for 20 minutes so repeated
+    // Home loads reuse the cached recommendation matches instead of firing a
+    // fresh batch of YouTube searches with a random seed every refresh.
+    @Volatile private var stickyDiscoverySeedVideoId: String? = null
+    @Volatile private var stickyDiscoverySeedAtMs: Long = 0L
 
     init {
         restoreFeedCaches()
@@ -439,11 +444,25 @@ class FeedRepository @Inject constructor(
         }
 
         val spotifySeeds = recommendationRepository.isSpotifyActive()
-        val discoverySeeds = (ytLikedSongs + ytRecentSongs + regularPicks + localQuickPicks)
+        val discoveryPool = (ytLikedSongs + ytRecentSongs + regularPicks + localQuickPicks)
             .filter { it.videoId.isNotBlank() }
-            .shuffled(random)
-            .distinctBy { ArtistHelper.primaryArtist(it.artist).lowercase() }
-            .take(if (spotifySeeds) 1 else 3)
+        val stickySeed = if (spotifySeeds) {
+            stickyDiscoverySeedVideoId
+                ?.takeIf { System.currentTimeMillis() - stickyDiscoverySeedAtMs < 20 * 60_000L }
+                ?.let { id -> discoveryPool.firstOrNull { it.videoId == id } }
+        } else null
+        val discoverySeeds = if (stickySeed != null) {
+            listOf(stickySeed)
+        } else {
+            discoveryPool
+                .shuffled(random)
+                .distinctBy { ArtistHelper.primaryArtist(it.artist).lowercase() }
+                .take(if (spotifySeeds) 1 else 3)
+        }
+        if (spotifySeeds && stickySeed == null && discoverySeeds.isNotEmpty()) {
+            stickyDiscoverySeedVideoId = discoverySeeds.first().videoId
+            stickyDiscoverySeedAtMs = System.currentTimeMillis()
+        }
         val discoveryDef = async(Dispatchers.IO) {
             discoverySeeds.map { seed ->
                 async {
@@ -849,9 +868,10 @@ class FeedRepository @Inject constructor(
             .distinctBy { "${it.artist.trim().lowercase()}_${it.title.trim().lowercase()}" }
             .filter { !it.browseId.isNullOrBlank() }
             // Cover-art backfill: a card without a real cover is dropped, so
-            // resolve the album page once to grab its artwork before dropping (2s budget).
-            .take(14)
-        val recentAlbums = (withTimeoutOrNull(2_000L) {
+            // resolve the album page once to grab its artwork before dropping (1.5s budget).
+            // Keep the set small: each page is a large InnerTube browse response.
+            .take(8)
+        val recentAlbums = (withTimeoutOrNull(1_500L) {
             coroutineScope {
                 recentAlbumCandidates.map { album ->
                     async(Dispatchers.IO) {
@@ -917,25 +937,12 @@ class FeedRepository @Inject constructor(
             }
         val radioSeed = personalRadioSeed ?: (quickPicks + homeSongs + charts).firstOrNull { it.videoId.isNotBlank() }
             ?: (quickPicks + homeSongs + charts).firstOrNull()
+        // Reuse the discovery batch when it was for this seed. If discovery
+        // timed out or picked another seed, fall back to the single radio search
+        // below instead of launching a second batch of Spotify->YouTube matches.
         val radioTracks = discoveryResults.firstOrNull { it.first.videoId == radioSeed?.videoId }?.second
             ?.takeIf { it.isNotEmpty() }
-            ?: radioSeed?.takeIf { it.videoId.isNotBlank() }?.let { seed ->
-                try {
-                    withTimeoutOrNull(2_500L) {
-                        recommendationRepository.relatedFor(
-                            seedVideoId = seed.videoId,
-                            title = seed.title,
-                            artist = seed.artist,
-                            limit = 15,
-                            durationSeconds = seed.durationSeconds,
-                        )
-                    }
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (_: Exception) {
-                    emptyList()
-                }
-            }.orEmpty()
+            .orEmpty()
         val radioArtist = radioSeed?.artist ?: topArtist
         val radioFallback = if (radioTracks.isEmpty() && !radioArtist.isNullOrBlank()) {
             try {

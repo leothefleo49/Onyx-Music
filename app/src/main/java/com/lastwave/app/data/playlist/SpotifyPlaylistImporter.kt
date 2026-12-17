@@ -60,7 +60,12 @@ class SpotifyPlaylistImporter @Inject constructor(
     @Volatile private var userPlaylistsCache: Pair<Long, List<SpotifyUserPlaylist>>? = null
     private val playlistCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ExternalPlaylistResult>>()
     private val playlistCountCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
+    // Pathfinder GraphQL and the REST Web API (api.spotify.com) have separate
+    // quotas. A 429 from /v1/me/playlists used to trip the global flag and skip
+    // the Pathfinder Home-feed fetch entirely (so generated/prompted playlists
+    // never appeared). Keep the Web API backoff separate.
     private val rateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val webApiRateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val dynamicHashes = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val homeSpT: String = java.util.UUID.randomUUID().toString().replace("-", "")
     private val cacheTtlMs = 20L * 1000L
@@ -68,6 +73,9 @@ class SpotifyPlaylistImporter @Inject constructor(
 
     fun isRateLimited(nowMs: Long = System.currentTimeMillis()): Boolean =
         nowMs < rateLimitedUntilMs.get()
+
+    fun isWebApiRateLimited(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < webApiRateLimitedUntilMs.get()
 
     fun invalidateCache(playlistId: String? = null) {
         if (playlistId.isNullOrBlank()) {
@@ -190,9 +198,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val pathfinder = fetchViaPathfinder(id, token, clientToken, onPageLoaded)
                 val looksTruncatedAtPage1 = pathfinder != null && pathfinder.rows.size == 100
                 if (pathfinder == null) {
-                    fetchPlaylistViaWebApi(id, token)
+                    if (!isWebApiRateLimited()) fetchPlaylistViaWebApi(id, token) else null
                 } else if (looksTruncatedAtPage1) {
-                    val webApi = runCatching { fetchPlaylistViaWebApi(id, token) }.getOrNull()
+                    val webApi = if (!isWebApiRateLimited()) runCatching { fetchPlaylistViaWebApi(id, token) }.getOrNull() else null
                     if (webApi != null && webApi.rows.size > pathfinder.rows.size) webApi else pathfinder
                 } else {
                     pathfinder
@@ -201,7 +209,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Authenticated playlist fetch failed, falling back to Web API / embed: ${e.message}")
-                runCatching { fetchPlaylistViaWebApi(id, token) }.getOrNull()
+                if (!isWebApiRateLimited()) runCatching { fetchPlaylistViaWebApi(id, token) }.getOrNull() else null
             }
             if (apiResult != null && apiResult.rows.isNotEmpty()) {
                 putPlaylistCache(id, apiResult)
@@ -510,7 +518,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val deduped = collected.distinctBy { it.id }
                 // Enrich missing counts / snapshot_id / owner from Web API in 1-2 fast calls
                 // when any playlist omitted trackCount or snapshotId (common on libraryV3).
-                if (resolveMissingCounts && !isRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
+                if (resolveMissingCounts && !isRateLimited() && !isWebApiRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
                     val webMeta = runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
                         .associateBy { it.id }
                     if (webMeta.isNotEmpty()) {
@@ -531,7 +539,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 } else {
                     deduped
                 }
-            } else if (!isRateLimited()) {
+            } else if (!isRateLimited() && !isWebApiRateLimited()) {
                 fetchUserPlaylistsViaWebApi(token)
             } else {
                 userPlaylistsCache?.second ?: emptyList()
@@ -540,13 +548,13 @@ class SpotifyPlaylistImporter @Inject constructor(
             // playlists surfaced on Home) do not all appear in libraryV3. Pull
             // playlist cards from the Home feed too and append any not already in
             // the library list."
-            val homePlaylists = if (!isRateLimited()) {
-                runCatching { fetchHomeGeneratedPlaylists(token, clientToken) }.getOrDefault(emptyList())
-            } else emptyList()
+            // Pathfinder-only guard: a REST Web API 429 must never skip this.
+            val homePlaylists = runCatching { fetchHomeGeneratedPlaylists(token, clientToken) }.getOrDefault(emptyList())
             Log.i(
                 TAG,
                 "Spotify playlists refreshed: library=${libraryPlaylists.size} home=${homePlaylists.size} " +
-                    "homeNames=${homePlaylists.take(6).joinToString(" | ") { it.name }}",
+                    "pathfinderLimited=${isRateLimited()} webLimited=${isWebApiRateLimited()} " +
+                    "homeNames=${homePlaylists.take(8).joinToString(" | ") { it.name }}",
             )
             val rawPlaylists = if (homePlaylists.isEmpty()) {
                 libraryPlaylists
@@ -607,7 +615,9 @@ class SpotifyPlaylistImporter @Inject constructor(
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Failed to fetch user Spotify playlists: ${e.message}")
-            userPlaylistsCache?.second ?: runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
+            userPlaylistsCache?.second ?: if (!isWebApiRateLimited()) {
+                runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
+            } else emptyList()
         }
     }
 
@@ -620,16 +630,20 @@ class SpotifyPlaylistImporter @Inject constructor(
         token: String,
         clientToken: String?,
     ): List<SpotifyUserPlaylist> {
-        if (isRateLimited()) return emptyList()
+        if (isRateLimited()) {
+            Log.i(TAG, "home feed skipped: pathfinder rate-limited")
+            return emptyList()
+        }
+        val operation = com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION
         val hash = runCatching {
-            com.lastwave.app.data.spotify.SpotifyWebPlayer.findHash(
-                client,
-                com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION,
-            )
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
+            com.lastwave.app.data.spotify.SpotifyWebPlayer.findHash(client, operation)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (hash == null) {
+            Log.w(TAG, "home feed skipped: no persisted-query hash for '$operation' found in player bundles")
+            return emptyList()
+        }
         val timeZone = runCatching { java.util.TimeZone.getDefault()?.id }.getOrNull()
             ?.takeIf { it.isNotBlank() } ?: "UTC"
-        val operation = com.lastwave.app.data.spotify.SpotifyWebPlayer.HOME_OPERATION
         // Spotify's Home operation variables gained fields over time (facet can
         // be null, newer bundles expect teaserEligible). Try the current shape
         // first and fall back to the richer shape when the first returns no data.
@@ -638,16 +652,25 @@ class SpotifyPlaylistImporter @Inject constructor(
             """{"homeEndUserIntegration":"INTEGRATION_WEB_PLAYER","timeZone":"$timeZone","sp_t":"$homeSpT","facet":null,"sectionItemsLimit":10,"teaserEligible":false}""",
         )
         var parsed: List<SpotifyUserPlaylist> = emptyList()
-        for (variables in variableVariants) {
-            val body = pathfinderGet(operation, variables, hash, token, clientToken)
-                ?: pathfinderPostHome(variables, hash, token, clientToken)
-            parsed = parseHomePlaylists(body.orEmpty())
-            if (parsed.isNotEmpty()) break
+        for ((index, variables) in variableVariants.withIndex()) {
+            val getBody = pathfinderGet(operation, variables, hash, token, clientToken)
+            val body = getBody ?: pathfinderPostHome(variables, hash, token, clientToken)
+            val parsedNow = parseHomePlaylists(body.orEmpty())
+            Log.i(
+                TAG,
+                "home feed variant ${index + 1}: via=${if (getBody != null) "GET" else "POST"} " +
+                    "chars=${body?.length ?: 0} hasSections=${body?.contains("sectionContainer") == true} " +
+                    "parsed=${parsedNow.size}",
+            )
+            if (parsedNow.isNotEmpty()) {
+                parsed = parsedNow
+                break
+            }
         }
         Log.i(
             TAG,
             if (parsed.isEmpty()) "home feed returned no playlist cards"
-            else "home feed parsed ${parsed.size} playlists: ${parsed.take(8).joinToString(" | ") { "${it.name} (${it.id})" }}",
+            else "home feed parsed ${parsed.size} playlists: ${parsed.take(12).joinToString(" | ") { "${it.name} (${it.id})" }}",
         )
         return parsed
     }
@@ -678,8 +701,15 @@ class SpotifyPlaylistImporter @Inject constructor(
                     rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfterSec * 1000L)
                     return@use null
                 }
-                if (!response.isSuccessful) return@use null
-                response.body?.string()?.takeIf { it.contains("\"data\"") }
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "home POST failed HTTP ${response.code}")
+                    return@use null
+                }
+                val responseBody = response.body?.string().orEmpty()
+                if (!responseBody.contains("\"data\"")) {
+                    Log.w(TAG, "home POST returned no data: ${responseBody.take(180)}")
+                }
+                responseBody.takeIf { it.contains("\"data\"") }
             }
         }.getOrNull()
     }
@@ -1059,7 +1089,7 @@ class SpotifyPlaylistImporter @Inject constructor(
             return@withContext SpotifyLikedFetchResult(entries, isComplete = true)
         }
         // Fallback to standard Spotify Web API /v1/me/tracks if Pathfinder hash rotated or truncated
-        val webResult = if (!isRateLimited()) fetchLikedSongsViaWebApiWithStatus(token) else null
+        val webResult = if (!isRateLimited() && !isWebApiRateLimited()) fetchLikedSongsViaWebApiWithStatus(token) else null
         if (webResult != null && (webResult.isComplete || webResult.entries.size > entries.size)) {
             return@withContext webResult
         }
@@ -1087,6 +1117,7 @@ class SpotifyPlaylistImporter @Inject constructor(
     }
 
     private fun fetchUserPlaylistsViaWebApi(token: String): List<SpotifyUserPlaylist> {
+        if (isWebApiRateLimited()) return emptyList()
         val out = mutableListOf<SpotifyUserPlaylist>()
         var nextUrl: String? = "https://api.spotify.com/v1/me/playlists?limit=50"
         var pages = 0
@@ -1102,7 +1133,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 client.newCall(req).execute().use { resp ->
                     if (resp.code == 429) {
                         val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 60L
-                        rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
+                        webApiRateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
                         return@use null
                     }
                     if (resp.isSuccessful) resp.body?.string() else null
@@ -1136,6 +1167,7 @@ class SpotifyPlaylistImporter @Inject constructor(
     }
 
     private fun fetchPlaylistViaWebApi(id: String, token: String): ExternalPlaylistResult? {
+        if (isWebApiRateLimited()) return null
         val metaReq = Request.Builder()
             .url("https://api.spotify.com/v1/playlists/$id?fields=name,owner(display_name),images,snapshot_id")
             .header("Authorization", "Bearer $token")
@@ -1167,7 +1199,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 client.newCall(req).execute().use { resp ->
                     if (resp.code == 429) {
                         val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 60L
-                        rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
+                        webApiRateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
                         Log.w(TAG, "Web API playlist tracks rate-limited (HTTP 429) — backing off ${retryAfter}s")
                         return@use null
                     }
@@ -1256,6 +1288,7 @@ class SpotifyPlaylistImporter @Inject constructor(
     }
 
     private fun fetchLikedSongsViaWebApiWithStatus(token: String): SpotifyLikedFetchResult {
+        if (isWebApiRateLimited()) return SpotifyLikedFetchResult(emptyList(), isComplete = false)
         val entries = mutableListOf<SpotifyLikedTrackEntry>()
         var nextUrl: String? = "https://api.spotify.com/v1/me/tracks?limit=50"
         var pages = 0
@@ -1272,7 +1305,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 client.newCall(req).execute().use { resp ->
                     if (resp.code == 429) {
                         val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 60L
-                        rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
+                        webApiRateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
                         return@use null
                     }
                     if (resp.isSuccessful) resp.body?.string() else null

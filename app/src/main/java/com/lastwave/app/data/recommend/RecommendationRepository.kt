@@ -26,12 +26,44 @@ class RecommendationRepository @Inject constructor(
     private val settingsPreferences: SettingsPreferences,
     private val spotifyPreferences: SpotifyPreferences,
 ) {
+    // Spotify-seeded discovery matches each recommended song to YouTube with a
+    // search. Matching up to 24 candidates per seed (x2 calls per Home refresh)
+    // produced ~70 InnerTube searches and a GC storm. Match a smaller set and
+    // cache per seed so pull-to-refresh / other shelves reuse the result.
+    private val relatedCache =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<YouTubeMusicTrack>>>()
+    private val relatedCacheTtlMs = 15 * 60_000L
+    private val relatedCacheLimit = 48
+
     suspend fun relatedFor(
         seedVideoId: String?,
         title: String,
         artist: String,
         limit: Int = 20,
         durationSeconds: Int? = null,
+    ): List<YouTubeMusicTrack> {
+        // Deliberately independent of `limit`: the Home feed can ask for 24
+        // while "Because you listen" asks for 15 for the same seed.
+        val cacheKey = "${seedVideoId.orEmpty().lowercase()}|${title.trim().lowercase()}|" +
+            artist.trim().lowercase()
+        val now = System.currentTimeMillis()
+        relatedCache[cacheKey]?.takeIf { now - it.first < relatedCacheTtlMs }?.let { return it.second.take(limit) }
+        val result = computeRelatedFor(seedVideoId, title, artist, limit, durationSeconds)
+        if (result.isNotEmpty()) {
+            if (relatedCache.size >= relatedCacheLimit) {
+                relatedCache.entries.minByOrNull { it.value.first }?.let { relatedCache.remove(it.key) }
+            }
+            relatedCache[cacheKey] = System.currentTimeMillis() to result
+        }
+        return result
+    }
+
+    private suspend fun computeRelatedFor(
+        seedVideoId: String?,
+        title: String,
+        artist: String,
+        limit: Int,
+        durationSeconds: Int?,
     ): List<YouTubeMusicTrack> {
         if (isSpotifyActive()) {
             val matched = spotifyTracks(title, artist, durationSeconds, limit)
@@ -107,7 +139,7 @@ class RecommendationRepository @Inject constructor(
     private companion object {
         const val TAG = "RecommendationRepository"
         const val MAX_CONCURRENT_MATCHES = 4
-        const val MAX_MATCHES_PER_CALL = 24
+        const val MAX_MATCHES_PER_CALL = 8
         val FEAT_REGEX = Regex("""\b(feat|ft|featuring)\b""", RegexOption.IGNORE_CASE)
     }
 }
