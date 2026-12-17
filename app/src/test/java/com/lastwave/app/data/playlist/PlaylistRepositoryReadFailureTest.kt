@@ -68,6 +68,7 @@ class PlaylistRepositoryReadFailureTest {
         fileExportHelper = mockk(relaxed = true)
         publicMirror = mockk(relaxed = true)
         repository = PlaylistRepository(
+            appContext = mockk(relaxed = true),
             dao = dao,
             fileExportHelper = fileExportHelper,
             exportEvents = mockk(relaxed = true),

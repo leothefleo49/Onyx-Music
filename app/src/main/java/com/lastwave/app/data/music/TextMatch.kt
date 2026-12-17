@@ -156,7 +156,10 @@ internal object TextMatch {
         "bossanova", "acoustic",
     )
 
-    const val SEVERE_DURATION_DRIFT_SEC = 30
+    // 15s still allows normal YouTube-vs-Spotify padding differences while
+    // rejecting a genuinely different shorter/longer recording (e.g. the 89s
+    // "MONTAGEM SANTA FÈ" vs the 106s "MONTAGEM SANTA FE 2").
+    const val SEVERE_DURATION_DRIFT_SEC = 15
     /** Official music videos by the verified artist can carry longer dramatic intros/outros. */
     const val VERIFIED_ARTIST_MAX_DURATION_DRIFT_SEC = 75
     const val RUNTIME_CONFIRM_DRIFT_SEC = 5
@@ -480,7 +483,9 @@ internal object TextMatch {
         val common = wantedTokens.intersect(candidateTokens)
         if (common.size == wantedTokens.size || common.size == candidateTokens.size) {
             val extraWords = (wantedTokens + candidateTokens) - common
-            if (extraWords.all { it in allAllowedNoise || (wantedTokens.size >= 2 && it.all(Char::isDigit)) }) {
+            // Numeric title tokens ("2", "3", "Pt. 2") distinguish different
+            // songs: "MONTAGEM SANTA FE" must never satisfy "MONTAGEM SANTA FE 2".
+            if (extraWords.all { it in allAllowedNoise }) {
                 return true
             }
         }

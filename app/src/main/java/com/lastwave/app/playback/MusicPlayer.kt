@@ -189,6 +189,7 @@ class MusicPlayer @Inject constructor(
     internal val audioEffectsEngine: AudioEffectsEngine,
     internal val applicationScope: CoroutineScope,
     internal val downloadedTrackDao: dagger.Lazy<com.lastwave.app.data.local.db.DownloadedTrackDao>,
+    private val downloadManager: dagger.Lazy<com.lastwave.app.data.download.TrackDownloadManager>,
     internal val usbDacMonitor: UsbDacMonitor,
     internal val exclusiveUsbOutput: ExclusiveUsbOutput,
     private val songPlayStatsRepository: dagger.Lazy<com.lastwave.app.data.repository.SongPlayStatsRepository>,
@@ -494,6 +495,7 @@ class MusicPlayer @Inject constructor(
     private var resumeAfterStopPositionMs: Long? = null
     /** One-shot start position override consumed by the next [resume] call. */
     private var resumeStartOverrideMs: Long? = null
+    private val downloadRepairsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     val stopPlaybackOnTaskRemoved: Boolean
         get() = stopPlaybackOnTaskRemovedPref
     internal var activePlayer: ExoPlayer? = null
@@ -5005,9 +5007,9 @@ class MusicPlayer @Inject constructor(
         if (expected == null) return false
         val currentItem = runCatching { player.currentMediaItem }.getOrNull() ?: return false
 
-        // Actively rendering audio is the authoritative source of playback truth
-        if (player.isPlaying) return true
-
+        // Never treat "some item is playing" as a match: while a manual skip is
+        // resolving the new queue item, ExoPlayer is still on the OLD item and
+        // must not hijack the new track's position/duration.
         val currentIndex = runCatching { player.currentMediaItemIndex }.getOrNull() ?: -1
         if (currentIndex >= 0 && currentIndex == _state.value.currentIndex && currentIndex in 0 until player.mediaItemCount) {
             return true
@@ -5089,7 +5091,7 @@ class MusicPlayer @Inject constructor(
         }
         if (!exclusiveUsbOutput.isActive() && playerDelegate.isInitialized()) {
             val playbackState = player.playbackState
-            val currentMediaMatch = isCurrentMediaMatch(player, _state.value.current) || player.isPlaying
+            val currentMediaMatch = isCurrentMediaMatch(player, _state.value.current)
             if (currentMediaMatch && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING)) {
                 val exoPos = player.currentPosition.coerceAtLeast(0L)
                 if (playbackState == Player.STATE_BUFFERING && playheadPosMs == 0L && exoPos > 1_500L) {
@@ -5100,7 +5102,7 @@ class MusicPlayer @Inject constructor(
                 playheadMoving = playing && playbackState == Player.STATE_READY
                 val dur = _state.value.durationMs
                 return if (dur > 0L) exoPos.coerceAtMost(dur) else exoPos
-            } else if (playbackState == Player.STATE_ENDED) {
+            } else if (playbackState == Player.STATE_ENDED && currentMediaMatch) {
                 val dur = if (_state.value.durationMs > 0L) _state.value.durationMs else player.duration.coerceAtLeast(0L)
                 playheadPosMs = dur
                 playheadWallMs = now
@@ -8300,7 +8302,49 @@ class MusicPlayer @Inject constructor(
             ?: recordedMs?.takeIf { it > 0L }
             ?: return false
         val toleranceMs = maxOf(4_000L, (expectedMs * 0.05).toLong())
-        return kotlin.math.abs(actualMs - expectedMs) > toleranceMs
+        val mismatch = kotlin.math.abs(actualMs - expectedMs) > toleranceMs
+        if (mismatch) healMismatchedLocalDownload(track)
+        return mismatch
+    }
+
+    /**
+     * A wrong downloaded file (e.g. the old 134s "HONEYPIE FUNK" stored for
+     * HONEY PIE FUNK) should not stay in Downloads forever. Remove it as soon
+     * as playback proves the mismatch, and automatically re-download the
+     * correct version using the track's exact video identity (unless the
+     * system Data Saver is active).
+     */
+    private fun healMismatchedLocalDownload(track: PlayableTrack) {
+        val key = "${track.title.trim().lowercase()}|${track.artist.trim().lowercase()}"
+        if (!downloadRepairsInFlight.add(key)) return
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching {
+                val manager = downloadManager.get()
+                val removed = manager.removeDownloadedTrack(track.title, track.artist)
+                val redownload = networkMonitor.isCurrentlyConnected() &&
+                    !networkMonitor.isSystemDataSaverEnabled()
+                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                    category = "PLAYBACK",
+                    action = "download_repair",
+                    expected = "local download matches '${track.title}' by '${track.artist}'",
+                    actual = "removed=$removed redownload=$redownload",
+                    target = "$track.title - $track.artist",
+                    result = "repaired",
+                )
+                if (redownload) {
+                    manager.downloadTrack(
+                        title = track.title,
+                        artist = track.artist,
+                        album = track.album,
+                        artworkUrl = track.artworkUrl,
+                        videoId = track.videoId?.takeIf { it.isNotBlank() },
+                        durationMs = track.durationMs?.takeIf { it > 5_000L },
+                    )
+                }
+            }.onFailure { error ->
+                android.util.Log.w("MusicPlayer", "Failed to repair mismatched download for '${track.title}'", error)
+            }
+        }
     }
 
     private suspend fun resolveLocalDownloadedAudioStream(
@@ -12565,7 +12609,7 @@ class MusicPlayer @Inject constructor(
         // TIME_UNSET (buffering / container not parsed yet): that reset froze
         // the bar at 0:00 and disabled seeking until the next event.
         val dur = effectiveDuration(player.duration, player, previous.durationMs)
-        val currentMediaMatch = isCurrentMediaMatch(player, previous.current) || player.isPlaying
+        val currentMediaMatch = isCurrentMediaMatch(player, previous.current)
         val pos = if (!exclusiveUsbOutput.isActive() && player.playbackState != Player.STATE_IDLE && currentMediaMatch) {
             settleSeekPosition(player.currentPosition.coerceAtLeast(0L)).let { raw ->
                 if (previous.positionMs == 0L && player.playbackState == Player.STATE_BUFFERING && raw > 1_500L) 0L else raw

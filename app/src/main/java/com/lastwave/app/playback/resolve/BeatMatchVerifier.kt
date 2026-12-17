@@ -60,6 +60,8 @@ internal data class BeatMatchMemorySnapshot(
      * Schema version of the rejection/identity verdicts. Bump when matching
      * logic fixes a class of false negatives so stale rejections are discarded.
      * v2: Topic-channel artist credits fix (Release - Topic).
+     * v3: Rematch gate fix (numeric title tokens + 15s drift) invalidates
+     *     wrong cached identity verdicts from the old 30s/digit-ignoring gate.
      */
     val verdictVersion: Int = 0,
 )
@@ -117,7 +119,7 @@ internal object BeatMatchVerifier {
     }
     @Volatile private var memoryWriter: ((String) -> Unit)? = null
     @Volatile private var lastPersistedMemory: String? = null
-    private const val VERDICT_VERSION = 2
+    private const val VERDICT_VERSION = 3
 
     /**
      * Wires persistence (MusicPlayer points this at the playback SharedPreferences).

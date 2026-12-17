@@ -1568,9 +1568,51 @@ class TrackDownloadManager @Inject constructor(
                                 )
                             }
                         }
-                        videoId?.takeIf { it.isNotBlank() }?.let { candidateTracks[it] =
-                            preloadedBestMatch?.takeIf { match -> match.videoId == it }
-                                ?: YouTubeMusicTrack(videoId = it, title = finalTitle, artist = finalArtist)
+                        var trustedExplicitId: String? = null
+                        videoId?.takeIf { it.isNotBlank() }?.let { explicit ->
+                            // Pinned playlist rows from older versions can carry a
+                            // wrong id (e.g. "MONTAGEM SANTA FÈ" for "MONTAGEM
+                            // SANTA FE 2"). Verify the stored id's metadata with
+                            // the same strict gate before trusting it; reject and
+                            // rematch when it describes a different recording.
+                            val playableMetadata = if (explicit == recentlyPlayedId) {
+                                null
+                            } else {
+                                runCatching {
+                                    kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                                        innerTube.fetchSongDetails(explicit)
+                                    }
+                                }.getOrNull()
+                            }
+                            val metadataMatches = explicit == recentlyPlayedId ||
+                                playableMetadata == null ||
+                                isPlausibleDownloadCandidate(
+                                    candidate = playableMetadata.copy(videoId = explicit),
+                                    title = finalTitle,
+                                    artist = lookupArtist,
+                                    expectedDurationMs = callerDurationMs,
+                                    explicitVideoId = null,
+                                )
+                            if (metadataMatches) {
+                                trustedExplicitId = explicit
+                                candidateTracks[explicit] =
+                                    preloadedBestMatch?.takeIf { match -> match.videoId == explicit }
+                                        ?: YouTubeMusicTrack(videoId = explicit, title = finalTitle, artist = finalArtist)
+                            } else {
+                                android.util.Log.w(
+                                    "TrackDownloadManager",
+                                    "Rejected stored videoId $explicit for $finalTitle by $finalArtist " +
+                                        "('${playableMetadata?.title}' by '${playableMetadata?.artist}', " +
+                                        "${playableMetadata?.durationSeconds}s); rematching",
+                                )
+                                FlightRecorder.record(
+                                    category = "DOWNLOAD",
+                                    action = "download.rematch",
+                                    target = "$finalTitle - $finalArtist",
+                                    detail = "rejectedVideoId=$explicit candidate='${playableMetadata?.title}' by '${playableMetadata?.artist}'",
+                                    result = "rematching",
+                                )
+                            }
                         }
                         preloadedBestMatch?.takeIf(isPlausibleTrack)?.let { match ->
                             candidateTracks.putIfAbsent(match.videoId, match)
@@ -1621,7 +1663,7 @@ class TrackDownloadManager @Inject constructor(
                             }
                         }
                         val trustedCandidateIds = buildSet {
-                            listOfNotNull(recentlyPlayedId, videoId, preloadedBestMatch?.videoId)
+                            listOfNotNull(recentlyPlayedId, trustedExplicitId, preloadedBestMatch?.videoId)
                                 .map { it.trim() }
                                 .filter { it.isNotEmpty() }
                                 .forEach(::add)

@@ -350,6 +350,14 @@ internal fun MusicPlayer.takeOverPlayback(
         val alreadyAudible = player.currentMediaItemIndex == index &&
             player.currentMediaItem?.mediaId == expectedMediaId &&
             (player.isPlaying || player.currentPosition > 1_500L)
+        if (forceRestart || startPositionMs <= 0L) {
+            val snapshot = _state.value
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "track_start",
+                detail = "track='${snapshot.current?.title.orEmpty().take(60)}' index=$index start=${startPositionMs.coerceAtLeast(0L)}ms audible=$alreadyAudible",
+                result = if (alreadyAudible && !forceRestart) "continued" else "from_start",
+            )
+        }
         if (!alreadyAudible || forceRestart) {
             val safeStart = startPositionMs.coerceAtLeast(0L)
             if (safeStart > 0L) {
@@ -551,6 +559,16 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
             return
         }
 
+        // A manual skip/tap on an unresolved item used to leave the OLD song
+        // audibly playing while the new track resolved, with ExoPlayer's old
+        // duration/position still driving the seek bar. Silence the old item
+        // immediately; the new track starts at 0:00 as soon as it is ready.
+        if (playerDelegate.isInitialized() &&
+            player.currentMediaItemIndex != index &&
+            (player.isPlaying || player.playWhenReady)
+        ) {
+            runCatching { player.pause() }
+        }
         val expectedMediaId = mediaItem.mediaId
         val targetStartPos = startPositionMs.coerceAtLeast(0L)
         resetPlayhead(targetStartPos, track.playheadKey())

@@ -1,5 +1,6 @@
 package com.lastwave.app.data.playlist
 
+import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import com.lastwave.app.data.local.db.SavedPlaylistDao
@@ -13,7 +14,9 @@ import com.lastwave.app.data.generate.toGenerated
 import com.lastwave.app.data.generate.toStored
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.music.InnerTubeMusicApi
+import com.lastwave.app.data.music.TextMatch
 import com.lastwave.app.util.FileExportHelper
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -93,6 +96,7 @@ const val DETECTED_SONGS_TITLE = "Detected Songs"
 
 @Singleton
 class PlaylistRepository @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val dao: SavedPlaylistDao,
     private val fileExportHelper: FileExportHelper,
     private val exportEvents: PlaylistExportEvents,
@@ -265,6 +269,185 @@ class PlaylistRepository @Inject constructor(
     private companion object {
         const val MAX_BACKFILL_LOOKUPS_PER_LAUNCH = 12
         const val MAX_BACKFILL_PLAYLISTS_PER_LAUNCH = 6
+        // Covers the two newest 20-track playlists in one foreground session so
+        // freshly poisoned songs heal on the first launch after updating.
+        const val MAX_REPAIR_CHECKS_PER_LAUNCH = 40
+        const val REPAIR_PREFS_NAME = "playlist_video_repair"
+        const val REPAIR_PREFS_KEY = "verified_pinned_v3"
+    }
+
+    private val videoIdRepairOnce = AtomicBoolean(false)
+    private val verifiedPinnedLock = Any()
+    private var verifiedPinnedLoaded = false
+    private var verifiedPinnedDirty = false
+    private val verifiedPinnedKeys = HashSet<String>()
+    private val repairPrefs by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        runCatching { appContext.getSharedPreferences(REPAIR_PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
+    }
+
+    private fun GeneratedTrack.mayNeedPinnedVideoRepair(): Boolean =
+        !isLocalFile() && name.isNotBlank() && youtubeVideoIdOrNull() != null
+
+    private fun pinnedVerifyKey(videoId: String, track: GeneratedTrack): String {
+        val titleArtist = "${track.name.trim().lowercase()}|${track.artist.trim().lowercase()}"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(titleArtist.toByteArray(Charsets.UTF_8))
+        return videoId + ":" + digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun isPinnedVerified(key: String): Boolean = synchronized(verifiedPinnedLock) {
+        if (!verifiedPinnedLoaded) {
+            verifiedPinnedLoaded = true
+            val stored = runCatching { repairPrefs?.getStringSet(REPAIR_PREFS_KEY, emptySet()) }
+                .getOrNull()
+                .orEmpty()
+            verifiedPinnedKeys.clear()
+            verifiedPinnedKeys.addAll(stored)
+        }
+        key in verifiedPinnedKeys
+    }
+
+    private fun markPinnedVerified(key: String) = synchronized(verifiedPinnedLock) {
+        if (verifiedPinnedKeys.add(key)) verifiedPinnedDirty = true
+    }
+
+    private fun flushVerifiedPinned() = synchronized(verifiedPinnedLock) {
+        if (!verifiedPinnedDirty) return@synchronized
+        val copy = HashSet(verifiedPinnedKeys)
+        runCatching {
+            repairPrefs?.edit()?.putStringSet(REPAIR_PREFS_KEY, copy)?.apply()
+        }
+        verifiedPinnedDirty = false
+    }
+
+    /**
+     * Self-heals pinned videoIds that were learned/imported by older matching
+     * gates (e.g. "MONTAGEM SANTA FÈ" pinned for "MONTAGEM SANTA FE 2").
+     * Runs after startup on the newest playlists first, strictly bounded,
+     * verifies stored metadata against the current strict catalog gate, and
+     * replaces proven mismatches across every playlist holding the song.
+     * Playback also validates stored ids on demand, so older rows heal even
+     * before this rolling background pass reaches them.
+     */
+    private fun repairMismatchedVideoIdsOnce(loaded: List<SavedPlaylist>) {
+        if (loaded.none { playlist -> playlist.tracks.any { it.mayNeedPinnedVideoRepair() } }) return
+        if (!videoIdRepairOnce.compareAndSet(false, true)) return
+        exportScope.launch {
+            try {
+                kotlinx.coroutines.delay(22_000L)
+                if (!com.lastwave.app.util.AppVisibility.isVisible) {
+                    videoIdRepairOnce.set(false)
+                    return@launch
+                }
+                val rt = Runtime.getRuntime()
+                if (((rt.totalMemory() - rt.freeMemory()) * 100L / rt.maxMemory().coerceAtLeast(1L)) >= 75L) {
+                    videoIdRepairOnce.set(false)
+                    return@launch
+                }
+                var checked = 0
+                var fixed = 0
+                var unresolved = 0
+                val budget = MAX_REPAIR_CHECKS_PER_LAUNCH
+                outer@ for (playlist in loaded.sortedByDescending { it.createdAtMillis }) {
+                    for (track in playlist.tracks) {
+                        if (checked >= budget) break@outer
+                        if (!track.mayNeedPinnedVideoRepair()) continue
+                        if (!com.lastwave.app.util.AppVisibility.isVisible) break@outer
+                        val pinnedId = track.youtubeVideoIdOrNull() ?: continue
+                        val verifyKey = pinnedVerifyKey(pinnedId, track)
+                        if (isPinnedVerified(verifyKey)) continue
+                        checked++
+                        val expectedMs = track.durationMs?.takeIf { it > 0L }
+                        val candidate = runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(5_500L) { innerTube.fetchSongDetails(pinnedId) }
+                        }.getOrNull()
+                        if (candidate == null) {
+                            // Metadata unavailable (offline/timeout): retry on a later launch.
+                            unresolved++
+                            kotlinx.coroutines.delay(120L)
+                            continue
+                        }
+                        val matches = TextMatch.isCatalogCandidate(
+                            candidate = candidate,
+                            title = track.name,
+                            artist = track.artist,
+                            expectedDurationMs = expectedMs,
+                            allowLabelRuntimeOverride = true,
+                        )
+                        if (matches) {
+                            markPinnedVerified(verifyKey)
+                            kotlinx.coroutines.delay(120L)
+                            continue
+                        }
+                        val replacement = runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                                innerTube.findBestMatchOrNull(
+                                    title = track.name,
+                                    artist = track.artist,
+                                    prefetchStreams = false,
+                                    expectedDurationMs = expectedMs,
+                                )
+                            }
+                        }.getOrNull()
+                        val replacementValid = replacement != null &&
+                            replacement.videoId.isNotBlank() &&
+                            replacement.videoId != pinnedId &&
+                            TextMatch.isCatalogCandidate(
+                                candidate = replacement,
+                                title = track.name,
+                                artist = track.artist,
+                                expectedDurationMs = expectedMs,
+                                allowLabelRuntimeOverride = true,
+                            )
+                        if (replacementValid && replacement != null) {
+                            val changed = pinVideoIdForSong(track, replacement.videoId, replaceVideoId = pinnedId)
+                            if (changed > 0) {
+                                fixed++
+                                markPinnedVerified(pinnedVerifyKey(replacement.videoId, track))
+                                _changes.tryEmit(Unit)
+                                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_BACKGROUND,
+                                    action = "playlist.videoIdRepair",
+                                    expected = "pinned id for '${track.name}' matches its metadata",
+                                    actual = "replaced $pinnedId ('${candidate.title}', ${candidate.durationSeconds}s) " +
+                                        "with ${replacement.videoId}",
+                                    target = playlist.title,
+                                    result = "fixed",
+                                )
+                            } else {
+                                unresolved++
+                            }
+                        } else {
+                            unresolved++
+                            com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                                category = com.lastwave.app.diagnostics.FlightRecorder.CAT_BACKGROUND,
+                                action = "playlist.videoIdRepair",
+                                expected = "pinned id for '${track.name}' matches its metadata",
+                                actual = "mismatch $pinnedId ('${candidate.title}', ${candidate.durationSeconds}s); " +
+                                    "no strict replacement found",
+                                target = playlist.title,
+                                result = "unresolved",
+                            )
+                        }
+                        flushVerifiedPinned()
+                        kotlinx.coroutines.delay(150L)
+                    }
+                }
+                flushVerifiedPinned()
+                com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                    category = com.lastwave.app.diagnostics.FlightRecorder.CAT_BACKGROUND,
+                    action = "playlist.videoIdRepair",
+                    expected = "verify up to $budget pinned ids",
+                    actual = "checked=$checked fixed=$fixed unresolved=$unresolved",
+                    result = if (fixed > 0) "ok:$fixed" else "checked:$checked",
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (e: Exception) {
+                Log.e(TAG, "Pinned videoId repair failed; will retry next launch", e)
+                videoIdRepairOnce.set(false)
+            }
+        }
     }
 
 
@@ -321,7 +504,10 @@ class PlaylistRepository @Inject constructor(
                 runCatching { entity.toDomain() }.getOrNull()
             }
                 .sortedByDescending { it.createdAtMillis }
-                .also { backfillMissingVideoIdsOnce(it) }
+                .also {
+                    backfillMissingVideoIdsOnce(it)
+                    repairMismatchedVideoIdsOnce(it)
+                }
         }
 
     suspend fun getById(id: Long): SavedPlaylist? {

@@ -104,7 +104,7 @@ class TopicArtistCreditsTest {
             assertNull(BeatMatchVerifier.storedIdIdentity("NxUf5zU0tME", "honey"))
 
             // Current-version verdicts still survive a restart untouched.
-            val fresh = """{"confirmed":{"honey":"NxUf5zU0tME"},"rejected":{"honey":["BAD_TAKE"]},"previews":{},"identity":{"BAD_TAKE@@honey":false},"verdictVersion":2}"""
+            val fresh = """{"confirmed":{"honey":"NxUf5zU0tME"},"rejected":{"honey":["BAD_TAKE"]},"previews":{},"identity":{"BAD_TAKE@@honey":false},"verdictVersion":3}"""
             BeatMatchVerifier.hydrateMemory(fresh)
             assertTrue("BAD_TAKE" in BeatMatchVerifier.rejectedVideoIdsFor(null, "honey"))
             assertEquals(false, BeatMatchVerifier.storedIdIdentity("BAD_TAKE", "honey"))
