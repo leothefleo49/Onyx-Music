@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "lastwave"
-version = "1.6.32"
+version = "1.6.33"
 dependencies = [
  "aes",
  "axum",

@@ -152,14 +152,26 @@ class AndroidAutoMediaLibrary @Inject constructor(
             .trim()
         val state = player.state.value
 
-        // Restart/replay commands (e.g. Tesla/Grok "restart the song") need no
-        // network lookup and must never advance to another track.
-        if (normalized in RESTART_PHRASES || stripped in RESTART_PHRASES) {
-            if (state.current != null) {
-                player.seekTo(0L)
-                player.resume()
-                return true
+        // Restart/replay commands (Grok/Assistant/Tesla: "go back to the
+        // beginning of the song", "start the song over", "restart the track"...)
+        // need no network lookup and must never advance to another track.
+        if (VoicePlaybackCommandPolicy.isRestartCommand(cleanQuery)) {
+            val current = state.current
+            if (current != null) {
+                val restarted = player.restartCurrentTrack()
+                com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                    action = "voice_restart",
+                    detail = "track='${current.title}' pos=${state.positionMs}ms query='${cleanQuery.take(80)}'",
+                    result = if (restarted) "restarted" else "not_restarted",
+                )
+                return restarted
             }
+            com.lastwave.app.diagnostics.FlightRecorder.recordPlayback(
+                action = "voice_restart",
+                detail = "query='${cleanQuery.take(80)}'",
+                result = "no_current_track",
+            )
+            return false
         }
         val searchQuery = stripped.takeIf { it.isNotBlank() && it != normalized } ?: cleanQuery
 
@@ -177,8 +189,7 @@ class AndroidAutoMediaLibrary @Inject constructor(
             if (index >= 0) {
                 currentCoroutineContext().ensureActive()
                 if (index == state.currentIndex) {
-                    player.seekTo(0L)
-                    player.resume()
+                    player.restartCurrentTrack()
                 } else {
                     player.seekToQueueItem(index)
                 }
@@ -398,21 +409,5 @@ class AndroidAutoMediaLibrary @Inject constructor(
         private const val SEARCH_PREFIX = "search:"
         private const val MAX_CACHED_SEARCHES = 6
         private const val MAX_SEARCH_RESULTS = 30
-        private val RESTART_PHRASES = setOf(
-            "restart",
-            "restart song",
-            "restart this song",
-            "restart the song",
-            "replay",
-            "replay song",
-            "replay this song",
-            "restart the track",
-            "replay this track",
-            "start over",
-            "start the song over",
-            "from the beginning",
-            "play again",
-            "play it again",
-        )
     }
 }

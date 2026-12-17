@@ -8,6 +8,7 @@ import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.music.InnerTubeMusicApi
 import com.lastwave.app.data.music.YouTubeMusicTrack
+import com.lastwave.app.data.music.TextMatch
 import com.lastwave.app.data.music.YouTubePlaylistResult
 import com.lastwave.app.data.music.distinctPlaylistSongs
 import com.lastwave.app.data.playlist.ExternalTrackRow
@@ -227,13 +228,23 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             try {
                 val result = if (isDeezer) {
                     val dz = multiSourceSearch.fetchDeezerPlaylist(playlistId)
+                    var resolvedDzTracks = dz?.tracks.orEmpty()
                     if (dz != null && dz.tracks.isNotEmpty()) {
                         resolvedTitle = dz.title.ifBlank { resolvedTitle }
                         resolvedAuthor = dz.author?.takeIf(String::isNotBlank) ?: resolvedAuthor
                         resolvedArt = dz.artworkUrl ?: resolvedArt
+                        // Carry over exact YouTube identities from a saved local copy of
+                        // this playlist (if any) before falling back to lazy search.
+                        val savedLookup = loadSavedVideoIdLookup()
+                        resolvedDzTracks = dz.tracks.map { track ->
+                            if (track.videoId.isNotBlank()) track
+                            else track.copy(
+                                videoId = savedVideoIdFor(track.title, track.artist, null, savedLookup).orEmpty(),
+                            )
+                        }
                         // Show ALL Deezer tracks immediately (~200ms!); MusicPlayer resolves audio on tap!
                         showTracks(
-                            tracks = dz.tracks,
+                            tracks = resolvedDzTracks,
                             displayTitle = resolvedTitle,
                             displayAuthor = resolvedAuthor,
                             displayArtwork = resolvedArt,
@@ -241,7 +252,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                             stillLoading = false,
                         )
                     }
-                    dz
+                    dz?.copy(tracks = resolvedDzTracks)
                 } else if (isSpotify) {
                     // Frame-1 instant display for Spotify Liked Songs using already-cached likes!
                     if (isSpotifyLiked) {
@@ -312,9 +323,14 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     totalRows.forEach { row ->
                         spotifyMetaByKey[metaKey(row.title, row.artist)] = row
                     }
+                    // Reuse the exact YouTube videoIds already pinned in a saved
+                    // local copy of this playlist. Search-only resolution used to
+                    // pick slowed covers / re-uploads for underground funk tracks
+                    // whose official upload is buried below derivative results.
+                    val savedLookup = loadSavedVideoIdLookup()
                     val workingTracks = totalRows.map { row ->
                         YouTubeMusicTrack(
-                            videoId = "",
+                            videoId = savedVideoIdFor(row.title, row.artist, row.spotifyId, savedLookup).orEmpty(),
                             title = row.title,
                             artist = row.artist,
                             album = row.album,
@@ -337,7 +353,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
                     // instead of holding the playlist in a 15-second loading state for 100+ tracks;
                     // MusicPlayer resolves any track lazily on tap with beat verification!
                     val limiter = Semaphore(6)
-                    val firstWave = totalRows.indices.take(6).toList()
+                    val firstWave = totalRows.indices.take(6).filter { workingTracks[it].videoId.isBlank() }
                     if (firstWave.isNotEmpty()) {
                         val updates = coroutineScope {
                             firstWave.map { idx ->
@@ -605,24 +621,64 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist
         var count = 0
         tracks.forEach { t ->
+            val meta = spotifyMetaByKey[metaKey(t.title, t.artist)]
             downloadManager.downloadTrack(
                 title = t.title,
                 artist = t.artist,
-                album = t.album ?: playlist?.title,
-                artworkUrl = t.artworkUrl,
+                album = t.album ?: meta?.album ?: playlist?.title,
+                artworkUrl = t.artworkUrl ?: meta?.artworkUrl,
+                // Tracks shown here already carry exact videoIds when a saved
+                // local copy exists; unknown rows fall back to the download
+                // manager's strict multi-source (YouTube/Audius/SoundCloud) chain.
                 videoId = t.videoId.takeIf { it.isNotBlank() },
-                durationMs = t.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                durationMs = meta?.durationMs ?: t.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
             )
             count++
         }
         return count
     }
 
+    private suspend fun loadSavedVideoIdLookup(): SavedVideoIdLookup = withContext(Dispatchers.IO) {
+        val bySpotifyId = HashMap<String, String>()
+        val byKey = HashMap<String, String>()
+        val playlists = runCatching { playlistRepository.getAll() }.getOrDefault(emptyList())
+        for (playlist in playlists) {
+            for (track in playlist.tracks) {
+                val videoId = track.youtubeVideoIdOrNull() ?: continue
+                track.spotifyId?.trim()?.takeIf { it.isNotBlank() }?.let { spotifyId ->
+                    bySpotifyId.putIfAbsent(spotifyId.lowercase(Locale.ROOT), videoId)
+                }
+                byKey.putIfAbsent(savedTrackKey(track.name, track.artist), videoId)
+            }
+        }
+        SavedVideoIdLookup(bySpotifyId, byKey)
+    }
+
+    private data class SavedVideoIdLookup(
+        val bySpotifyId: Map<String, String>,
+        val byKey: Map<String, String>,
+    )
+
+    private fun savedTrackKey(title: String, artist: String): String =
+        "${TextMatch.normalize(title)}|${TextMatch.normalize(artist)}"
+
+    private fun savedVideoIdFor(
+        title: String,
+        artist: String,
+        spotifyId: String?,
+        lookup: SavedVideoIdLookup,
+    ): String? {
+        spotifyId?.trim()?.takeIf { it.isNotBlank() }?.let { id ->
+            lookup.bySpotifyId[id.lowercase(Locale.ROOT)]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return lookup.byKey[savedTrackKey(title, artist)]?.takeIf { it.isNotBlank() }
+    }
+
     private fun metaKey(title: String, artist: String): String =
         "${title.trim().lowercase(Locale.US)}|${artist.trim().lowercase(Locale.US)}"
 
     private fun GeneratedTrack.toYouTubeMusicTrack(): YouTubeMusicTrack = YouTubeMusicTrack(
-        videoId = if (url.startsWith("http")) "" else url,
+        videoId = youtubeVideoIdOrNull().orEmpty(),
         title = name,
         artist = artist,
         album = album,

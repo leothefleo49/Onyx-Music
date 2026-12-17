@@ -91,7 +91,7 @@ class StreamingQualityPolicyTest {
     }
 
     @Test fun providerAttemptOrderNeverExceedsLossyCaps() {
-        assertEquals(listOf(QUALITY_MP3_320, QUALITY_DATA_SAVER), getQualityAttemptOrder(QUALITY_MP3_320))
+        assertEquals(listOf(QUALITY_MP3_320), getQualityAttemptOrder(QUALITY_MP3_320))
         assertEquals(listOf(QUALITY_DATA_SAVER), getQualityAttemptOrder(QUALITY_DATA_SAVER))
         assertFalse(QUALITY_DOLBY_ATMOS in getQualityAttemptOrder(QUALITY_MAX_HI_RES))
     }

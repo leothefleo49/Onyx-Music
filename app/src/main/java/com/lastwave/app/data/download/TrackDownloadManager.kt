@@ -120,6 +120,7 @@ class TrackDownloadManager @Inject constructor(
     internal val flacTranscoder: ModuleFlacTranscoder,
     internal val losslessMusicApi: LosslessMusicApi,
     internal val audiusApi: com.lastwave.app.data.music.AudiusApi,
+    internal val soundCloudApi: SoundCloudApi,
 ) {
     companion object {
         const val CHANNEL_ID = "lastwave_downloads"
@@ -572,7 +573,12 @@ class TrackDownloadManager @Inject constructor(
         return false
     }
 
-    suspend fun isTrackDownloaded(title: String, artist: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun isTrackDownloaded(
+        title: String,
+        artist: String,
+        expectedDurationMs: Long? = null,
+        externalCatalog: Boolean = false,
+    ): Boolean = withContext(Dispatchers.IO) {
         val key = makeDownloadKey(title, artist)
         val existing = runCatching {
             downloadedTrackDao.findByTrackKey(key)
@@ -598,7 +604,20 @@ class TrackDownloadManager @Inject constructor(
                     f.exists() && f.length() > 0
                 }.getOrDefault(false)
             }
-            if (fileStillPresent) return@withContext true
+            if (fileStillPresent) {
+                if (externalCatalog && expectedDurationMs != null && expectedDurationMs > 5_000L && existing.durationMs > 5_000L) {
+                    val tolerance = maxOf(4_000L, (expectedDurationMs * 0.05).toLong())
+                    if (kotlin.math.abs(existing.durationMs - expectedDurationMs) > tolerance) {
+                        android.util.Log.i(
+                            "TrackDownloadManager",
+                            "Existing download '${existing.title}' (${existing.durationMs}ms) does not match catalog " +
+                                "duration ${expectedDurationMs}ms; allowing re-download",
+                        )
+                        return@withContext false
+                    }
+                }
+                return@withContext true
+            }
         }
         // Removed from history: the file may still be on disk, but offer
         // Download again so the user can bring it back into the list.
@@ -993,6 +1012,7 @@ class TrackDownloadManager @Inject constructor(
                 // advertised a bit depth nothing had measured yet.
                 var formatBadge = "FLAC"
                 var isLossless = false
+                var knownBitrateKbps: Int? = null
                 // Capture the caller's duration before the local var below
                 // shadows the parameter: the recording-mismatch veto needs the
                 // real catalog length even when no match was preloaded.
@@ -1101,6 +1121,7 @@ class TrackDownloadManager @Inject constructor(
                         }
 
                         if (losslessStream != null && losslessStream.url.isNotBlank()) {
+                            knownBitrateKbps = losslessStream.bitrateKbps?.takeIf { it > 0 }
                             if (isDashUrl(losslessStream.url, losslessStream.mimeType)) {
                                 val parsedDash = parseTidalDashManifest(losslessStream.url)
                                 if (parsedDash != null) {
@@ -1510,23 +1531,13 @@ class TrackDownloadManager @Inject constructor(
                         val ytResolveBudgetMs = 60_000L
                         val candidateTracks = linkedMapOf<String, YouTubeMusicTrack>()
                         val isPlausibleTrack: (YouTubeMusicTrack) -> Boolean = { track ->
-                            track.videoId.isNotBlank() && (
-                                track.videoId == videoId ||
-                                    TextMatch.isSafeTitleMatch(track.title, finalTitle, lookupArtist) ||
-                                    // Official uploads often append "(Official Video)",
-                                    // a featured credit or a remaster tag. A verified
-                                    // artist plus a runtime that is not a different
-                                    // recording is a safe download source.
-                                    (
-                                        lookupArtist.isNotBlank() &&
-                                            TextMatch.isVerifiedArtistMatch(track.artist, lookupArtist, track.title) &&
-                                            !TextMatch.isSevereDurationMismatch(
-                                                expectedMs = callerDurationMs,
-                                                candidateSec = track.durationSeconds,
-                                                hasVerifiedArtistMatch = true,
-                                            )
-                                        )
-                                )
+                            isPlausibleDownloadCandidate(
+                                candidate = track,
+                                title = finalTitle,
+                                artist = lookupArtist,
+                                expectedDurationMs = callerDurationMs,
+                                explicitVideoId = videoId,
+                            )
                         }
                         // A row that just played already proved which upload is
                         // the right recording. Reuse that identity before any
@@ -1567,7 +1578,11 @@ class TrackDownloadManager @Inject constructor(
                         // Broad search is capped inside (10 merged candidates);
                         // the 60s resolve budget below bounds the slow path.
                         runCatching {
-                            innerTube.findDownloadCandidates(finalTitle, lookupArtist)
+                            innerTube.findDownloadCandidates(
+                                finalTitle,
+                                lookupArtist,
+                                expectedDurationMs = callerDurationMs,
+                            )
                         }.getOrDefault(emptyList()).filter(isPlausibleTrack).forEach { track ->
                             candidateTracks.putIfAbsent(track.videoId, track)
                         }
@@ -1584,18 +1599,10 @@ class TrackDownloadManager @Inject constructor(
                                 .filter { track ->
                                     track.videoId.isNotBlank() &&
                                         track.videoId !in candidateTracks &&
-                                        (
-                                            TextMatch.isSafeTitleMatch(track.title, finalTitle, lookupArtist) ||
-                                                (
-                                                    lookupArtist.isNotBlank() &&
-                                                        TextMatch.isVerifiedArtistMatch(track.artist, lookupArtist, track.title) &&
-                                                        !TextMatch.isSevereDurationMismatch(
-                                                            expectedMs = callerDurationMs,
-                                                            candidateSec = track.durationSeconds,
-                                                            hasVerifiedArtistMatch = true,
-                                                        )
-                                                    )
-                                            )
+                                        isPlausibleTrack(track)
+                                }
+                                .sortedByDescending { track ->
+                                    TextMatch.matchScore(track, finalTitle, lookupArtist, callerDurationMs)
                                 }
                                 .take(4)
                                 .forEach { track -> candidateTracks.putIfAbsent(track.videoId, track) }
@@ -1603,11 +1610,39 @@ class TrackDownloadManager @Inject constructor(
                         // Last resort: legacy single strict match (kept for metadata only).
                         if (candidateTracks.isEmpty()) {
                             runCatching {
-                                innerTube.findBestMatch(finalTitle, lookupArtist, prefetchStreams = false)
+                                innerTube.findBestMatch(
+                                    finalTitle,
+                                    lookupArtist,
+                                    prefetchStreams = false,
+                                    expectedDurationMs = callerDurationMs,
+                                )
                             }.getOrNull()?.takeIf(isPlausibleTrack)?.let { track ->
                                 candidateTracks.putIfAbsent(track.videoId, track)
                             }
                         }
+                        val trustedCandidateIds = buildSet {
+                            listOfNotNull(recentlyPlayedId, videoId, preloadedBestMatch?.videoId)
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .forEach(::add)
+                        }
+                        val orderedCandidates = candidateTracks.values.sortedWith(
+                            compareBy<YouTubeMusicTrack> { track ->
+                                when {
+                                    track.videoId in trustedCandidateIds -> 0
+                                    TextMatch.isCatalogCandidate(
+                                        candidate = track,
+                                        title = finalTitle,
+                                        artist = lookupArtist,
+                                        expectedDurationMs = callerDurationMs,
+                                        allowLabelRuntimeOverride = true,
+                                    ) -> 1
+                                    else -> 2
+                                }
+                            }.thenByDescending { track ->
+                                TextMatch.matchScore(track, finalTitle, lookupArtist, callerDurationMs)
+                            },
+                        )
                         // Last source before giving up: Audius serves a
                         // complete 320 kbps MP3, and unlike YouTube it does not
                         // need a video identity. Strict title + artist match
@@ -1654,10 +1689,33 @@ class TrackDownloadManager @Inject constructor(
                                 durationMs = audiusTrack?.durationMs ?: 0L
                             }
                         }
-                        if (candidateTracks.isEmpty() && audiusStream == null) {
-                            throw IOException("No YouTube match found for $finalTitle by $finalArtist")
-                        }
                         var pickedStream: com.lastwave.app.data.music.YouTubeAudioStream? = audiusStream
+                        var soundCloudTrack: SoundCloudApi.Track? = null
+                        if (pickedStream == null && candidateTracks.isEmpty()) {
+                            // Last resort: SoundCloud carries many underground funk/phonk
+                            // edits that never enter YouTube's strict search top results.
+                            val scTrack = runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                                    soundCloudApi.findBest(finalTitle, lookupArtist, callerDurationMs)
+                                }
+                            }.getOrNull()
+                            if (scTrack != null) {
+                                soundCloudTrack = scTrack
+                                pickedStream = scTrack.toDownloadStream()
+                                android.util.Log.i(
+                                    "TrackDownloadManager",
+                                    "Using SoundCloud fallback (${scTrack.title} by ${scTrack.uploader}, ${scTrack.bitrateKbps}kbps) for $finalTitle",
+                                )
+                                if (resolvedArtworkUrl == null) resolvedArtworkUrl = scTrack.artworkUrl
+                                if (durationMs <= 0L) durationMs = scTrack.durationMs
+                            }
+                        }
+                        if (candidateTracks.isEmpty() && pickedStream == null) {
+                            throw IOException(
+                                "No downloadable source found for $finalTitle by $finalArtist " +
+                                    "(tried lossless add-ons, YouTube Music, YouTube, Audius, SoundCloud)",
+                            )
+                        }
                         var chosenTrack: YouTubeMusicTrack? = null
                         var lastResolveError: Throwable? = null
                         // Parallel resolves queue on one local cipher until their budgets
@@ -1668,7 +1726,8 @@ class TrackDownloadManager @Inject constructor(
                         try {
                             val ytFallbackStartMs = android.os.SystemClock.elapsedRealtime()
                             for (resolveRound in 0..1) {
-                                for ((candidateId, candidateTrack) in candidateTracks) {
+                                for (candidateTrack in orderedCandidates) {
+                                    val candidateId = candidateTrack.videoId
                                     if (android.os.SystemClock.elapsedRealtime() - ytFallbackStartMs > ytResolveBudgetMs) {
                                         android.util.Log.w(
                                             "TrackDownloadManager",
@@ -1741,8 +1800,31 @@ class TrackDownloadManager @Inject constructor(
                                     requestHeaders = emptyMap(),
                                     userAgent = DOWNLOAD_USER_AGENT,
                                 )
+                            } ?: run {
+                                android.util.Log.i(
+                                    "TrackDownloadManager",
+                                    "Audius missed for $finalTitle by $finalArtist; trying SoundCloud",
+                                )
+                                val scTrack = runCatching {
+                                    kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                                        soundCloudApi.findBest(finalTitle, lookupArtist, callerDurationMs)
+                                    }
+                                }.getOrNull()
+                                if (scTrack != null) {
+                                    soundCloudTrack = scTrack
+                                    if (resolvedArtworkUrl == null) resolvedArtworkUrl = scTrack.artworkUrl
+                                    if (durationMs <= 0L) durationMs = scTrack.durationMs
+                                    android.util.Log.i(
+                                        "TrackDownloadManager",
+                                        "Using SoundCloud fallback (${scTrack.title} by ${scTrack.uploader}, ${scTrack.bitrateKbps}kbps) for $finalTitle",
+                                    )
+                                    scTrack.toDownloadStream()
+                                } else null
                             }
-                        } ?: throw (lastResolveError ?: IOException("No playable YouTube stream for $finalTitle by $finalArtist"))
+                        } ?: throw (lastResolveError ?: IOException(
+                            "No downloadable source found for $finalTitle by $finalArtist " +
+                                "(tried lossless add-ons, YouTube Music, YouTube, Audius, SoundCloud)",
+                        ))
                         failedYtStream = resolvedStream
                         if (resolvedArtworkUrl == null) {
                             resolvedArtworkUrl = (chosenTrack?.artworkUrl ?: preloadedBestMatch?.artworkUrl)
@@ -1752,6 +1834,17 @@ class TrackDownloadManager @Inject constructor(
                             ?.takeUnless { ArtistHelper.isPlayCountOrStat(it) }
                             ?.takeIf { it.isNotBlank() }
                         val ytStream = resolvedStream
+                        knownBitrateKbps = when {
+                            ytStream.clientProfile == "AUDIUS" -> 320
+                            ytStream.clientProfile == "SOUNDCLOUD_HLS" ||
+                                ytStream.clientProfile == "SOUNDCLOUD" -> {
+                                soundCloudTrack?.bitrateKbps?.takeIf { it > 0 }
+                                    ?: ((ytStream.bitrate + 500) / 1000).takeIf { it > 0 }
+                                    ?: knownBitrateKbps
+                            }
+                            ytStream.bitrate > 0 -> (ytStream.bitrate + 500) / 1000
+                            else -> knownBitrateKbps
+                        }
                         resolvedUrl = ytStream.url
                         // The URL is bound to the client that minted it: send that
                         // client's User-Agent, as playback does, or googlevideo 403s.
@@ -1772,7 +1865,9 @@ class TrackDownloadManager @Inject constructor(
                         // Audius serves a normal progressive file and does not
                         // guarantee byte-range support; keep it on the single
                         // connection path.
-                        useParallelDownload = ytStream.clientProfile != "AUDIUS"
+                        useParallelDownload = ytStream.clientProfile != "AUDIUS" &&
+                            ytStream.clientProfile != "SOUNDCLOUD_HLS" &&
+                            ytStream.clientProfile != "SOUNDCLOUD"
                         val rawMime = ytStream.mimeType.orEmpty().lowercase()
                         if (rawMime.contains("mp4") || rawMime.contains("m4a") || rawMime.contains("aac")) {
                             extension = "m4a"
@@ -1804,7 +1899,34 @@ class TrackDownloadManager @Inject constructor(
                         var lastNotifTime = 0L
                         var lastUnknownProgressBytes = 0L
                         val progressLock = Any()
-                        val transfer = downloadToTempFile(
+                        val transfer = if (ytStream.clientProfile == "SOUNDCLOUD_HLS") {
+                            var lastScUpdate = 0L
+                            soundCloudApi.downloadHls(
+                                m3u8Url = checkNotNull(resolvedUrl),
+                                target = rawFile,
+                                userAgent = DOWNLOAD_USER_AGENT,
+                                onProgress = { downloadedBytes, _ ->
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (now - lastScUpdate >= 500L) {
+                                        lastScUpdate = now
+                                        val mbDown = String.format("%.1f MB", downloadedBytes / (1024.0 * 1024.0))
+                                        updateProgress(
+                                            DownloadProgress(
+                                                key = key, title = title, artist = artist,
+                                                progressPercent = 0,
+                                                bytesDownloaded = downloadedBytes,
+                                                totalBytes = -1L,
+                                                formatBadge = "$formatBadge  $mbDown",
+                                            ),
+                                        )
+                                        runCatching {
+                                            showDownloadNotification(notifId, key, title, artist, 0, true, formatBadge)
+                                        }
+                                    }
+                                },
+                            )
+                        } else {
+                        downloadToTempFile(
                             downloadKey = key,
                             url = checkNotNull(resolvedUrl),
                             target = rawFile,
@@ -1872,6 +1994,7 @@ class TrackDownloadManager @Inject constructor(
                                     }
                                 }
                             }
+                        }
                         }
                         val contentType = transfer.contentType.lowercase()
                         if (contentType.contains("webm")) {
@@ -1944,6 +2067,15 @@ class TrackDownloadManager @Inject constructor(
                             ?: "Stream unavailable"
                         val shortReason = if (reason.length > 90) reason.take(90) + "…" else reason
                         android.util.Log.w("TrackDownloadManager", "YouTube download failed for $title by $artist: $reason", ytError)
+                        FlightRecorder.recordOutcome(
+                            category = "DOWNLOAD",
+                            action = "download.done",
+                            expected = "save '$title' by '$artist'",
+                            actual = "Skipped: $shortReason",
+                            target = "$title - $artist",
+                            result = "skipped",
+                            durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
+                        )
                         tempDownloadFile?.let { runCatching { if (it.exists()) it.delete() } }
                         tempDownloadFile = null
                         updateProgress(
@@ -2268,6 +2400,11 @@ class TrackDownloadManager @Inject constructor(
                     }
                 }
 
+                if (knownBitrateKbps == null && !isLossless && durationMs > 5_000L && bytesReadTotal > 0L) {
+                    knownBitrateKbps = ((bytesReadTotal * 8L) / (durationMs / 1_000L) / 1_000L)
+                        .toInt().takeIf { it > 0 }
+                }
+
                 // 6. Persist to Room database (finalKey never embeds counters,
                 // so one album can no longer fan out into N artists/albums).
                 val entity = DownloadedTrackEntity(
@@ -2281,6 +2418,7 @@ class TrackDownloadManager @Inject constructor(
                     fileSizeBytes = currentAudioFile.length(),
                     formatBadge = formatBadge,
                     durationMs = durationMs,
+                    bitrateKbps = knownBitrateKbps?.takeIf { it > 0 },
                     isLossless = isLossless,
                     hasLyrics = hasLyrics,
                     syncedLyrics = syncedLyrics,
@@ -2473,3 +2611,21 @@ class TrackDownloadManager @Inject constructor(
     }
 
 }
+
+private fun SoundCloudApi.Track.toDownloadStream(): com.lastwave.app.data.music.YouTubeAudioStream =
+    com.lastwave.app.data.music.YouTubeAudioStream(
+        videoId = "soundcloud:$id",
+        url = streamUrl,
+        itag = null,
+        mimeType = mimeType,
+        codec = if (isHls) "aac" else mimeType.substringAfter('/', "mpeg"),
+        bitrate = bitrateKbps * 1000,
+        sampleRateHz = 44_100,
+        durationMs = durationMs,
+        contentLength = null,
+        isAdaptive = isHls,
+        clientProfile = if (isHls) "SOUNDCLOUD_HLS" else "SOUNDCLOUD",
+        authScope = "anonymous",
+        requestHeaders = emptyMap(),
+        userAgent = TrackDownloadManager.DOWNLOAD_USER_AGENT,
+    )

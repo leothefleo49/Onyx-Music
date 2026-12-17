@@ -1340,7 +1340,14 @@ class PlaylistViewModel @Inject constructor(
                     continue
                 }
                 val alreadyDownloaded = runCatching {
-                    trackDownloadManager.isTrackDownloaded(track.name, track.artist)
+                    trackDownloadManager.isTrackDownloaded(
+                        title = track.name,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs,
+                        externalCatalog = !track.spotifyId.isNullOrBlank() ||
+                            !track.isrc.isNullOrBlank() ||
+                            !track.previewUrl.isNullOrBlank(),
+                    )
                 }.getOrDefault(false)
                 if (alreadyDownloaded) {
                     skipped++

@@ -200,7 +200,9 @@ class LosslessMusicApi @Inject constructor(
             }
             // A selected bitrate is a ceiling. Never turn a 320 kbps or
             // Data Saver request into a lossless/Hi-Res rendition.
-            if (preferred == QUALITY_MP3_320) return listOf(QUALITY_MP3_320, QUALITY_DATA_SAVER)
+            // 320 kbps is a quality floor when selected: a 96 kbps provider
+            // fallback would sound worse than the YouTube stream that follows.
+            if (preferred == QUALITY_MP3_320) return listOf(QUALITY_MP3_320)
             if (preferred == QUALITY_DATA_SAVER) return listOf(QUALITY_DATA_SAVER)
             // Lower tiers: preferred first, then higher above, then lower below.
             // Never includes Atmos (28) — Atmos plays only when explicitly selected.

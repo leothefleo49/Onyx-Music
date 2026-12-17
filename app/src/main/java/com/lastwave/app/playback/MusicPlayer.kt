@@ -492,6 +492,8 @@ class MusicPlayer @Inject constructor(
      * beginning; this is the position to start from instead.
      */
     private var resumeAfterStopPositionMs: Long? = null
+    /** One-shot start position override consumed by the next [resume] call. */
+    private var resumeStartOverrideMs: Long? = null
     val stopPlaybackOnTaskRemoved: Boolean
         get() = stopPlaybackOnTaskRemovedPref
     internal var activePlayer: ExoPlayer? = null
@@ -4319,7 +4321,10 @@ class MusicPlayer @Inject constructor(
         return st.isPlaying
     }
 
-    fun resume(fromExternalController: Boolean = false) = onMain {
+    fun resume(fromExternalController: Boolean = false, forceStart: Boolean = false) = onMain {
+        val forcedStartPosition = if (forceStart) {
+            resumeStartOverrideMs.also { resumeStartOverrideMs = null }
+        } else null
         if (_state.value.playlistEnded) {
             _state.update { it.copy(playlistEnded = false) }
         }
@@ -4382,7 +4387,8 @@ class MusicPlayer @Inject constructor(
         // verification calls resume() again): if audio is already advancing,
         // never re-anchor, re-resolve or restart it — that made the car feel
         // unresponsive/delayed.
-        if (fromExternalController &&
+        if (!forceStart &&
+            fromExternalController &&
             playerDelegate.isInitialized() &&
             player.playWhenReady &&
             isEffectivelyPlaying()
@@ -4397,13 +4403,14 @@ class MusicPlayer @Inject constructor(
             pauseInternal(focusInitiated = false)
             return@onMain
         }
-        if (retryInterruptedPlayback()) return@onMain
+        if (!forceStart && retryInterruptedPlayback()) return@onMain
         // A resolution for the selected track may already be in flight (user
         // pressed Play again while it was resolving). Restarting it cancelled
         // the network work every time, so repeated car/Bluetooth presses never
         // finished.
         val selectedKey = _state.value.current?.mediaIdKey()
-        if (selectedKey != null &&
+        if (!forceStart &&
+            selectedKey != null &&
             playRequest?.isActive == true &&
             resolvingMediaIds[selectedKey] == playRequestGeneration.get() &&
             _state.value.isPlaying
@@ -4441,7 +4448,7 @@ class MusicPlayer @Inject constructor(
             val q = _state.value.queue.ifEmpty { listOf(pendingCurrent) }
             val idx = _state.value.currentIndex.coerceIn(q.indices)
             // After a stop, continue where the song was instead of at 0:00.
-            val startAt = resumeAfterStopPositionMs ?: _state.value.positionMs
+            val startAt = forcedStartPosition ?: resumeAfterStopPositionMs ?: _state.value.positionMs
             resumeAfterStopPositionMs = null
             startResolvedQueuePlayback(
                 tracks = q,
@@ -4491,11 +4498,13 @@ class MusicPlayer @Inject constructor(
             networkChangedSincePause = networkChangedSincePause,
         )
         val needsResolution = !hasNonPlaceholderUri || isDead || hasError || stalePausedRemoteStream
-        val preservedPosMs = runCatching { player.currentPosition.coerceAtLeast(0L) }
-            .getOrDefault(0L)
-            .takeIf { it > 0L }
-            ?: resumeAfterStopPositionMs?.takeIf { it > 0L }
-            ?: _state.value.positionMs.coerceAtLeast(0L)
+        val preservedPosMs = forcedStartPosition ?: (
+            runCatching { player.currentPosition.coerceAtLeast(0L) }
+                .getOrDefault(0L)
+                .takeIf { it > 0L }
+                ?: resumeAfterStopPositionMs?.takeIf { it > 0L }
+                ?: _state.value.positionMs.coerceAtLeast(0L)
+            )
         if (needsResolution && player.currentMediaItemIndex in 0 until player.mediaItemCount) {
             // Preserve the restored/current song position when resolving a placeholder, expired stream,
             // or network-changed stream (e.g. Cellular in car -> Home Wi-Fi) so playback resumes
@@ -4558,7 +4567,7 @@ class MusicPlayer @Inject constructor(
         if (player.playbackState == Player.STATE_ENDED) {
             val currentId = player.currentMediaItem?.mediaId
             val playerDur = runCatching { player.duration }.getOrDefault(0L)
-            val replayAt = lastPausedPositionMs.takeIf { position ->
+            val replayAt = if (forcedStartPosition != null) null else lastPausedPositionMs.takeIf { position ->
                 position > 0L &&
                     lastPausedMediaId == currentId &&
                     (playerDur <= 0L || position < playerDur - 300L)
@@ -4933,6 +4942,31 @@ class MusicPlayer @Inject constructor(
         player.seekTo(target)
         _state.update { it.copy(positionMs = target, isBuffering = true) }
         checkpointPodcastProgress()
+    }
+
+    /**
+     * Restarts the current song from 0:00 for an explicit voice/car command.
+     * Unlike the Previous button this never walks back to an earlier queue
+     * item, and it works while paused, ended, stopped, or still resolving.
+     */
+    fun restartCurrentTrack(): Boolean {
+        if (_state.value.current == null) return false
+        onMain {
+            val current = _state.value.current ?: return@onMain
+            resumeAfterStopPositionMs = null
+            if (isCasting) {
+                resetPlayhead(0L, current.mediaIdKey())
+                resumeStartOverrideMs = null
+                _state.update { it.copy(positionMs = 0L) }
+                castPlayback?.seek(0L)
+                castPlayback?.play()
+                return@onMain
+            }
+            resumeStartOverrideMs = 0L
+            seekTo(0L)
+            resume(forceStart = true)
+        }
+        return true
     }
 
     internal fun resetPlayhead(startPosMs: Long = 0L, key: String? = null) {
@@ -8242,6 +8276,33 @@ class MusicPlayer @Inject constructor(
         }
     }.getOrDefault(0L)
 
+    /**
+     * A downloaded file whose duration differs substantially from the
+     * authoritative Spotify/Deezer runtime is a different recording/version
+     * (e.g. a 134s "HONEYPIE FUNK" re-upload stored for the 123s HONEY PIE FUNK).
+     * Reject it for catalog tracks so streaming/direct ID playback is used
+     * instead of silently playing the wrong song from disk.
+     */
+    private fun localDownloadDurationMismatch(
+        track: PlayableTrack,
+        measuredMs: Long,
+        recordedMs: Long?,
+    ): Boolean {
+        if (!isNamedTrackForVerification(track)) return false
+        val hasCatalogOrigin = !track.spotifyId.isNullOrBlank() ||
+            !track.isrc.isNullOrBlank() ||
+            !track.previewUrl.isNullOrBlank()
+        if (!hasCatalogOrigin) return false
+        val expectedMs = track.durationMs?.takeIf { it > 5_000L }
+            ?: findKnownDuration(track)?.takeIf { it > 5_000L }
+            ?: return false
+        val actualMs = measuredMs.takeIf { it > 0L }
+            ?: recordedMs?.takeIf { it > 0L }
+            ?: return false
+        val toleranceMs = maxOf(4_000L, (expectedMs * 0.05).toLong())
+        return kotlin.math.abs(actualMs - expectedMs) > toleranceMs
+    }
+
     private suspend fun resolveLocalDownloadedAudioStream(
         track: PlayableTrack,
         deepScan: Boolean = true,
@@ -8303,6 +8364,14 @@ class MusicPlayer @Inject constructor(
                                 "MusicPlayer",
                                 "Skipping short direct download '${file.name}': " +
                                     "$measuredMs of $expectedDurationMs ms",
+                            )
+                            continue
+                        }
+                        if (localDownloadDurationMismatch(track, measuredMs, null)) {
+                            android.util.Log.w(
+                                "MusicPlayer",
+                                "Skipping mismatched direct download '${file.name}': " +
+                                    "$measuredMs ms vs catalog ${track.durationMs} ms",
                             )
                             continue
                         }
@@ -8383,16 +8452,27 @@ class MusicPlayer @Inject constructor(
                 // A payload can be byte-complete and still carry a short
                 // container. Compare the real encoded duration with the row
                 // before trusting it for offline playback.
-                if (downloaded.durationMs > 5_000L) {
-                    val measuredMs = localAudioDurationMs(candidate)
-                    if (measuredMs > 0L && downloaded.durationMs - measuredMs > 2_500L) {
-                        android.util.Log.w(
-                            "MusicPlayer",
-                            "Skipping short download for '${downloaded.title}': " +
-                                "$measuredMs of ${downloaded.durationMs} ms",
-                        )
-                        continue
-                    }
+                val hasCatalogOrigin = !track.spotifyId.isNullOrBlank() ||
+                    !track.isrc.isNullOrBlank() ||
+                    !track.previewUrl.isNullOrBlank()
+                val shouldMeasure = downloaded.durationMs > 5_000L ||
+                    (hasCatalogOrigin && (track.durationMs ?: 0L) > 5_000L)
+                val measuredMs = if (shouldMeasure) localAudioDurationMs(candidate) else 0L
+                if (downloaded.durationMs > 5_000L && measuredMs > 0L && downloaded.durationMs - measuredMs > 2_500L) {
+                    android.util.Log.w(
+                        "MusicPlayer",
+                        "Skipping short download for '${downloaded.title}': " +
+                            "$measuredMs of ${downloaded.durationMs} ms",
+                    )
+                    continue
+                }
+                if (localDownloadDurationMismatch(track, measuredMs, downloaded.durationMs)) {
+                    android.util.Log.w(
+                        "MusicPlayer",
+                        "Skipping mismatched download for '${downloaded.title}': " +
+                            "$measuredMs ms (recorded ${downloaded.durationMs} ms) vs catalog ${track.durationMs} ms",
+                    )
+                    continue
                 }
                 val resolved = checkAndBuildLocalStream(
                     targetUrl = candidate,
@@ -8413,15 +8493,24 @@ class MusicPlayer @Inject constructor(
             if (deepScan) {
                 val file = findDownloadFileByName(downloadDirs, File(downloaded.filePath).name)
                 val moved = file?.absolutePath?.takeUnless(candidates::contains)?.let { path ->
-                    checkAndBuildLocalStream(
-                        targetUrl = path,
-                        displayTitle = downloaded.title,
-                        displayArtist = downloaded.artist,
-                        badge = downloaded.formatBadge,
-                        isLosslessTrack = downloaded.isLossless,
-                        knownBitrate = downloaded.bitrateKbps,
-                        knownDurationMs = downloaded.durationMs.takeIf { it > 0L },
-                    )
+                    if (localDownloadDurationMismatch(track, localAudioDurationMs(path), downloaded.durationMs)) {
+                        android.util.Log.w(
+                            "MusicPlayer",
+                            "Skipping mismatched moved download for '${downloaded.title}': " +
+                                "${localAudioDurationMs(path)} ms vs catalog ${track.durationMs} ms",
+                        )
+                        null
+                    } else {
+                        checkAndBuildLocalStream(
+                            targetUrl = path,
+                            displayTitle = downloaded.title,
+                            displayArtist = downloaded.artist,
+                            badge = downloaded.formatBadge,
+                            isLosslessTrack = downloaded.isLossless,
+                            knownBitrate = downloaded.bitrateKbps,
+                            knownDurationMs = downloaded.durationMs.takeIf { it > 0L },
+                        )
+                    }
                 }
                 if (moved != null && file != null) {
                     runCatching { dao?.insert(downloaded.copy(filePath = file.absolutePath)) }
@@ -8457,6 +8546,13 @@ class MusicPlayer @Inject constructor(
         for (base in candidateBases) {
             for (ext in candidateExtensions) {
                 val candidateFile = indexedByName["$base.$ext"] ?: continue
+                if (localDownloadDurationMismatch(track, localAudioDurationMs(candidateFile.absolutePath), null)) {
+                    android.util.Log.w(
+                        "MusicPlayer",
+                        "Skipping mismatched disk download '${candidateFile.name}' for '${track.title}'",
+                    )
+                    continue
+                }
                 val resolved = checkAndBuildLocalStream(
                     targetUrl = candidateFile.absolutePath,
                     displayTitle = title,
