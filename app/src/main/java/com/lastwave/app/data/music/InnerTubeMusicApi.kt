@@ -3071,6 +3071,9 @@ class InnerTubeMusicApi @Inject constructor(
                     if (isBackgroundSyncActive) {
                         header("X-Onyx-Background-Sync", "1")
                     }
+                    if (url.contains("/youtubei/v1/player")) {
+                        header("X-Onyx-Playback", "1")
+                    }
                 }
                 .apply {
                     val (hl, gl) = if (cleanContextRetry) "en" to "US" else getEffectiveHlGl()

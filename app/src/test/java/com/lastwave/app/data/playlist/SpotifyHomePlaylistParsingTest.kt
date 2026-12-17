@@ -89,6 +89,46 @@ class SpotifyHomePlaylistParsingTest {
     }
 
     @Test
+    fun `library and home parsers handle deeply nested prompted playlist wrappers`() {
+        val libraryBody = """
+            {"data":{"me":{"libraryV3":{"items":[
+              {"item":{"__typename":"PromptedPlaylistItem","item":{"data":{
+                 "__typename":"PromptedPlaylistWrapper","data":{
+                   "__typename":"PlaylistResponseWrapper","data":{
+                     "uri":"spotify:playlist:deepPrompted1",
+                     "name":"Deep Prompted Mix",
+                     "ownerV2":{"data":{"name":"Me"}},
+                     "content":{"totalCount":42}
+                   }
+                 }
+               }}}}
+            ]}}}}
+        """.trimIndent()
+        val parsedLibrary = importer().parseUserPlaylists(libraryBody)
+        assertThat(parsedLibrary.map { it.id }).containsExactly("deepPrompted1")
+        assertThat(parsedLibrary[0].name).isEqualTo("Deep Prompted Mix")
+        assertThat(parsedLibrary[0].trackCount).isEqualTo(42)
+
+        val homeBody = """
+            {"data":{"home":{"sectionContainer":{"sections":{"items":[
+              {"data":{"title":{"transformedLabel":"Prompted playlists"}},
+               "sectionItems":{"items":[
+                 {"content":{"data":{"__typename":"Wrapper1","data":{"__typename":"Wrapper2","data":{
+                    "uri":"spotify:playlist:deepHome1",
+                    "name":"Home Prompted",
+                    "images":{"items":[{"sources":[{"url":"https://img/prompted.jpg"}]}]}
+                 }}}}}
+               ]}}
+            ]}}}}}
+        """.trimIndent()
+        val parsedHome = importer().parseHomePlaylists(homeBody)
+        assertThat(parsedHome.map { it.id }).containsExactly("deepHome1")
+        assertThat(parsedHome[0].name).isEqualTo("Home Prompted")
+        assertThat(parsedHome[0].description).isEqualTo("Prompted playlists")
+        assertThat(parsedHome[0].isFromSpotifyHome).isTrue()
+    }
+
+    @Test
     fun `web player query hash reads both declaration formats`() {
         val legacy = """["fetchSomething","query","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",null]"""
         val named = """name:"home",operation:"query",sha256Hash:"abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd""""

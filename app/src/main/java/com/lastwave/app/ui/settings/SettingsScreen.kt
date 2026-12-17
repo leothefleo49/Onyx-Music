@@ -2949,13 +2949,16 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.onSecondaryContainer
                                 },
                                 title = when {
-                                    updateInfo.isStagedReady -> "Finalize Update (v${updateInfo.latestVersion})"
+                                    updateInfo.isInstalling || updateInfo.isInstallerHandoff -> "Updating Onyx Music"
+                                    updateInfo.hasPendingConfirmation || updateInfo.isStagedReady -> "Finalize Update (v${updateInfo.latestVersion})"
                                     updateInfo.isUpdateAvailable -> "Update Available (v${updateInfo.latestVersion})"
                                     else -> "Check for Updates"
                                 },
                                 subtitle = when {
+                                    updateInfo.isInstalling || updateInfo.isInstallerHandoff -> updateInfo.installMessage ?: "Downloading and installing update…"
                                     updateInfo.isChecking -> "Update initializing…"
-                                    updateInfo.isStagedReady -> "Downloaded & ready • tap to initiate Android authentication and install v${updateInfo.latestVersion}"
+                                    updateInfo.hasPendingConfirmation -> "Downloaded & ready • tap to authenticate and install v${updateInfo.latestVersion}"
+                                    updateInfo.isStagedReady -> "Downloaded & ready • tap to finalize and install v${updateInfo.latestVersion}"
                                     updateInfo.isUpdateAvailable -> {
                                         val fileName = updateInfo.downloadFileName
                                         if (!fileName.isNullOrBlank()) "Tap to download & install $fileName" else "Tap to install new version"
@@ -2965,7 +2968,8 @@ fun SettingsScreen(
                                 },
                                 onClick = {
                                     when {
-                                        updateInfo.isStagedReady -> viewModel.applyStagedUpdate(context)
+                                        updateInfo.isInstalling || updateInfo.isInstallerHandoff -> Unit
+                                        updateInfo.hasPendingConfirmation || updateInfo.isStagedReady -> viewModel.applyStagedUpdate(context)
                                         updateInfo.isUpdateAvailable -> viewModel.openUpdate(context)
                                         else -> viewModel.checkForUpdates()
                                     }

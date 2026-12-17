@@ -1,6 +1,5 @@
 package com.lastwave.app.data.lyrics
 
-import com.lastwave.app.data.artwork.awaitSuccessfulBodyOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,6 +35,8 @@ private data class SimpTrack(
 class SimpMusicLyricsApi @Inject constructor(
     private val okHttpClient: OkHttpClient,
 ) {
+    private val hostBackoffUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -47,6 +48,7 @@ class SimpMusicLyricsApi @Inject constructor(
         durationSeconds: Int? = null,
     ): List<LyricLine>? = withContext(Dispatchers.IO) {
         if (videoId.isNullOrBlank()) return@withContext null
+        if (System.currentTimeMillis() < hostBackoffUntilMs.get()) return@withContext null
         val request = Request.Builder()
             .url("https://api-lyrics.simpmusic.org/v1/${videoId.trim()}")
             .header("User-Agent", "OnyxMusic-Android/1.0")
@@ -54,7 +56,15 @@ class SimpMusicLyricsApi @Inject constructor(
             .get()
             .build()
         try {
-            val body = okHttpClient.newCall(request).awaitSuccessfulBodyOrNull() ?: return@withContext null
+            val body = okHttpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                if (code == 401 || code == 403 || code == 429 || code >= 500) {
+                    hostBackoffUntilMs.set(System.currentTimeMillis() + 30 * 60_000L)
+                    return@use null
+                }
+                if (!response.isSuccessful) return@use null
+                response.body?.string()
+            } ?: return@withContext null
             val response = runCatching { json.decodeFromString<SimpResponse>(body) }.getOrNull()
                 ?: return@withContext null
             if (!response.success) return@withContext null

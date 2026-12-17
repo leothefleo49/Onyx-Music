@@ -47,6 +47,7 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Clear
@@ -201,6 +202,7 @@ fun PlaylistScreen(
     onOpenSearch: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     onOpenFriends: () -> Unit = {},
+    onOpenExternalImportLink: () -> Unit = {},
     viewModel: PlaylistViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -276,6 +278,11 @@ fun PlaylistScreen(
                         ) { selectedPlaylists = setOf() }
                     } else {
                         com.lastwave.app.ui.recognition.MusicRecognitionButton(key = "recognition_library")
+                        HeaderActionIcon(
+                            Icons.Filled.Link,
+                            "Import playlist from a Spotify link",
+                            onOpenExternalImportLink,
+                        )
                         HeaderActionIcon(
                             Icons.Filled.Add,
                             stringResource(R.string.pl_create_cd),
@@ -640,6 +647,48 @@ fun PlaylistScreen(
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                                         fontWeight = FontWeight.Medium,
                                     )
+                                }
+                            }
+                        }
+
+                        // Prompted/AI Spotify playlists sometimes only exist behind
+                        // a Share link. Keep a one-tap manual link importer right on
+                        // the Library screen instead of burying it in Settings.
+                        if (state.isSpotifySyncEnabled &&
+                            (selectedFilter == PlaylistFilter.ALL || selectedFilter == PlaylistFilter.SPOTIFY) &&
+                            searchQuery.isBlank()
+                        ) {
+                            item(key = "spotify_link_import", contentType = "spotify_link_import") {
+                                Surface(
+                                    onClick = onOpenExternalImportLink,
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.82f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Link,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Import a Spotify playlist by link",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = "Paste a link from Spotify (Share \u2192 Copy link) \u2014 works for prompted/AI, private or public playlists.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

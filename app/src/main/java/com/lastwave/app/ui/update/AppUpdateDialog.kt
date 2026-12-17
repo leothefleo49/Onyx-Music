@@ -139,9 +139,11 @@ private fun InstallerHandoffDialog(info: UpdateInfo) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    val installingNow = info.installMessage
+                        ?.contains("Installing", ignoreCase = true) == true
                     CircularProgressIndicator(modifier = Modifier.size(42.dp))
                     Text(
-                        text = "Opening Android installer",
+                        text = if (installingNow) "Installing update" else "Opening Android installer",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -153,7 +155,11 @@ private fun InstallerHandoffDialog(info: UpdateInfo) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "This screen is locked until Android finishes.",
+                        text = if (installingNow) {
+                            "No need to tap anything else \u2014 Onyx reopens on the new version automatically."
+                        } else {
+                            "This screen is locked until Android finishes."
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
                     )
@@ -202,6 +208,7 @@ private fun AppUpdateDialog(
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = when {
+                                info.isInstalling -> "Updating Onyx Music"
                                 info.hasPendingConfirmation -> "Finalize Update"
                                 info.isStagedReady -> "Update Ready to Finalize"
                                 else -> "Update Available"
@@ -257,7 +264,11 @@ private fun AppUpdateDialog(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Downloaded and verified in the background. Tap Finalize Update below to start Android authentication and install (keeps all your data).",
+                                text = when {
+                                    info.isInstalling -> "Downloading and verifying the update now. Keep Onyx open \u2014 nothing else to tap."
+                                    info.hasPendingConfirmation -> "Downloaded and verified. Tap Authenticate & Install once to open Android's installer (keeps all your data)."
+                                    else -> "Downloaded and verified. Tap Finalize Update to open Android's installer (keeps all your data)."
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -370,7 +381,15 @@ private fun AppUpdateDialog(
                     }
                     TextButton(onClick = { onClose(skipThisVersion) }) { Text("Close") }
                     val primaryLabel = when {
-                        info.isInstalling -> "Downloading…"
+                        info.isInstalling -> {
+                            val msg = info.installMessage.orEmpty()
+                            when {
+                                msg.startsWith("Downloading", ignoreCase = true) -> "Downloading…"
+                                msg.contains("Verifying", ignoreCase = true) -> "Verifying…"
+                                msg.contains("Installing", ignoreCase = true) || msg.contains("Preparing", ignoreCase = true) -> "Installing…"
+                                else -> "Working…"
+                            }
+                        }
                         info.hasPendingConfirmation -> "Authenticate & Install"
                         info.isStagedReady -> "Finalize Update"
                         else -> "Download & Update"

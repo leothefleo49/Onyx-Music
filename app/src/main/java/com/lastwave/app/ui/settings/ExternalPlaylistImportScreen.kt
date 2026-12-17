@@ -99,6 +99,7 @@ fun ExternalPlaylistImportScreen(
     onBack: () -> Unit,
     onImportSuccess: (SavedPlaylist) -> Unit,
     onOpenSpotifyLogin: () -> Unit = {},
+    startOnLinkTab: Boolean = false,
     viewModel: ExternalPlaylistImportViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -117,7 +118,7 @@ fun ExternalPlaylistImportScreen(
     val loadingUserPlaylists by viewModel.loadingUserPlaylists.collectAsStateWithLifecycle()
 
     // Tab 0: Spotify Account (Native connected import), Tab 1: Import with Link
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(if (startOnLinkTab) 1 else 0) }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         GlassHeaderLayout(
@@ -523,7 +524,7 @@ fun ExternalPlaylistImportScreen(
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Text(
-                                    "Paste any public Spotify or Apple Music playlist link. Onyx reads the tracks and matches them into your library.",
+                                    "Paste a Spotify or Apple Music playlist link. Works for prompted/AI, private or public Spotify playlists when Spotify is connected; Onyx reads the tracks and matches them into your library.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

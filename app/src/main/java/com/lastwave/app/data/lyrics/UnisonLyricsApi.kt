@@ -1,6 +1,5 @@
 package com.lastwave.app.data.lyrics
 
-import com.lastwave.app.data.artwork.awaitSuccessfulBodyOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,6 +41,8 @@ internal data class UnisonEntry(
 class UnisonLyricsApi @Inject constructor(
     private val okHttpClient: OkHttpClient,
 ) {
+    private val hostBackoffUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -62,6 +63,7 @@ class UnisonLyricsApi @Inject constructor(
         if (!album.isNullOrBlank()) builder.addQueryParameter("album", album.trim())
         val seconds = durationSeconds?.takeIf { it > 0 }
         if (seconds != null) builder.addQueryParameter("duration", seconds.toString())
+        if (System.currentTimeMillis() < hostBackoffUntilMs.get()) return@withContext null
         val request = Request.Builder()
             .url(builder.build())
             .header("User-Agent", USER_AGENT)
@@ -69,7 +71,20 @@ class UnisonLyricsApi @Inject constructor(
             .get()
             .build()
         try {
-            val body = okHttpClient.newCall(request).awaitSuccessfulBodyOrNull() ?: return@withContext null
+            val body = okHttpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                if (code == 404) {
+                    // Endpoint missing/retired: stop querying it for every track.
+                    hostBackoffUntilMs.set(System.currentTimeMillis() + 2 * 60 * 60_000L)
+                    return@use null
+                }
+                if (code == 401 || code == 403 || code == 429 || code >= 500) {
+                    hostBackoffUntilMs.set(System.currentTimeMillis() + 30 * 60_000L)
+                    return@use null
+                }
+                if (!response.isSuccessful) return@use null
+                response.body?.string()
+            } ?: return@withContext null
             val response = runCatching { json.decodeFromString<UnisonResponse>(body) }.getOrNull()
                 ?: return@withContext null
             if (response.success != true) return@withContext null

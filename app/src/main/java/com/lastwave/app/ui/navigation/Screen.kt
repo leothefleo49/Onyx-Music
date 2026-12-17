@@ -42,6 +42,8 @@ sealed class Screen(val route: String) {
         fun createRoute(code: String? = null) = if (code.isNullOrBlank()) "jam" else "jam?code=${encodeArg(code)}"
     }
     data object ExternalPlaylistImport : Screen("external_playlist_import")
+    /** Same importer opened directly on the "Import with Link" tab (manual Spotify/Apple link). */
+    data object ExternalPlaylistImportLink : Screen("external_playlist_import_link")
     data object NewReleases : Screen("new_releases")
     data object Podcasts : Screen("podcasts")
     data object PodcastShow : Screen("podcast_show/{showId}") {

@@ -277,6 +277,7 @@ fun MainShell(
     onOpenPodcasts: () -> Unit = {},
     onOpenPodcastShow: (String) -> Unit = {},
     onOpenYouTubeLogin: () -> Unit = {},
+    onOpenExternalPlaylistLink: () -> Unit = {},
     onReturnToHome: () -> Boolean = { false },
     mainShellViewModel: MainShellViewModel = hiltViewModel(),
 ) {
@@ -509,6 +510,7 @@ fun MainShell(
                             onOpenSearch = onOpenSearch,
                             onOpenSettings = onOpenSettings,
                             onOpenFriends = onOpenFriends,
+                            onOpenExternalImportLink = onOpenExternalPlaylistLink,
                         )
                     }
                 }

@@ -807,7 +807,10 @@ class GenerateRepository @Inject constructor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                Log.d(TAG, "Last.fm tag source unavailable", error)
+                // Expected when Last.fm rate-limits/403s: log one short line, never a
+                // stack trace (full stacks in logcat were flagged as runtime crashes
+                // and made every diagnostics bundle noisy).
+                Log.d(TAG, "Last.fm tag source unavailable: ${error.message ?: "request rejected"}")
                 emptyList()
             }
         }

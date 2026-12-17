@@ -139,6 +139,14 @@ class LyricsPlusLyricsApi @Inject constructor(
         return try {
             val body = okHttpClient.newCall(request).execute().use { response ->
                 val code = response.code
+                if (code == 402) {
+                    // Payment Required / exhausted hosted quota: this mirror will
+                    // keep rejecting every song, so park it for hours instead of
+                    // querying it on every track.
+                    hostBackoffUntilMs[host] = System.currentTimeMillis() + MIRROR_PAYMENT_BACKOFF_MS
+                    if (lastGood.get() == host) lastGood.compareAndSet(host, null)
+                    return null
+                }
                 if (code == 401 || code == 403 || code == 429 || code >= 500) {
                     hostBackoffUntilMs[host] = System.currentTimeMillis() + MIRROR_ERROR_BACKOFF_MS
                     if (lastGood.get() == host) lastGood.compareAndSet(host, null)
@@ -268,8 +276,9 @@ class LyricsPlusLyricsApi @Inject constructor(
 
     companion object {
         private const val USER_AGENT = "OnyxMusic-Android/1.0"
-        private const val MIRROR_ERROR_BACKOFF_MS = 10 * 60_000L
+        private const val MIRROR_ERROR_BACKOFF_MS = 30 * 60_000L
         private const val MIRROR_TLS_BACKOFF_MS = 60 * 60_000L
+        private const val MIRROR_PAYMENT_BACKOFF_MS = 6 * 60 * 60_000L
 
         private val MIRRORS = listOf(
             "https://lyricsplus.prjktla.my.id",

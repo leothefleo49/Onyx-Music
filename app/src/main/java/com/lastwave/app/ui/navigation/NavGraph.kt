@@ -316,6 +316,9 @@ fun LastWaveNavHost(
                 onOpenDownloads = {
                     navController.navigate(Screen.Downloads.route)
                 },
+                onOpenExternalPlaylistLink = {
+                    navController.navigate(Screen.ExternalPlaylistImportLink.route) { launchSingleTop = true }
+                },
                 onOpenPodcasts = {
                     navController.navigate(Screen.Podcasts.route)
                 },
@@ -565,6 +568,21 @@ fun LastWaveNavHost(
                     onOpenSpotifyLogin = {
                         navController.navigate(Screen.SpotifyLogin.route)
                     },
+                )
+            }
+        }
+
+        composable(Screen.ExternalPlaylistImportLink.route) { backStackEntry ->
+            PredictiveBackScreen(onBack = { navController.safePopBackStack(backStackEntry) }) {
+                com.lastwave.app.ui.settings.ExternalPlaylistImportScreen(
+                    onBack = { navController.safePopBackStack(backStackEntry) },
+                    onImportSuccess = {
+                        navController.safePopBackStack(backStackEntry)
+                    },
+                    onOpenSpotifyLogin = {
+                        navController.navigate(Screen.SpotifyLogin.route)
+                    },
+                    startOnLinkTab = true,
                 )
             }
         }

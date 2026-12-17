@@ -163,8 +163,12 @@ class BetterLyricsApi @Inject constructor(
                     if (uncachedSongs.size >= 256) uncachedSongs.clear()
                     uncachedSongs += songKey
                 }
-            } else if (response.code == 403 || response.code == 429 || response.code >= 500) {
-                hostBackoffUntilMs.set(System.currentTimeMillis() + 10 * 60_000L)
+                // 401 here means the host now requires authentication for every
+                // request, not just this song. Park the whole host for an hour so
+                // each new track does not fire 2-4 guaranteed 401s.
+                hostBackoffUntilMs.set(System.currentTimeMillis() + 60 * 60_000L)
+            } else if (response.code == 402 || response.code == 403 || response.code == 429 || response.code >= 500) {
+                hostBackoffUntilMs.set(System.currentTimeMillis() + 30 * 60_000L)
             }
             if (!response.isSuccessful) return null
             parseDocument(response.body)?.takeIf { it.isNotEmpty() }

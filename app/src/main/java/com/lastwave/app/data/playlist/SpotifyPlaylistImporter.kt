@@ -36,6 +36,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 private const val TAG = "SpotifyImport"
+private val NESTED_PLAYLIST_KEYS = listOf("data", "item", "playlist", "content", "items")
 
 /**
  * Reads the track list of a Spotify playlist and matches it to playable YouTube Music tracks.
@@ -542,6 +543,11 @@ class SpotifyPlaylistImporter @Inject constructor(
             val homePlaylists = if (!isRateLimited()) {
                 runCatching { fetchHomeGeneratedPlaylists(token, clientToken) }.getOrDefault(emptyList())
             } else emptyList()
+            Log.i(
+                TAG,
+                "Spotify playlists refreshed: library=${libraryPlaylists.size} home=${homePlaylists.size} " +
+                    "homeNames=${homePlaylists.take(6).joinToString(" | ") { it.name }}",
+            )
             val rawPlaylists = if (homePlaylists.isEmpty()) {
                 libraryPlaylists
             } else {
@@ -638,6 +644,11 @@ class SpotifyPlaylistImporter @Inject constructor(
             parsed = parseHomePlaylists(body.orEmpty())
             if (parsed.isNotEmpty()) break
         }
+        Log.i(
+            TAG,
+            if (parsed.isEmpty()) "home feed returned no playlist cards"
+            else "home feed parsed ${parsed.size} playlists: ${parsed.take(8).joinToString(" | ") { "${it.name} (${it.id})" }}",
+        )
         return parsed
     }
 
@@ -673,6 +684,36 @@ class SpotifyPlaylistImporter @Inject constructor(
         }.getOrNull()
     }
 
+    /**
+     * Walks a JSON subtree looking for the richest object carrying a
+     * `spotify:playlist:<id>` uri. Spotify keeps wrapping generated, prompted
+     * and AI playlist cards in new `data`/`item` layers; a recursive search
+     * survives any wrapper depth instead of hard-coding each shape.
+     */
+    private fun JsonObject.findSpotifyPlaylistPayload(maxDepth: Int = 8): JsonObject? {
+        val queue = ArrayDeque<Pair<JsonObject, Int>>()
+        queue.add(this to 0)
+        var best: JsonObject? = null
+        var bestScore = -1
+        while (queue.isNotEmpty()) {
+            val (obj, depth) = queue.removeFirst()
+            val uri = (obj["uri"] as? JsonPrimitive)?.contentOrNull
+            if (!uri.isNullOrBlank() && uri.startsWith(SPOTIFY_PLAYLIST_URI)) {
+                val score = listOf("name", "images", "ownerV2", "owner", "content", "tracks", "description", "revisionId")
+                    .count { key -> obj[key]?.let { it !is kotlinx.serialization.json.JsonNull } == true }
+                if (score > bestScore) {
+                    best = obj
+                    bestScore = score
+                }
+            }
+            if (depth >= maxDepth) continue
+            for (key in NESTED_PLAYLIST_KEYS) {
+                (obj[key] as? JsonObject)?.let { queue.add(it to depth + 1) }
+            }
+        }
+        return best
+    }
+
     internal fun parseHomePlaylists(body: String): List<SpotifyUserPlaylist> {
         if (body.isBlank()) return emptyList()
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
@@ -692,12 +733,9 @@ class SpotifyPlaylistImporter @Inject constructor(
             for (itemEl in sectionItems) {
                 if (out.size >= MAX_HOME_PLAYLISTS) break
                 val item = itemEl as? JsonObject ?: continue
-                val content = item["content"] as? JsonObject ?: continue
-                var data = content["data"] as? JsonObject ?: continue
-                val nested = data["data"] as? JsonObject
-                if (nested != null && data["uri"]?.jsonPrimitive?.contentOrNull == null) {
-                    data = nested
-                }
+                val data = item["content"]?.let { it as? JsonObject }?.findSpotifyPlaylistPayload()
+                    ?: item.findSpotifyPlaylistPayload()
+                    ?: continue
                 val uri = data["uri"]?.jsonPrimitive?.contentOrNull ?: continue
                 if (!uri.startsWith(SPOTIFY_PLAYLIST_URI)) continue
                 val id = uri.removePrefix(SPOTIFY_PLAYLIST_URI).takeIf { it.isNotBlank() } ?: continue
@@ -827,16 +865,12 @@ class SpotifyPlaylistImporter @Inject constructor(
 
         return libraryItems.mapNotNull { itemElement ->
             val obj = itemElement as? JsonObject ?: return@mapNotNull null
-            val itemWrapper = obj["item"] as? JsonObject ?: return@mapNotNull null
-            var plData = itemWrapper["data"] as? JsonObject
-                ?: (itemWrapper["item"] as? JsonObject)?.get("data") as? JsonObject
+            // Tolerates nested wrapper shapes used by generated / AI / prompted
+            // playlists (PlaylistResponseWrapper inside PromptedPlaylistWrapper
+            // inside item.data …) by searching the whole item subtree.
+            val plData = (obj["item"] as? JsonObject)?.findSpotifyPlaylistPayload()
+                ?: obj.findSpotifyPlaylistPayload()
                 ?: return@mapNotNull null
-            // Tolerate nested wrapper shapes used by generated / AI / prompt
-            // playlists: unwrap `data.data` when the outer object has no uri.
-            val nested = plData["data"] as? JsonObject
-            if (nested != null && plData["uri"]?.jsonPrimitive?.contentOrNull == null) {
-                plData = nested
-            }
             val uri = plData["uri"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             if (!uri.startsWith(SPOTIFY_PLAYLIST_URI)) return@mapNotNull null
             val id = uri.removePrefix(SPOTIFY_PLAYLIST_URI)

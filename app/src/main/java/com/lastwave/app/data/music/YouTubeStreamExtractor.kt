@@ -197,6 +197,7 @@ class YouTubeStreamExtractor @Inject constructor(
 
             val request = okhttp3.Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("X-Onyx-Playback", "1")
                 .post(jsonBody.toRequestBody("application/json".toMediaType()))
                 .header("User-Agent", "com.google.ios.youtube/21.10.3 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)")
                 .header("X-Goog-Api-Format-Version", "2")
@@ -596,6 +597,7 @@ private class OkHttpNewPipeDownloader(
         val headers = request.headers()
         val requestBuilder = okhttp3.Request.Builder()
             .url(request.url())
+            .header("X-Onyx-Playback", "1")
             .method(request.httpMethod(), request.dataToSend()?.toRequestBody())
 
         headers.forEach { (name, values) ->

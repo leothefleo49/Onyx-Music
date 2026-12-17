@@ -137,13 +137,24 @@ object NetworkModule {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
             val host = request.url.host
+            val path = request.url.encodedPath
             val isAudioStream = host.contains("googlevideo", ignoreCase = true) ||
                 host.contains("audio-ssl.itunes.apple.com", ignoreCase = true)
-            val isMetadata = !isAudioStream
+            // Stream resolution (NewPipe/InnerTube player calls) is explicitly
+            // tagged and must never queue behind feed/search/artwork metadata —
+            // a cold Home refresh fires dozens of InnerTube calls, and sharing
+            // the 4-slot metadata lane made a tap-to-play wait many seconds.
+            val isPlaybackCritical = request.header("X-Onyx-Playback") != null ||
+                (path.startsWith("/youtubei/v1/player") &&
+                    (host.contains("youtube.com", ignoreCase = true) || host.contains("youtubei", ignoreCase = true)))
+            val isMetadata = !isAudioStream && !isPlaybackCritical
             // Background playlist reconciliation marks its own InnerTube calls.
             // Those are paced by the sync manager, so let them through while
             // still blocking abandoned feed/search requests from the UI.
-            val backgroundSync = request.header("X-Onyx-Background-Sync") != null
+            // Spotify liked-songs background sync uses fetchLibraryTracks on the
+            // same pacing, so exempt only that operation when it is not visible.
+            val backgroundSync = request.header("X-Onyx-Background-Sync") != null ||
+                request.url.queryParameter("operationName") == "fetchLibraryTracks"
             if (com.lastwave.app.util.AppVisibility.isVisible) {
                 lastVisibleAt = SystemClock.elapsedRealtime()
             } else if (isMetadata &&
