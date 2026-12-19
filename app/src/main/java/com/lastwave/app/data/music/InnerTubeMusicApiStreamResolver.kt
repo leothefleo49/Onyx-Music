@@ -1352,5 +1352,7 @@ private const val FAST_INNERTUBEX_TIMEOUT_MS = 3_500L
 private const val FAST_SIGNED_IN_INNERTUBEX_TIMEOUT_MS = 6_500L
 private const val FAST_NEWPIPE_TIMEOUT_MS = 4_000L
 private const val FAST_VISITOR_LOOKUP_MS = 500L
-private const val FAST_STREAM_RESOLVE_TOTAL_TIMEOUT_MS = 9_000L
+// Under concurrent background downloads the YouTube fallback chain can need
+// a little longer than 9s; timing out kills playback at the transition.
+private const val FAST_STREAM_RESOLVE_TOTAL_TIMEOUT_MS = 14_000L
 

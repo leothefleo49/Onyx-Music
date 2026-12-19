@@ -109,6 +109,13 @@ object BotGuardTokenGenerator {
         .build()
 
     private val mutex = Mutex()
+    /**
+     * Serializes minting and engine teardown. The engine is a single WebView
+     * and cannot mint two challenges concurrently; a concurrent caller that
+     * hit "engine closed" used to rebuild the engine out from under the first
+     * mint, failing every in-flight resolve. Lock order: mintMutex -> mutex.
+     */
+    private val mintMutex = Mutex()
     private var appContext: Context? = null
     private var engine: BotGuardEngine? = null
     private var engineSessionId: String? = null
@@ -131,7 +138,9 @@ object BotGuardTokenGenerator {
         if (System.currentTimeMillis() < bootstrapCooldownUntilMs) return
         runCatching {
             withTimeoutOrNull(COLD_START_TIMEOUT_MS) {
-                ensureEngineReady(ctx, sessionId)
+                mintMutex.withLock {
+                    ensureEngineReady(ctx, sessionId)
+                }
             }
         }
     }
@@ -158,11 +167,13 @@ object BotGuardTokenGenerator {
 
         return try {
             withTimeoutOrNull(timeout) {
-                val result = mintTokenInternal(ctx, videoId, sessionId, forceNewEngine = false)
-                mutex.withLock {
-                    playerTokenCache.put(videoId, result.playerToken)
+                mintMutex.withLock {
+                    val result = mintTokenInternal(ctx, videoId, sessionId, forceNewEngine = false)
+                    mutex.withLock {
+                        playerTokenCache.put(videoId, result.playerToken)
+                    }
+                    result
                 }
-                result
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -270,15 +281,17 @@ object BotGuardTokenGenerator {
      * mutex.
      */
     suspend fun releaseForMemoryPressure() {
-        mutex.withLock {
-            val current = engine ?: return
-            withContext(Dispatchers.Main) { current.close() }
-            engine = null
-            engineSessionId = null
-            cachedSessionToken = null
-            engineReady = false
-            playerTokenCache.evictAll()
-            Log.i(TAG, "BotGuard engine released for memory pressure")
+        mintMutex.withLock {
+            mutex.withLock {
+                val current = engine ?: return
+                withContext(Dispatchers.Main) { current.close() }
+                engine = null
+                engineSessionId = null
+                cachedSessionToken = null
+                engineReady = false
+                playerTokenCache.evictAll()
+                Log.i(TAG, "BotGuard engine released for memory pressure")
+            }
         }
     }
 

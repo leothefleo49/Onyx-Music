@@ -50,6 +50,7 @@ import com.lastwave.app.playback.formatDetailedQualityBadge
 import com.lastwave.app.util.ArtistHelper
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -280,6 +281,19 @@ class TrackDownloadManager @Inject constructor(
     internal val _downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val downloads: StateFlow<Map<String, DownloadProgress>> = _downloads.asStateFlow()
 
+    /**
+     * A download worker is background work: an unexpected throwable must fail
+     * that one job, never take down the process (and whatever song is playing).
+     */
+    private val downloadJobExceptionHandler = CoroutineExceptionHandler { _, error ->
+        if (error is CancellationException) return@CoroutineExceptionHandler
+        AppLog.e(
+            "TrackDownloadManager",
+            "Uncaught download worker failure: ${error.javaClass.simpleName}: ${error.message.orEmpty().take(200)}",
+            error,
+        )
+    }
+
     // Persisted request bookkeeping. Every mutation is tiny (a few JSON rows),
     // so this is kept synchronous behind its own lock: a kill between "user
     // tapped download" and "worker started" must not lose the request.
@@ -370,7 +384,7 @@ class TrackDownloadManager @Inject constructor(
             }
         }
         if (pending.isEmpty()) return
-        applicationScope.launch(Dispatchers.IO) {
+        applicationScope.launch(Dispatchers.IO + downloadJobExceptionHandler) {
             // Give storage reconciliation/network setup a moment to finish.
             delay(1_500L)
             pending.forEach { request ->
@@ -737,7 +751,10 @@ class TrackDownloadManager @Inject constructor(
                 detail = "videoId=${videoId.orEmpty()} durationMs=${durationMs ?: 0}",
                 result = "queued",
             )
-            val job = applicationScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val job = applicationScope.launch(
+                Dispatchers.IO + downloadJobExceptionHandler,
+                start = CoroutineStart.LAZY,
+            ) {
                 runDownloadJob(key, title, artist, album, artworkUrl, year, videoId, durationMs)
             }
             activeJobs[key] = job
@@ -870,9 +887,7 @@ class TrackDownloadManager @Inject constructor(
                 }
             }
 
-            var destinationUri: Uri? = null
-            var destinationFile: File? = null
-            var tempDownloadFile: File? = null
+            val tracker = DownloadFileTracker()
 
             try {
                 ensureDownloadStillAllowed()
@@ -1000,33 +1015,273 @@ class TrackDownloadManager @Inject constructor(
                     runCatching { showErrorNotification(notifId, key, title, artist, staleMsg) }
                     return
                 }
-                var resolvedUrl: String? = null
-                // Exact YouTube videoId that produced this download (when the
-                // YouTube path was used) — feeds the thumbnail fallback and
-                // honest logging at tagging time.
-                var resolvedYtVideoId: String? = videoId?.takeIf { it.isNotBlank() }
-                var mimeType = "audio/flac"
-                var extension = "flac"
-                // No depth claim until a stream actually resolves one: this
-                // seed is what a progress notification shows, and "24-BIT" here
-                // advertised a bit depth nothing had measured yet.
-                var formatBadge = "FLAC"
-                var isLossless = false
-                var knownBitrateKbps: Int? = null
-                // Capture the caller's duration before the local var below
-                // shadows the parameter: the recording-mismatch veto needs the
-                // real catalog length even when no match was preloaded.
                 val callerDurationMs = durationMs
-                var durationMs = 0L
-                var downloadHeaders = emptyMap<String, String>()
-                var expectedContentLength: Long? = null
-                var useParallelDownload = false
-
-                // Honor the download-quality setting (Dolby Atmos / stereo tiers / YouTube).
-                // Do not force Dolby Atmos unless the user explicitly selected it as download quality.
                 val requestedDownloadQuality = misc.downloadQuality
-                val isYouTubeRequested = requestedDownloadQuality == LosslessMusicApi.QUALITY_YOUTUBE
+                val lossless = runLosslessStage(
+                    key = key,
+                    title = title,
+                    artist = artist,
+                    finalTitle = finalTitle,
+                    finalArtist = finalArtist,
+                    resolvedAlbum = resolvedAlbum,
+                    requestedDownloadQuality = requestedDownloadQuality,
+                    callerDurationMs = callerDurationMs,
+                    preloadedBestMatch = preloadedBestMatch,
+                    notifId = notifId,
+                    onStage = { stage, notify -> updateStage(stage, notify) },
+                    tracker = tracker,
+                )
+                var extension: String
+                var mimeType: String
+                var formatBadge: String
+                var isLossless: Boolean
+                var knownBitrateKbps: Int?
+                var effectiveDurationMs: Long
+                var resolvedYtVideoId: String?
+                var moduleDescriptor: SegmentedStreamDescriptor?
+                var moduleLicenseDeferred: Deferred<OfflineKeys?>?
+                var dashIsFlacInMp4: Boolean
+                var flacInMp4Badge: String?
+                var dashManifestCodec: String
+                var bytesReadTotal: Long
+                var totalBytesRecorded: Long
+                if (lossless != null) {
+                    extension = lossless.extension
+                    mimeType = lossless.mimeType
+                    formatBadge = lossless.formatBadge
+                    isLossless = lossless.isLossless
+                    knownBitrateKbps = lossless.knownBitrateKbps
+                    effectiveDurationMs = lossless.durationMs
+                    moduleDescriptor = lossless.moduleDescriptor
+                    moduleLicenseDeferred = lossless.moduleLicenseDeferred
+                    dashIsFlacInMp4 = lossless.dashIsFlacInMp4
+                    flacInMp4Badge = lossless.flacInMp4Badge
+                    dashManifestCodec = lossless.dashManifestCodec
+                    bytesReadTotal = lossless.bytesReadTotal
+                    totalBytesRecorded = lossless.totalBytesRecorded
+                    resolvedYtVideoId = videoId?.takeIf { it.isNotBlank() }
+                } else {
+                    val lookupArtist = safeArtist?.trim()?.takeIf { it.isNotBlank() } ?: ""
+                    val fallback = runFallbackStage(
+                        key = key,
+                        title = title,
+                        artist = artist,
+                        finalTitle = finalTitle,
+                        finalArtist = finalArtist,
+                        lookupArtist = lookupArtist,
+                        callerDurationMs = callerDurationMs,
+                        explicitVideoId = videoId,
+                        preloadedBestMatch = preloadedBestMatch,
+                        notifId = notifId,
+                        initialArtworkUrl = resolvedArtworkUrl,
+                        initialAlbum = resolvedAlbum,
+                        initialDurationMs = 0L,
+                        initialKnownBitrateKbps = null,
+                        jobStartedAtMs = jobStartedAtMs,
+                        onStage = { stage, notify -> updateStage(stage, notify) },
+                        tracker = tracker,
+                    ) ?: return
+                    extension = fallback.extension
+                    mimeType = fallback.mimeType
+                    formatBadge = fallback.formatBadge
+                    isLossless = false
+                    knownBitrateKbps = fallback.knownBitrateKbps
+                    effectiveDurationMs = fallback.durationMs
+                    resolvedArtworkUrl = fallback.resolvedArtworkUrl
+                    resolvedAlbum = fallback.resolvedAlbum
+                    resolvedYtVideoId = fallback.resolvedYtVideoId
+                    moduleDescriptor = null
+                    moduleLicenseDeferred = null
+                    dashIsFlacInMp4 = false
+                    flacInMp4Badge = null
+                    dashManifestCodec = ""
+                    bytesReadTotal = fallback.bytesReadTotal
+                    totalBytesRecorded = fallback.totalBytesRecorded
+                }
 
+                // 3. Proactively start lyrics lookup concurrently with the download
+                val shouldDownloadLyrics = runCatching {
+                    settingsPreferences.settings.first().downloadLyrics
+                }.getOrDefault(true)
+
+                val lyricsDeferred = if (shouldDownloadLyrics) {
+                    async(Dispatchers.IO) {
+                        runCatching {
+                            lyricsRepository.getLyrics(
+                                title = finalTitle,
+                                artist = finalArtist,
+                                album = resolvedAlbum,
+                                durationSeconds = null,
+                            )
+                        }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                    val finalized = finalizeDownloadedAudio(
+                        downloadedFile = tracker.temp ?: throw IOException("Downloaded file is missing"),
+                        title = title,
+                        artist = artist,
+                        finalTitle = finalTitle,
+                        finalArtist = finalArtist,
+                        year = year,
+                        moduleDescriptor = moduleDescriptor,
+                        moduleLicenseDeferred = moduleLicenseDeferred,
+                        initialExtension = extension,
+                        initialMimeType = mimeType,
+                        initialFormatBadge = formatBadge,
+                        initialIsLossless = isLossless,
+                        initialDurationMs = effectiveDurationMs,
+                        initialResolvedAlbum = resolvedAlbum,
+                        initialResolvedArtworkUrl = resolvedArtworkUrl,
+                        preloadedBestMatch = preloadedBestMatch,
+                        resolvedYtVideoId = resolvedYtVideoId,
+                        initialDashIsFlacInMp4 = dashIsFlacInMp4,
+                        flacInMp4BadgeInitial = flacInMp4Badge,
+                        dashManifestCodec = dashManifestCodec,
+                        shouldDownloadLyrics = shouldDownloadLyrics,
+                        lyricsDeferred = lyricsDeferred,
+                        artworkFallback = artworkFallback,
+                        tracker = tracker,
+                    )
+                    publishAndPersistDownload(
+                        key = key,
+                        title = title,
+                        artist = artist,
+                        finalTitle = finalTitle,
+                        finalArtist = finalArtist,
+                        finalKey = finalKey,
+                        year = year,
+                        notifId = notifId,
+                        jobStartedAtMs = jobStartedAtMs,
+                        finalized = finalized,
+                        moduleDescriptor = moduleDescriptor,
+                        moduleLicenseDeferred = moduleLicenseDeferred,
+                        misc = misc,
+                        customTreeUri = customTreeUri,
+                        knownBitrateKbpsInitial = knownBitrateKbps,
+                        bytesReadTotal = bytesReadTotal,
+                        totalBytesRecorded = totalBytesRecorded,
+                        tracker = tracker,
+                    )
+            } catch (cancelled: CancellationException) {
+                // Cancelled by user — clean up partial file
+                tracker.uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                tracker.file?.let { runCatching { if (it.exists()) it.delete() } }
+                notificationManager?.cancel(notifId)
+                _downloads.update { it - key }
+                FlightRecorder.record(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    target = "$title - $artist",
+                    expected = "save '$title' by '$artist'",
+                    actual = "cancelled",
+                    result = "cancelled",
+                )
+            } catch (oom: OutOfMemoryError) {
+                AppLog.e("TrackDownloadManager", "Out of memory downloading '$title' by '$artist'", oom)
+                // Memory pressure (parallel ranges + decoded cover art) used
+                // to escape as an uncaught Error and kill the whole process.
+                // Fail just this download instead so the app survives.
+                android.util.Log.e("TrackDownloadManager", "Out of memory downloading $title", oom)
+                tracker.uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                tracker.file?.let { runCatching { if (it.exists()) it.delete() } }
+                updateProgress(
+                    DownloadProgress(
+                        key = key,
+                        title = title,
+                        artist = artist,
+                        error = "Not enough memory — close other apps and download one song at a time",
+                    ),
+                )
+                recordFailedDownload(
+                    key,
+                    title,
+                    artist,
+                    "Not enough memory — close other apps and download one song at a time",
+                )
+                runCatching {
+                    showErrorNotification(notifId, key, title, artist, "Not enough memory — retry one song at a time")
+                }
+                FlightRecorder.recordOutcome(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    expected = "save '$title' by '$artist'",
+                    actual = "OutOfMemoryError while downloading",
+                    target = "$title - $artist",
+                    result = "oom",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
+                )
+            } catch (error: Exception) {
+                AppLog.e("TrackDownloadManager", "Download failed for '$title' by '$artist'", error)
+                FlightRecorder.recordOutcome(
+                    category = "DOWNLOAD",
+                    action = "download.done",
+                    expected = "save '$title' by '$artist'",
+                    actual = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(140)}",
+                    target = "$title - $artist",
+                    result = "err:${error.javaClass.simpleName}",
+                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
+                )
+                tracker.uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                tracker.file?.let { runCatching { if (it.exists()) it.delete() } }
+                updateProgress(
+                    DownloadProgress(
+                        key = key,
+                        title = title,
+                        artist = artist,
+                        error = error.localizedMessage ?: error.message ?: "Download failed",
+                    ),
+                )
+                recordFailedDownload(
+                    key,
+                    title,
+                    artist,
+                    error.localizedMessage ?: error.message ?: "Download failed",
+                )
+                runCatching {
+                    showErrorNotification(notifId, key, title, artist, error.localizedMessage ?: "Failed")
+                }
+            } finally {
+                runCatching { downloadSlots.release() }
+                activeKeys.remove(key)
+                activeJobs.remove(key)
+                activeUris.remove(key)
+                activeFiles.remove(key)
+                reconnectGenerations.remove(key)
+                tracker.temp?.let { runCatching { if (it.exists()) it.delete() } }
+            }
+    }
+
+    private suspend fun runLosslessStage(
+        key: String,
+        title: String,
+        artist: String,
+        finalTitle: String,
+        finalArtist: String,
+        resolvedAlbum: String?,
+        requestedDownloadQuality: Int,
+        callerDurationMs: Long?,
+        preloadedBestMatch: YouTubeMusicTrack?,
+        notifId: Int,
+        onStage: (String, Boolean) -> Unit,
+        tracker: DownloadFileTracker,
+    ): LosslessStageResult? {
+        val isYouTubeRequested = requestedDownloadQuality == LosslessMusicApi.QUALITY_YOUTUBE
+        var resolvedUrl: String? = null
+        var mimeType = "audio/flac"
+        var extension = "flac"
+        var formatBadge = "FLAC"
+        var isLossless = false
+        var knownBitrateKbps: Int? = null
+        var durationMs = 0L
+        var downloadHeaders = emptyMap<String, String>()
+        var expectedContentLength: Long? = null
+        var useParallelDownload = false
+        var tempDownloadFile: File? = null
+        fun updateStage(stage: String, notify: Boolean = false) {
+            onStage(stage, notify)
+        }
                 // 1. Provider module (.lwp engine): progressive clear FLAC/MP3 or segmented DASH (Dolby Atmos / Tidal Hi-Res)
                 var moduleDescriptor: SegmentedStreamDescriptor? = null
                 var moduleLicenseDeferred: Deferred<OfflineKeys?>? = null
@@ -1318,6 +1573,7 @@ class TrackDownloadManager @Inject constructor(
                         if (resolvedUrl != null) {
                             val rawFile = File.createTempFile("dl_raw_", ".$extension", context.cacheDir)
                                 tempDownloadFile = rawFile
+                                tracker.temp = rawFile
 
                                 if (isDashModuleDownload && dashInitUrl != null && dashMediaTemplate != null && dashSegmentCount > 0) {
                                     val dashResult = downloadDashSegmentsToTempFile(
@@ -1483,6 +1739,7 @@ class TrackDownloadManager @Inject constructor(
                         resolvedUrl = null
                         tempDownloadFile?.let { runCatching { if (it.exists()) it.delete() } }
                         tempDownloadFile = null
+                        tracker.temp = null
                         downloadSucceeded = false
                         // Reset state for potential retry at lower quality
                         mimeType = "audio/flac"
@@ -1508,7 +1765,67 @@ class TrackDownloadManager @Inject constructor(
                     if (downloadSucceeded) break
                     } // end quality retry loop
                 }
+        if (!downloadSucceeded || tempDownloadFile == null) {
+            moduleLicenseDeferred?.cancel()
+            return null
+        }
+        return LosslessStageResult(
+            tempFile = tempDownloadFile ?: return null,
+            extension = extension,
+            mimeType = mimeType,
+            formatBadge = formatBadge,
+            isLossless = isLossless,
+            knownBitrateKbps = knownBitrateKbps,
+            durationMs = durationMs,
+            bytesReadTotal = bytesReadTotal,
+            totalBytesRecorded = totalBytesRecorded,
+            moduleDescriptor = moduleDescriptor,
+            moduleLicenseDeferred = moduleLicenseDeferred,
+            dashIsFlacInMp4 = dashIsFlacInMp4,
+            flacInMp4Badge = flacInMp4Badge,
+            dashManifestCodec = dashManifestCodec,
+        )
+    }
 
+    private suspend fun runFallbackStage(
+        key: String,
+        title: String,
+        artist: String,
+        finalTitle: String,
+        finalArtist: String,
+        lookupArtist: String,
+        callerDurationMs: Long?,
+        explicitVideoId: String?,
+        preloadedBestMatch: YouTubeMusicTrack?,
+        notifId: Int,
+        initialArtworkUrl: String?,
+        initialAlbum: String?,
+        initialDurationMs: Long,
+        initialKnownBitrateKbps: Int?,
+        jobStartedAtMs: Long,
+        onStage: (String, Boolean) -> Unit,
+        tracker: DownloadFileTracker,
+    ): FallbackStageResult? {
+        var resolvedArtworkUrl = initialArtworkUrl
+        var resolvedAlbum = initialAlbum
+        var durationMs = initialDurationMs
+        var knownBitrateKbps = initialKnownBitrateKbps
+        var resolvedUrl: String? = null
+        var downloadHeaders = emptyMap<String, String>()
+        var expectedContentLength: Long? = null
+        var useParallelDownload = false
+        var tempDownloadFile: File? = null
+        var extension = "m4a"
+        var mimeType = "audio/mp4"
+        var formatBadge = "AUDIO"
+        var isLossless = false
+        var bytesReadTotal = 0L
+        var totalBytesRecorded = -1L
+        var downloadSucceeded = false
+        var resolvedYtVideoId: String? = explicitVideoId?.takeIf { it.isNotBlank() }
+        fun updateStage(stage: String, notify: Boolean = false) {
+            onStage(stage, notify)
+        }
                 // 2. Fallback to YouTube Music if module was not requested or module download failed
                 // A failed YouTube transfer (URL expired, refused mid-file, bad
                 // payload) is retried on a fresh resolve: reporting the stream
@@ -1522,7 +1839,6 @@ class TrackDownloadManager @Inject constructor(
                     failedYtStream = null
                     try {
                         updateStage("Finding YouTube stream…", notify = true)
-                        val lookupArtist = safeArtist?.trim()?.takeIf { it.isNotBlank() } ?: ""
                         // Same path as playback (SimpMusic/Metrolist/ArchiveTune style):
                         // explicit videoId first, then cached/broad search candidates.
                         // Never single-shot strict match — search more, try each.
@@ -1536,7 +1852,7 @@ class TrackDownloadManager @Inject constructor(
                                 title = finalTitle,
                                 artist = lookupArtist,
                                 expectedDurationMs = callerDurationMs,
-                                explicitVideoId = videoId,
+                                explicitVideoId = explicitVideoId,
                             )
                         }
                         // A row that just played already proved which upload is
@@ -1561,7 +1877,7 @@ class TrackDownloadManager @Inject constructor(
                                         artist = finalArtist,
                                     ),
                             )
-                            if (playedId != videoId) {
+                            if (playedId != explicitVideoId) {
                                 android.util.Log.i(
                                     "TrackDownloadManager",
                                     "Reusing playback identity $playedId for $finalTitle by $finalArtist",
@@ -1569,7 +1885,7 @@ class TrackDownloadManager @Inject constructor(
                             }
                         }
                         var trustedExplicitId: String? = null
-                        videoId?.takeIf { it.isNotBlank() }?.let { explicit ->
+                        explicitVideoId?.takeIf { it.isNotBlank() }?.let { explicit ->
                             // Pinned playlist rows from older versions can carry a
                             // wrong id (e.g. "MONTAGEM SANTA FÈ" for "MONTAGEM
                             // SANTA FE 2"). Verify the stored id's metadata with
@@ -1936,6 +2252,7 @@ class TrackDownloadManager @Inject constructor(
 
                         val rawFile = File.createTempFile("dl_raw_", ".$extension", context.cacheDir)
                         tempDownloadFile = rawFile
+                        tracker.temp = rawFile
 
                         var lastProgress = 0
                         var lastNotifTime = 0L
@@ -2088,6 +2405,7 @@ class TrackDownloadManager @Inject constructor(
                     } catch (ytError: Exception) {
                         tempDownloadFile?.let { runCatching { if (it.exists()) it.delete() } }
                         tempDownloadFile = null
+                        tracker.temp = null
                         val rejected = failedYtStream
                         if (ytAttempt < YT_DOWNLOAD_ATTEMPTS) {
                             android.util.Log.w(
@@ -2120,6 +2438,7 @@ class TrackDownloadManager @Inject constructor(
                         )
                         tempDownloadFile?.let { runCatching { if (it.exists()) it.delete() } }
                         tempDownloadFile = null
+                        tracker.temp = null
                         updateProgress(
                             DownloadProgress(
                                 key = key,
@@ -2133,31 +2452,60 @@ class TrackDownloadManager @Inject constructor(
                         runCatching {
                             showErrorNotification(notifId, key, title, artist, "Skipped: $shortReason")
                         }
-                        return
+                        return null
                     }
                 }
+        return FallbackStageResult(
+            tempFile = tempDownloadFile ?: throw IOException("Downloaded file is missing"),
+            extension = extension,
+            mimeType = mimeType,
+            formatBadge = formatBadge,
+            knownBitrateKbps = knownBitrateKbps,
+            durationMs = durationMs,
+            bytesReadTotal = bytesReadTotal,
+            totalBytesRecorded = totalBytesRecorded,
+            resolvedArtworkUrl = resolvedArtworkUrl,
+            resolvedAlbum = resolvedAlbum,
+            resolvedYtVideoId = resolvedYtVideoId,
+        )
+    }
 
-                // 3. Proactively start lyrics lookup concurrently with the download
-                val shouldDownloadLyrics = runCatching {
-                    settingsPreferences.settings.first().downloadLyrics
-                }.getOrDefault(true)
-
-                val lyricsDeferred = if (shouldDownloadLyrics) {
-                    async(Dispatchers.IO) {
-                        runCatching {
-                            lyricsRepository.getLyrics(
-                                title = finalTitle,
-                                artist = finalArtist,
-                                album = resolvedAlbum,
-                                durationSeconds = null,
-                            )
-                        }.getOrNull()
-                    }
-                } else {
-                    null
-                }
-
-                    val downloadedFile = tempDownloadFile ?: throw IOException("Downloaded file is missing")
+    private suspend fun finalizeDownloadedAudio(
+        downloadedFile: File,
+        title: String,
+        artist: String,
+        finalTitle: String,
+        finalArtist: String,
+        year: String?,
+        moduleDescriptor: SegmentedStreamDescriptor?,
+        moduleLicenseDeferred: Deferred<OfflineKeys?>?,
+        initialExtension: String,
+        initialMimeType: String,
+        initialFormatBadge: String,
+        initialIsLossless: Boolean,
+        initialDurationMs: Long,
+        initialResolvedAlbum: String?,
+        initialResolvedArtworkUrl: String?,
+        preloadedBestMatch: YouTubeMusicTrack?,
+        resolvedYtVideoId: String?,
+        initialDashIsFlacInMp4: Boolean,
+        flacInMp4BadgeInitial: String?,
+        dashManifestCodec: String,
+        shouldDownloadLyrics: Boolean,
+        lyricsDeferred: Deferred<LyricsResult?>?,
+        artworkFallback: Deferred<String?>?,
+        tracker: DownloadFileTracker,
+    ): FinalizedAudio {
+        var extension = initialExtension
+        var mimeType = initialMimeType
+        var formatBadge = initialFormatBadge
+        var isLossless = initialIsLossless
+        var durationMs = initialDurationMs
+        var resolvedAlbum = initialResolvedAlbum
+        var resolvedArtworkUrl = initialResolvedArtworkUrl
+        var dashIsFlacInMp4 = initialDashIsFlacInMp4
+        var flacInMp4Badge: String? = flacInMp4BadgeInitial
+        tracker.temp = downloadedFile
                     var currentAudioFile = downloadedFile
 
                     // Losslessly remux WebM Opus into standard Ogg Opus for universal player & tag compatibility
@@ -2166,7 +2514,7 @@ class TrackDownloadManager @Inject constructor(
                         if (WebmOpusRemuxer.remux(currentAudioFile, opusFile)) {
                             currentAudioFile.delete()
                             currentAudioFile = opusFile
-                            tempDownloadFile = opusFile
+                            tracker.temp = opusFile
                             extension = "opus"
                             mimeType = "audio/ogg"
                             formatBadge = "OPUS"
@@ -2207,7 +2555,7 @@ class TrackDownloadManager @Inject constructor(
                         if (Mp4FlacRemuxer.remux(currentAudioFile, nativeFlac)) {
                             runCatching { currentAudioFile.delete() }
                             currentAudioFile = nativeFlac
-                            tempDownloadFile = nativeFlac
+                            tracker.temp = nativeFlac
                             extension = "flac"
                             mimeType = "audio/flac"
                             isLossless = true
@@ -2261,7 +2609,7 @@ class TrackDownloadManager @Inject constructor(
                         if (transcodedFlac != null) {
                             runCatching { currentAudioFile.delete() }
                             currentAudioFile = transcodedFlac
-                            tempDownloadFile = transcodedFlac
+                            tracker.temp = transcodedFlac
                             moduleLicenseDeferred?.cancel()
                             extension = "flac"
                             mimeType = "audio/flac"
@@ -2368,7 +2716,63 @@ class TrackDownloadManager @Inject constructor(
                     if (extension.equals("m4a", ignoreCase = true) || extension.equals("mp4", ignoreCase = true)) {
                         Fmp4IndexBuilder.finalizeFmp4(currentAudioFile, durationMs)
                     }
+        return FinalizedAudio(
+            audioFile = currentAudioFile,
+            extension = extension,
+            mimeType = mimeType,
+            formatBadge = formatBadge,
+            isLossless = isLossless,
+            durationMs = durationMs,
+            resolvedAlbum = resolvedAlbum,
+            resolvedArtworkUrl = resolvedArtworkUrl,
+            hasLyrics = hasLyrics,
+            syncedLyrics = syncedLyrics,
+            plainLyrics = plainLyrics,
+            shouldDownloadLyrics = shouldDownloadLyrics,
+            metadataEmbedded = metadataEmbedded,
+            transcodedFlac = transcodedFlac,
+            moduleClear = moduleClear,
+        )
+    }
 
+    private suspend fun publishAndPersistDownload(
+        key: String,
+        title: String,
+        artist: String,
+        finalTitle: String,
+        finalArtist: String,
+        finalKey: String,
+        year: String?,
+        notifId: Int,
+        jobStartedAtMs: Long,
+        finalized: FinalizedAudio,
+        moduleDescriptor: SegmentedStreamDescriptor?,
+        moduleLicenseDeferred: Deferred<OfflineKeys?>?,
+        misc: MiscSettings,
+        customTreeUri: Uri?,
+        knownBitrateKbpsInitial: Int?,
+        bytesReadTotal: Long,
+        totalBytesRecorded: Long,
+        tracker: DownloadFileTracker,
+    ) {
+        val currentAudioFile = finalized.audioFile
+        val extension = finalized.extension
+        val mimeType = finalized.mimeType
+        val formatBadge = finalized.formatBadge
+        val isLossless = finalized.isLossless
+        val durationMs = finalized.durationMs
+        val resolvedAlbum = finalized.resolvedAlbum
+        val resolvedArtworkUrl = finalized.resolvedArtworkUrl
+        val hasLyrics = finalized.hasLyrics
+        val syncedLyrics = finalized.syncedLyrics
+        val plainLyrics = finalized.plainLyrics
+        val metadataEmbedded = finalized.metadataEmbedded
+        val shouldDownloadLyrics = finalized.shouldDownloadLyrics
+        val transcodedFlac = finalized.transcodedFlac
+        val moduleClear = finalized.moduleClear
+        val safeFilename = sanitizeFilename("$finalArtist - $finalTitle") + ".$extension"
+        var knownBitrateKbps = knownBitrateKbpsInitial
+        var lrcPath: String? = null
                     // 5. Transfer tagged file to public storage / MediaStore
                     val dirName = sanitizeDownloadFolderName(misc.downloadFolder)
                     val subpath = downloadSubpath(
@@ -2392,8 +2796,8 @@ class TrackDownloadManager @Inject constructor(
                         subpath = subpath,
                         treeUri = customTreeUri,
                     )
-                    destinationUri = uri
-                    destinationFile = file
+                    tracker.uri = uri
+                    tracker.file = file
                     if (uri != null) activeUris[key] = uri
                     if (file != null) activeFiles[key] = file
 
@@ -2434,13 +2838,11 @@ class TrackDownloadManager @Inject constructor(
                 // Stop before creating lyrics or the database row if a wipe has
                 // cancelled this worker; the wipe joins us before it deletes rows.
                 ensureDownloadStillAllowed()
-                if (shouldDownloadLyrics) {
                     val lyricsText = syncedLyrics ?: plainLyrics
                     if (!lyricsText.isNullOrBlank()) {
                         val lrcFilename = sanitizeFilename("$finalArtist - $finalTitle") + ".lrc"
                         lrcPath = writePublicCompanionFile(lrcFilename, lyricsText, "text/plain", dirName, subpath, customTreeUri)
                     }
-                }
 
                 if (knownBitrateKbps == null && !isLossless && durationMs > 5_000L && bytesReadTotal > 0L) {
                     knownBitrateKbps = ((bytesReadTotal * 8L) / (durationMs / 1_000L) / 1_000L)
@@ -2539,93 +2941,6 @@ class TrackDownloadManager @Inject constructor(
                     durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
                 )
                 runCatching { showCompletedNotification(notifId, finalTitle, finalArtist, completedBadge) }
-            } catch (cancelled: CancellationException) {
-                // Cancelled by user — clean up partial file
-                destinationUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-                destinationFile?.let { runCatching { if (it.exists()) it.delete() } }
-                notificationManager?.cancel(notifId)
-                _downloads.update { it - key }
-                FlightRecorder.record(
-                    category = "DOWNLOAD",
-                    action = "download.done",
-                    target = "$title - $artist",
-                    expected = "save '$title' by '$artist'",
-                    actual = "cancelled",
-                    result = "cancelled",
-                )
-            } catch (oom: OutOfMemoryError) {
-                AppLog.e("TrackDownloadManager", "Out of memory downloading '$title' by '$artist'", oom)
-                // Memory pressure (parallel ranges + decoded cover art) used
-                // to escape as an uncaught Error and kill the whole process.
-                // Fail just this download instead so the app survives.
-                android.util.Log.e("TrackDownloadManager", "Out of memory downloading $title", oom)
-                destinationUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-                destinationFile?.let { runCatching { if (it.exists()) it.delete() } }
-                updateProgress(
-                    DownloadProgress(
-                        key = key,
-                        title = title,
-                        artist = artist,
-                        error = "Not enough memory — close other apps and download one song at a time",
-                    ),
-                )
-                recordFailedDownload(
-                    key,
-                    title,
-                    artist,
-                    "Not enough memory — close other apps and download one song at a time",
-                )
-                runCatching {
-                    showErrorNotification(notifId, key, title, artist, "Not enough memory — retry one song at a time")
-                }
-                FlightRecorder.recordOutcome(
-                    category = "DOWNLOAD",
-                    action = "download.done",
-                    expected = "save '$title' by '$artist'",
-                    actual = "OutOfMemoryError while downloading",
-                    target = "$title - $artist",
-                    result = "oom",
-                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
-                )
-            } catch (error: Exception) {
-                AppLog.e("TrackDownloadManager", "Download failed for '$title' by '$artist'", error)
-                FlightRecorder.recordOutcome(
-                    category = "DOWNLOAD",
-                    action = "download.done",
-                    expected = "save '$title' by '$artist'",
-                    actual = "${error.javaClass.simpleName}: ${error.message.orEmpty().take(140)}",
-                    target = "$title - $artist",
-                    result = "err:${error.javaClass.simpleName}",
-                    durationMs = android.os.SystemClock.elapsedRealtime() - jobStartedAtMs,
-                )
-                destinationUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-                destinationFile?.let { runCatching { if (it.exists()) it.delete() } }
-                updateProgress(
-                    DownloadProgress(
-                        key = key,
-                        title = title,
-                        artist = artist,
-                        error = error.localizedMessage ?: error.message ?: "Download failed",
-                    ),
-                )
-                recordFailedDownload(
-                    key,
-                    title,
-                    artist,
-                    error.localizedMessage ?: error.message ?: "Download failed",
-                )
-                runCatching {
-                    showErrorNotification(notifId, key, title, artist, error.localizedMessage ?: "Failed")
-                }
-            } finally {
-                runCatching { downloadSlots.release() }
-                activeKeys.remove(key)
-                activeJobs.remove(key)
-                activeUris.remove(key)
-                activeFiles.remove(key)
-                reconnectGenerations.remove(key)
-                tempDownloadFile?.let { runCatching { if (it.exists()) it.delete() } }
-            }
     }
 
     internal fun updateProgress(progress: DownloadProgress) {
@@ -2671,3 +2986,59 @@ private fun SoundCloudApi.Track.toDownloadStream(): com.lastwave.app.data.music.
         requestHeaders = emptyMap(),
         userAgent = TrackDownloadManager.DOWNLOAD_USER_AGENT,
     )
+
+
+private data class LosslessStageResult(
+    val tempFile: File,
+    val extension: String,
+    val mimeType: String,
+    val formatBadge: String,
+    val isLossless: Boolean,
+    val knownBitrateKbps: Int?,
+    val durationMs: Long,
+    val bytesReadTotal: Long,
+    val totalBytesRecorded: Long,
+    val moduleDescriptor: SegmentedStreamDescriptor?,
+    val moduleLicenseDeferred: Deferred<OfflineKeys?>?,
+    val dashIsFlacInMp4: Boolean,
+    val flacInMp4Badge: String?,
+    val dashManifestCodec: String,
+)
+
+private data class FallbackStageResult(
+    val tempFile: File,
+    val extension: String,
+    val mimeType: String,
+    val formatBadge: String,
+    val knownBitrateKbps: Int?,
+    val durationMs: Long,
+    val bytesReadTotal: Long,
+    val totalBytesRecorded: Long,
+    val resolvedArtworkUrl: String?,
+    val resolvedAlbum: String?,
+    val resolvedYtVideoId: String?,
+)
+
+private data class FinalizedAudio(
+    val audioFile: File,
+    val extension: String,
+    val mimeType: String,
+    val formatBadge: String,
+    val isLossless: Boolean,
+    val durationMs: Long,
+    val resolvedAlbum: String?,
+    val resolvedArtworkUrl: String?,
+    val hasLyrics: Boolean,
+    val syncedLyrics: String?,
+    val plainLyrics: String?,
+    val shouldDownloadLyrics: Boolean,
+    val metadataEmbedded: Boolean,
+    val transcodedFlac: File?,
+    val moduleClear: Boolean,
+)
+
+private class DownloadFileTracker {
+    var uri: Uri? = null
+    var file: File? = null
+    var temp: File? = null
+}

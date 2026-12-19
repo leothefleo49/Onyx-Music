@@ -53,10 +53,19 @@ object AutoBugDetector {
     internal fun isBenignNetworkCancellation(event: FlightEvent): Boolean {
         if (event.result != "ERR") return false
         val detail = event.detail.lowercase(Locale.US)
+        // Hub LAN/Tailscale candidate health probes routinely fail while away
+        // from home; they are discovery attempts, not app errors.
+        if (event.target.equals("/api/health", ignoreCase = true)) return true
         return detail.contains("canceled") ||
             detail.contains("cancelled") ||
             detail.contains("cancellationexception") ||
-            detail.contains("socket closed")
+            detail.contains("socket closed") ||
+            // Expected while the phone has no connectivity: every request
+            // fails with UnknownHostException until the network returns.
+            detail.contains("device offline") ||
+            detail.contains("network is unreachable") ||
+            detail.contains("no address associated with hostname") ||
+            detail.contains("unable to resolve host")
     }
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }

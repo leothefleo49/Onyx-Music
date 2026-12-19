@@ -114,6 +114,12 @@ class InnerTubeMusicApi @Inject constructor(
         SupervisorJob() + Dispatchers.IO + containedAudioResolutionFailure(STREAM_LOG_TAG),
     )
     internal val failedClientsUntil = ConcurrentHashMap<String, Long>()
+    /**
+     * Clients that rejected the shared visitor context with HTTP 400 but
+     * accepted a clean one. Remembered briefly so every player lookup does not
+     * pay a doomed extra round-trip (e.g. ANDROID_VR on stale visitor data).
+     */
+    internal val cleanContextClientsUntil = ConcurrentHashMap<String, Long>()
     internal val lastResolvedStreams = ConcurrentHashMap<String, YouTubeAudioStream>()
     /**
      * Successful playback identities, newest last. Downloads consult this so
@@ -208,6 +214,7 @@ class InnerTubeMusicApi @Inject constructor(
         streamCache.clear()
         lastResolvedStreams.clear()
         failedClientsUntil.clear()
+        cleanContextClientsUntil.clear()
         innerTubeXExtractor.clearFailedProfiles()
         runCatching { innerTubeClient.connectionPool.evictAll() }
     }
@@ -3056,7 +3063,11 @@ class InnerTubeMusicApi @Inject constructor(
         authenticatedAccount: YtConnection? = null,
     ): JsonObject {
         // Set after a 400: resend once with a context InnerTube always accepts.
-        var cleanContextRetry = false
+        // If this client already needed a clean context recently, start clean
+        // instead of burning a doomed request on every single lookup.
+        var cleanContextRetry =
+            (cleanContextClientsUntil[clientName] ?: 0L) > System.currentTimeMillis()
+        var learnedCleanContext = false
         // Background-sync tagging is scoped to the coroutine (withBackgroundSync),
         // never process-wide: one playlist reconciliation must not exempt an
         // unrelated feed/search storm from the background metadata gate.
@@ -3147,6 +3158,7 @@ class InnerTubeMusicApi @Inject constructor(
                     // context instead, and leave the shared config alone.
                     if (status == 400 && !cleanContextRetry) {
                         cleanContextRetry = true
+                        learnedCleanContext = true
                         attempt-- // the clean-context resend is free, even for maxAttempts = 1
                         android.util.Log.w(PLAYLIST_LOG_TAG, "InnerTube 400 for $clientName (hl/gl=${getEffectiveHlGl()}); retrying with a clean context")
                         continue
@@ -3163,6 +3175,9 @@ class InnerTubeMusicApi @Inject constructor(
                     json.parseToJsonElement(text).jsonObject
                 } catch (error: Exception) {
                     throw IOException("Invalid InnerTube response", error)
+                }
+                if (learnedCleanContext) {
+                    cleanContextClientsUntil[clientName] = System.currentTimeMillis() + 10 * 60_000L
                 }
                 if (cleanContextRetry && isValidVisitorData(visitorData) && webConfig?.visitorData == visitorData) {
                     // The clean retry worked: the visitor id was (part of) the

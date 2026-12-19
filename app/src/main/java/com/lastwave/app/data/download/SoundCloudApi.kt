@@ -116,25 +116,31 @@ class SoundCloudApi @Inject constructor(
             }
             if (candidates.isNotEmpty()) break
         }
-        val best = candidates.values.sortedWith(
+        val ranked = candidates.values.sortedWith(
             compareByDescending<Candidate> { it.artistVerified }
                 .thenBy { candidate ->
                     expectedDurationMs?.takeIf { it > 0L }?.let { kotlin.math.abs(candidate.durationMs - it) } ?: 0L
                 }
                 .thenByDescending { it.qualityRank },
-        ).firstOrNull() ?: return null
-        val stream = resolveStreamUrl(clientId, best) ?: return null
-        return Track(
-            id = best.id,
-            title = best.title,
-            uploader = best.uploader,
-            durationMs = best.durationMs,
-            artworkUrl = best.artworkUrl,
-            streamUrl = stream.first,
-            isHls = best.transcodingProtocol == "hls",
-            mimeType = best.transcodingMime,
-            bitrateKbps = best.bitrateKbps,
         )
+        // A single candidate's transcoding can be geo-blocked/removed (404 on
+        // resolve) while another matching upload of the same recording still
+        // streams. Try the top few before giving up on SoundCloud.
+        for (best in ranked.take(3)) {
+            val stream = resolveStreamUrl(clientId, best) ?: continue
+            return Track(
+                id = best.id,
+                title = best.title,
+                uploader = best.uploader,
+                durationMs = best.durationMs,
+                artworkUrl = best.artworkUrl,
+                streamUrl = stream.first,
+                isHls = best.transcodingProtocol == "hls",
+                mimeType = best.transcodingMime,
+                bitrateKbps = best.bitrateKbps,
+            )
+        }
+        return null
     }
 
     private fun searchTracks(clientId: String, query: String): JsonArray? {

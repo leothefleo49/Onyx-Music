@@ -12752,7 +12752,7 @@ class MusicPlayer @Inject constructor(
         const val BEST_QUALITY_RESOLVING_WAIT_MS = 900L
         const val STARTUP_PROBE_BYTES = 4 * 1024L
         /** Fallback resolve kept alive after a provider wins, for instant failover. */
-        const val STARTUP_FALLBACK_KEEPALIVE_MS = 10_000L
+        const val STARTUP_FALLBACK_KEEPALIVE_MS = 14_000L
         const val MIN_BANDWIDTH_SAMPLE_BYTES = 256L * 1024
         const val MEASURED_BANDWIDTH_MAX_AGE_MS = 5 * 60_000L
         /** No quality swap this close to a planned AutoMix splice. */
