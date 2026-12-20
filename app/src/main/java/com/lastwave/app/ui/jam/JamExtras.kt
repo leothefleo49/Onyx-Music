@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -17,6 +18,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +38,7 @@ import com.lastwave.app.data.jam.ChatMessagePayload
 import com.lastwave.app.data.jam.ChatReplyPayload
 import com.lastwave.app.data.jam.JamNotice
 import com.lastwave.app.data.jam.JamStations
+import com.lastwave.app.data.jam.NearbyJamRoom
 import com.lastwave.app.data.jam.ParticipantPayload
 import com.lastwave.app.data.jam.TrackInfoPayload
 import java.text.SimpleDateFormat
@@ -305,4 +308,86 @@ fun JamCooldownHint(cooldownUntilMs: Long, modifier: Modifier = Modifier) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = modifier,
     )
+}
+
+/** Nearby Jam rooms discovered on the local Wi-Fi, with one-tap join. */
+@Composable
+fun JamNearbyList(
+    rooms: List<NearbyJamRoom>,
+    scanning: Boolean,
+    accent: Color,
+    onAccent: Color,
+    enabled: Boolean,
+    onJoin: (NearbyJamRoom) -> Unit,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "NEARBY ON THIS WI-FI",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TextButton(onClick = onRefresh, enabled = enabled && !scanning) {
+                if (scanning) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (scanning) "Scanning\u2026" else "Scan", fontSize = 12.sp)
+            }
+        }
+        if (rooms.isEmpty()) {
+            Text(
+                text = if (scanning) {
+                    "Looking for Onyx Jam hosts near you\u2026"
+                } else {
+                    "No nearby rooms yet. Create a room here or on another Onyx device on this Wi-Fi and it connects automatically, or join with a code below."
+                },
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            rooms.forEach { room ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = room.roomName.ifBlank {
+                                "${room.hostName.ifBlank { "Nearby host" }}'s room"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                        )
+                        Text(
+                            text = "${room.hostName.ifBlank { "Nearby" }} \u2022 ${room.code} \u2022 " +
+                                if (room.roomMode == "collaborative") "Open DJ" else "Host only",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Button(
+                        onClick = { onJoin(room) },
+                        enabled = enabled,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
+                    ) {
+                        Text("Join", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
 }

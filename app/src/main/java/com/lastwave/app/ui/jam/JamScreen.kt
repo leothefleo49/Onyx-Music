@@ -129,6 +129,8 @@ fun JamScreen(
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val cooldownUntil by viewModel.cooldownUntilMs.collectAsStateWithLifecycle()
     val roomCounts by viewModel.roomCounts.collectAsStateWithLifecycle()
+    val nearbyRooms by viewModel.nearbyRooms.collectAsStateWithLifecycle()
+    val nearbyScanning by viewModel.nearbyScanning.collectAsStateWithLifecycle()
     val locked = cooldownUntil > 0L
     // Refresh the "N listening" counts while on the join screen.
     LaunchedEffect(uiState.isConnected) {
@@ -150,6 +152,7 @@ fun JamScreen(
 
     var selectedTabIndex by remember { mutableIntStateOf(0) }
     var setupModeIndex by remember { mutableIntStateOf(0) } // 0 = Join, 1 = Create
+    LaunchedEffect(setupModeIndex) { viewModel.setCreatingRoomSelected(setupModeIndex == 1) }
     var chatInputText by remember { mutableStateOf("") }
     var showAdvancedServer by remember { mutableStateOf(false) }
     var customServerUrlInput by remember(uiState.serverUrl) { mutableStateOf(uiState.serverUrl) }
@@ -314,6 +317,17 @@ fun JamScreen(
                                 enabled = !uiState.isConnecting,
                                 onJoin = { viewModel.joinJamSession(it) },
                                 counts = roomCounts,
+                            )
+
+                            // NEARBY ROOMS ON THIS WI-FI (auto-discovered)
+                            JamNearbyList(
+                                rooms = nearbyRooms,
+                                scanning = nearbyScanning,
+                                accent = jamAccent,
+                                onAccent = onJamAccent,
+                                enabled = !uiState.isConnecting,
+                                onJoin = { room -> viewModel.joinNearbyRoom(room) },
+                                onRefresh = { viewModel.refreshNearbyRooms() },
                             )
 
                             // JOIN ROOM FORM

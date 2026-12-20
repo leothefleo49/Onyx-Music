@@ -8,6 +8,7 @@ import com.lastwave.app.data.jam.ChatMessagePayload
 import com.lastwave.app.data.jam.JamProtocolConstants
 import com.lastwave.app.data.jam.JamRepository
 import com.lastwave.app.data.jam.JamSessionState
+import com.lastwave.app.data.jam.NearbyJamRoom
 import com.lastwave.app.data.jam.ParticipantPayload
 import com.lastwave.app.data.jam.RemotePlaybackEvent
 import com.lastwave.app.data.jam.TrackInfoPayload
@@ -23,10 +24,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class JamUiState(
@@ -90,6 +93,56 @@ class LastWaveJamViewModel @Inject constructor(
     private val _outputMuted = MutableStateFlow(false)
     /** False while this device follows the room silently (no speaker output). */
     val outputMuted: StateFlow<Boolean> = _outputMuted.asStateFlow()
+
+    private val _nearbyRooms = MutableStateFlow<List<NearbyJamRoom>>(emptyList())
+    /** Jam rooms hosted by Onyx devices on the same Wi-Fi. */
+    val nearbyRooms: StateFlow<List<NearbyJamRoom>> = _nearbyRooms.asStateFlow()
+
+    private val _nearbyScanning = MutableStateFlow(false)
+    val nearbyScanning: StateFlow<Boolean> = _nearbyScanning.asStateFlow()
+
+    private val autoJoinedNearbyCodes = mutableSetOf<String>()
+    @Volatile private var creatingRoomSelected = false
+    @Volatile private var suppressAutoJoinUntilMs = 0L
+
+    fun setCreatingRoomSelected(creating: Boolean) {
+        creatingRoomSelected = creating
+    }
+
+    private fun scanNearbyOnce() {
+        if (_nearbyScanning.value) return
+        viewModelScope.launch {
+            if (_nearbyScanning.value) return@launch
+            _nearbyScanning.value = true
+            try {
+                val rooms = runCatching { jamRepository.discoverNearbyRooms(1_300L) }
+                    .getOrDefault(emptyList())
+                _nearbyRooms.value = rooms
+                val session = jamRepository.sessionState.value
+                val single = rooms.singleOrNull() ?: return@launch
+                val name = _pendingDisplayName.value.trim()
+                if (session is JamSessionState.Active || session is JamSessionState.Connecting) return@launch
+                if (creatingRoomSelected || name.isBlank()) return@launch
+                if (System.currentTimeMillis() < suppressAutoJoinUntilMs) return@launch
+                if (_pendingRoomCode.value.isNotBlank()) return@launch
+                if (!autoJoinedNearbyCodes.add(single.code)) return@launch
+                // Exactly one nearby room, Join tab, no manual code typed: connect.
+                _pendingRoomCode.value = single.code
+                jamRepository.joinRoom(single.code, name, single.serverUrl)
+            } finally {
+                _nearbyScanning.value = false
+            }
+        }
+    }
+
+    fun refreshNearbyRooms() = scanNearbyOnce()
+
+    fun joinNearbyRoom(room: NearbyJamRoom) {
+        autoJoinedNearbyCodes += room.code
+        _pendingRoomCode.value = room.code
+        val name = _pendingDisplayName.value.ifBlank { "Listener" }
+        jamRepository.joinRoom(room.code, name, room.serverUrl)
+    }
 
     fun setOutputMuted(muted: Boolean) {
         _outputMuted.value = muted
@@ -228,6 +281,22 @@ class LastWaveJamViewModel @Inject constructor(
                 _pendingRoomMode.value = settings.jamRoomMode
             }
         }
+        // Nearby discovery loop: lights up nearby rooms and auto-joins when
+        // exactly one Onyx host is advertising on this Wi-Fi.
+        viewModelScope.launch {
+            while (isActive) {
+                val session = jamRepository.sessionState.value
+                if (session !is JamSessionState.Active) {
+                    scanNearbyOnce()
+                    if (session is JamSessionState.Connecting) {
+                        // wait for the connection outcome before scanning again
+                    }
+                } else {
+                    _nearbyRooms.value = emptyList()
+                }
+                delay(4_500L)
+            }
+        }
     }
 
     fun setPendingCode(code: String) {
@@ -307,10 +376,13 @@ class LastWaveJamViewModel @Inject constructor(
     fun joinJamSession(code: String? = null) {
         val targetCode = (code ?: _pendingRoomCode.value).trim().uppercase()
         val name = _pendingDisplayName.value.ifBlank { "Listener" }
+        suppressAutoJoinUntilMs = 0L
         jamRepository.joinRoom(roomCode = targetCode, displayName = name)
     }
 
     fun leaveSession() {
+        // Do not instantly auto-rejoin the nearby room we just left.
+        suppressAutoJoinUntilMs = System.currentTimeMillis() + 30_000L
         jamRepository.leaveRoom()
     }
 

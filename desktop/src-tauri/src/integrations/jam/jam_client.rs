@@ -683,6 +683,7 @@ impl JamController {
         let snapshot_tx = self.snapshot_tx.clone();
         let pending_wg = Arc::clone(&self.pending_web_guests);
         let out_tx_clone = tx.clone();
+        let beacon_server = self.server_url();
 
         // Writer + 25s ping task
         tokio::spawn(async move {
@@ -709,6 +710,8 @@ impl JamController {
 
         // Reader task
         tokio::spawn(async move {
+            let mut nearby_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut nearby_key = String::new();
             while let Some(msg_res) = read.next().await {
                 if gen_ref.load(Ordering::SeqCst) != generation {
                     break;
@@ -725,7 +728,41 @@ impl JamController {
                         )
                         .await;
                         let snap = state_ref.read().await.clone();
-                        let _ = snapshot_tx.send(snap);
+                        let _ = snapshot_tx.send(snap.clone());
+                        // Announce hosted rooms on the local Wi-Fi for nearby
+                        // auto-connect (Android / Onyx Web via Hub probe UDP 3767).
+                        let should_advertise = snap.phase == JamPhase::Active
+                            && snap.is_host
+                            && !snap.permanent
+                            && !snap.radio
+                            && !snap.room_code.is_empty();
+                        let key = format!(
+                            "{}|{}|{}|{}",
+                            snap.room_code, snap.room_mode, snap.display_name, snap.room_name
+                        );
+                        if should_advertise && key != nearby_key {
+                            if let Some(handle) = nearby_task.take() {
+                                handle.abort();
+                            }
+                            nearby_key = key;
+                            let code = snap.room_code.clone();
+                            let host = snap.display_name.clone();
+                            let room = if snap.room_name.is_empty() {
+                                snap.display_name.clone()
+                            } else {
+                                snap.room_name.clone()
+                            };
+                            let mode = snap.room_mode.clone();
+                            let server = beacon_server.clone();
+                            nearby_task = Some(tokio::spawn(async move {
+                                jam_nearby_advertise_loop(code, host, room, mode, server).await;
+                            }));
+                        } else if !should_advertise && nearby_task.is_some() {
+                            if let Some(handle) = nearby_task.take() {
+                                handle.abort();
+                            }
+                            nearby_key.clear();
+                        }
                     }
                     Ok(Message::Close(_)) => break,
                     Err(e) => {
@@ -741,6 +778,9 @@ impl JamController {
                     }
                     _ => {}
                 }
+            }
+            if let Some(handle) = nearby_task.take() {
+                handle.abort();
             }
             if gen_ref.load(Ordering::SeqCst) == generation {
                 let mut st = state_ref.write().await;
@@ -772,6 +812,51 @@ impl JamController {
             let mut st = self.state.write().await;
             *st = JamSnapshot::default();
             let _ = self.snapshot_tx.send(st.clone());
+        }
+    }
+}
+
+/// Broadcasts this Desktop-hosted Jam room on the local network (UDP 3767)
+/// and answers probe datagrams from nearby Onyx phones / the web Hub.
+async fn jam_nearby_advertise_loop(
+    code: String,
+    host: String,
+    room: String,
+    mode: String,
+    server: String,
+) {
+    let socket = match tokio::net::UdpSocket::bind("0.0.0.0:3767").await {
+        Ok(s) => s,
+        Err(_) => match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+    };
+    let _ = socket.set_broadcast(true);
+    let beacon = json!({
+        "magic": "ONYX_JAM_ROOM_V1",
+        "code": code,
+        "host": host,
+        "room": room,
+        "mode": mode,
+        "server": server,
+    })
+    .to_string();
+    let beacon_bytes = beacon.as_bytes().to_vec();
+    let mut buf = [0u8; 1024];
+    let mut interval = tokio::time::interval(Duration::from_millis(2500));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let _ = socket.send_to(&beacon_bytes, ("255.255.255.255", 3767)).await;
+            }
+            recv = socket.recv_from(&mut buf) => {
+                if let Ok((n, addr)) = recv {
+                    if &buf[..n] == b"ONYX_JAM_PROBE_V1" {
+                        let _ = socket.send_to(&beacon_bytes, addr).await;
+                    }
+                }
+            }
         }
     }
 }

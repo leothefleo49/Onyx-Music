@@ -68,6 +68,25 @@ object AutoBugDetector {
             detail.contains("unable to resolve host")
     }
 
+    /**
+     * Third-party APIs that routinely answer 401/402/403/404/429/5xx (Spotify
+     * rate limits, keyless lyrics mirrors, Last.fm key scopes, Apple lookup
+     * misses). Those are expected upstream conditions, not app network storms.
+     */
+    internal fun isExpectedThirdPartyFailure(event: FlightEvent): Boolean {
+        val code = event.result.toIntOrNull() ?: return false
+        if (code != 401 && code != 402 && code != 403 && code != 404 && code != 429 && code < 500) return false
+        val action = event.action.lowercase(Locale.US)
+        return EXPECTED_THIRD_PARTY_HOSTS.any { action.contains(it) }
+    }
+
+    private val EXPECTED_THIRD_PARTY_HOSTS = listOf(
+        "api.spotify.com", "api-partner.spotify.com", "spclient.wg.spotify.com",
+        "ws.audioscrobbler.com", "api.deezer.com", "itunes.apple.com", "genius.com",
+        "musixmatch", "lyrics", "simpmusic", "paxsenix", "boidu", "binimum",
+        "kugou", "lrc.red", "lrclib",
+    )
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
     private val recentTaps = ArrayDeque<FlightEvent>()
@@ -114,23 +133,28 @@ object AutoBugDetector {
                     }
                     lastUnansweredTap = if (event.target in GENERIC_COMPOSE_TARGETS) null else event
 
-                    recentTaps.addLast(event)
-                    while (recentTaps.isNotEmpty() && now - recentTaps.first().tsMs > RAGE_TAP_WINDOW_MS) {
-                        recentTaps.removeFirst()
-                    }
-                    if (recentTaps.size >= RAGE_TAP_THRESHOLD) {
-                        val sameScreen = recentTaps.all { it.screen == event.screen }
-                        if (sameScreen) {
-                            reportLocked(
-                                severity = "HIGH",
-                                code = "RAGE_TAP",
-                                title = "Repeated taps detected (${recentTaps.size}x)",
-                                detail = "User tapped ${recentTaps.size} times within ${RAGE_TAP_WINDOW_MS}ms on ${event.screen} (target: ${event.target}). Possible frozen or unresponsive control.",
-                                screen = event.screen,
-                                fingerprint = "RAGE_TAP:${event.screen}:${event.target}",
-                                tsMs = now,
-                            )
-                            recentTaps.clear()
+                    // Generic Compose containers handle list scrolling, keyboard
+                    // resizes and taps internally; counting them as "rage taps on an
+                    // unresponsive control" produced false positives while typing.
+                    if (event.target !in GENERIC_COMPOSE_TARGETS) {
+                        recentTaps.addLast(event)
+                        while (recentTaps.isNotEmpty() && now - recentTaps.first().tsMs > RAGE_TAP_WINDOW_MS) {
+                            recentTaps.removeFirst()
+                        }
+                        if (recentTaps.size >= RAGE_TAP_THRESHOLD) {
+                            val sameScreen = recentTaps.all { it.screen == event.screen }
+                            if (sameScreen) {
+                                reportLocked(
+                                    severity = "HIGH",
+                                    code = "RAGE_TAP",
+                                    title = "Repeated taps detected (${recentTaps.size}x)",
+                                    detail = "User tapped ${recentTaps.size} times within ${RAGE_TAP_WINDOW_MS}ms on ${event.screen} (target: ${event.target}). Possible frozen or unresponsive control.",
+                                    screen = event.screen,
+                                    fingerprint = "RAGE_TAP:${event.screen}:${event.target}",
+                                    tsMs = now,
+                                )
+                                recentTaps.clear()
+                            }
                         }
                     }
                 }
@@ -194,6 +218,7 @@ object AutoBugDetector {
 
                 FlightRecorder.CAT_NETWORK -> {
                     if (isBenignNetworkCancellation(event)) return@synchronized
+                    if (isExpectedThirdPartyFailure(event)) return@synchronized
                     val codeNum = event.result.toIntOrNull()
                     val isFailure = event.result == "ERR" || (codeNum != null && (codeNum == 429 || codeNum >= 500 || codeNum == 401 || codeNum == 403))
                     if (isFailure) {
@@ -247,6 +272,13 @@ object AutoBugDetector {
         for (rawLine in lines) {
             val line = rawLine.trim()
             if (line.isBlank()) continue
+            // Expected, self-healing sync retries: a timed-out owned YT Music
+            // playlist fetch logs its exception once and retries on the next
+            // pass. It used to surface as a phantom HIGH "Exception logged" bug.
+            if (line.contains("retrying next pass", ignoreCase = true) ||
+                line.contains("fetchOwnedPlaylist failed", ignoreCase = true) ||
+                line.contains("Could not read linked YouTube Music playlist", ignoreCase = true)
+            ) continue
             val hit: Triple<String, String, String>? = when {
                 line.contains("OutOfMemoryError", ignoreCase = true) ->
                     Triple("CRITICAL", "OOM_CRASH", "Out-of-memory error")

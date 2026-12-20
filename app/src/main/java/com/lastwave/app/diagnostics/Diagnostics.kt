@@ -58,22 +58,30 @@ object Diagnostics {
             runCatching { ExitReasonReader.recordHistoricalExits(context) }
 
             if (uncleanSession != null) {
-                // Not a crash on its own: the marker cannot tell a system kill
-                // from the user swiping the app away, and says so.
-                CrashRecorder.record(
-                    type = CrashType.UNKNOWN_TERMINATION,
-                    detail = buildString {
-                        appendLine("The previous session ended without a clean-shutdown marker.")
-                        appendLine("The system may have killed the process, or the app may have been")
-                        appendLine("swiped from recents. Recorded marker: $uncleanSession")
-                        when {
-                            uncleanSession.contains("playing=true") ->
-                                appendLine("Music WAS playing: the system stopped an active playback session.")
-                            uncleanSession.contains("uiVisible=false") ->
-                                appendLine("Idle in the background (no playback): a routine low-memory reclaim or swipe.")
-                        }
-                    },
-                )
+                val markerVersion = Regex("""\bversionCode=(\d+)""").find(uncleanSession)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val packageUpdateTime = runCatching {
+                    context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+                }.getOrNull()
+                if (shouldRecordUncleanSessionCrash(uncleanSession, com.lastwave.app.BuildConfig.VERSION_CODE, packageUpdateTime)) {
+                    CrashRecorder.record(
+                        type = CrashType.UNKNOWN_TERMINATION,
+                        detail = buildString {
+                            appendLine("The previous session ended without a clean-shutdown marker.")
+                            appendLine("Music WAS playing: the system stopped an active playback session.")
+                            appendLine("Recorded marker: $uncleanSession")
+                        },
+                    )
+                } else {
+                    // Swiping from recents, routine background reclaims, OS kills while
+                    // idle and package-replacement during an update are normal Android
+                    // lifecycle; recording them as crash reports made the app look like
+                    // it crashed "for no reason".
+                    AppLog.i(
+                        TAG,
+                        "Previous session ended normally/at update (marker v=${markerVersion ?: "?"}, now v=${com.lastwave.app.BuildConfig.VERSION_CODE}); not a crash: $uncleanSession",
+                    )
+                }
             }
         }.onFailure {
             android.util.Log.e(TAG, "Previous session exit records unavailable", it)
@@ -86,6 +94,25 @@ object Diagnostics {
      */
     fun markCleanShutdown(context: Context) {
         runCatching { SessionMarker.markClean(context) }
+    }
+
+    /**
+     * Only an active playback session killed out from under the user is worth
+     * reporting as an unclean session. Updates (package installer kills the old
+     * process), idle background reclaims and swipes from recents are not crashes.
+     */
+    internal fun shouldRecordUncleanSessionCrash(
+        uncleanSession: String,
+        currentVersionCode: Int,
+        packageUpdateTime: Long?,
+    ): Boolean {
+        val markerAt = Regex("""\bat=(\d+)""").find(uncleanSession)
+            ?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val markerVersion = Regex("""\bversionCode=(\d+)""").find(uncleanSession)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (markerVersion != null && markerVersion != currentVersionCode) return false
+        if (markerAt != null && packageUpdateTime != null && packageUpdateTime > markerAt) return false
+        return uncleanSession.contains("playing=true")
     }
 
     /** Writes everything queued right now. Called when the app goes to the background. */

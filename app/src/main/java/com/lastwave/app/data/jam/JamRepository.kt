@@ -82,6 +82,7 @@ sealed interface RemotePlaybackEvent {
 class JamRepository @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val settingsPreferences: SettingsPreferences,
+    private val nearbyDiscovery: JamNearbyDiscovery,
 ) {
     companion object {
         private const val TAG = "LastWaveJam"
@@ -153,6 +154,34 @@ class JamRepository @Inject constructor(
 
     private var activeWebSocket: WebSocket? = null
     private var pendingAction: (() -> Unit)? = null
+    private var advertiseJob: Job? = null
+    private var advertisedRoom: NearbyJamRoom? = null
+
+    /** Starts/stops the local-network beacon for the current hosted room. */
+    private fun syncNearbyAdvertisement() {
+        val active = _sessionState.value as? JamSessionState.Active
+        if (active == null || !active.isHost || active.permanent || active.radio || active.roomCode.isBlank()) {
+            advertiseJob?.cancel()
+            advertiseJob = null
+            advertisedRoom = null
+            return
+        }
+        val room = NearbyJamRoom(
+            code = active.roomCode,
+            hostName = active.displayName,
+            roomName = active.roomName.ifBlank { active.displayName },
+            roomMode = active.roomMode,
+            serverUrl = serverUrl,
+        )
+        if (advertiseJob?.isActive == true && advertisedRoom == room) return
+        advertiseJob?.cancel()
+        advertisedRoom = room
+        advertiseJob = nearbyDiscovery.advertise(scope, room)
+    }
+
+    /** Nearby Jam rooms on the same Wi-Fi (found via local UDP probe). */
+    suspend fun discoverNearbyRooms(timeoutMs: Long = JamNearbyDiscovery.DEFAULT_SCAN_TIMEOUT_MS): List<NearbyJamRoom> =
+        nearbyDiscovery.scan(timeoutMs)
 
     var serverUrl: String = DEFAULT_JAM_SERVER_WS
 
@@ -185,7 +214,7 @@ class JamRepository @Inject constructor(
         }
     }
 
-    fun joinRoom(roomCode: String, displayName: String) {
+    fun joinRoom(roomCode: String, displayName: String, serverUrlOverride: String? = null) {
         val code = parseJamCode(roomCode)
         val name = displayName.trim().takeIf { it.isNotEmpty() } ?: "Listener"
         if (code.isEmpty()) {
@@ -198,8 +227,11 @@ class JamRepository @Inject constructor(
             _sessionState.value = JamSessionState.Error("Pick your own display name to join this public room")
             return
         }
+        val targetServer = serverUrlOverride?.trim()
+            ?.takeIf { it.startsWith("wss://") || it.startsWith("ws://") }
+            ?: serverUrl
 
-        connectAndExecute(code) {
+        connectAndExecute(code, targetServer) {
             val payload = json.encodeToJsonElement(JoinRoomRequest(roomCode = code, name = name))
             sendEnvelope(JamEnvelope(type = JamProtocolConstants.MSG_JOIN_ROOM, payload = payload))
         }
@@ -316,18 +348,22 @@ class JamRepository @Inject constructor(
         pingJob = null
     }
 
-    private fun connectAndExecute(targetCode: String? = null, action: () -> Unit) {
+    private fun connectAndExecute(
+        targetCode: String? = null,
+        targetServerUrl: String = serverUrl,
+        action: () -> Unit,
+    ) {
         disconnect()
         _sessionState.value = JamSessionState.Connecting(targetCode)
         pendingAction = action
 
         val request = Request.Builder()
-            .url(serverUrl)
+            .url(targetServerUrl)
             .build()
 
         activeWebSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "Jam WebSocket connected to $serverUrl")
+                Log.d(TAG, "Jam WebSocket connected to $targetServerUrl")
                 startPingLoop()
                 pendingAction?.invoke()
                 pendingAction = null
@@ -378,6 +414,7 @@ class JamRepository @Inject constructor(
                             isPlaying = false,
                             positionMs = 0L,
                         )
+                        syncNearbyAdvertisement()
                     }
                 }
 
@@ -403,6 +440,7 @@ class JamRepository @Inject constructor(
                             positionMs = payload.playback.positionMs,
                         )
                         _chatMessages.value = payload.chatHistory
+                        syncNearbyAdvertisement()
                         scope.launch {
                             _remotePlaybackEvents.emit(RemotePlaybackEvent.FullSync(payload.playback))
                         }
@@ -432,6 +470,7 @@ class JamRepository @Inject constructor(
                     if (current is JamSessionState.Active && envelope.payload != null) {
                         val hostChanged = json.decodeFromJsonElement<HostChangedPayload>(envelope.payload)
                         applyRoles(current, hostChanged.effectiveHostId, hostChanged.coHostId)
+                        syncNearbyAdvertisement()
                     }
                 }
 
@@ -461,6 +500,7 @@ class JamRepository @Inject constructor(
                     if (current is JamSessionState.Active && envelope.payload != null) {
                         val changed = json.decodeFromJsonElement<CoHostChangedPayload>(envelope.payload)
                         applyRoles(current, changed.hostId.ifEmpty { current.hostId }, changed.coHostId)
+                        syncNearbyAdvertisement()
                     }
                 }
 
@@ -469,6 +509,7 @@ class JamRepository @Inject constructor(
                     if (current is JamSessionState.Active && envelope.payload != null) {
                         val modeChanged = json.decodeFromJsonElement<RoomModeChangedPayload>(envelope.payload)
                         _sessionState.value = current.copy(roomMode = modeChanged.roomMode)
+                        syncNearbyAdvertisement()
                     }
                 }
 
@@ -523,6 +564,7 @@ class JamRepository @Inject constructor(
             coHostId = coHostId,
             isHost = current.userId == hostId || current.userId == coHostId,
         )
+        syncNearbyAdvertisement()
     }
 
     private fun applyPlaybackAction(action: PlaybackActionPayload) {
@@ -566,6 +608,9 @@ class JamRepository @Inject constructor(
 
     private fun disconnect() {
         stopPingLoop()
+        advertiseJob?.cancel()
+        advertiseJob = null
+        advertisedRoom = null
         activeWebSocket?.close(1000, "Normal closure")
         activeWebSocket = null
         _sessionState.value = JamSessionState.Disconnected

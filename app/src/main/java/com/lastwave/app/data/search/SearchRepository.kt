@@ -688,7 +688,7 @@ class SearchRepository @Inject constructor(
         fun mergeIntoRegular(list: List<SearchResultItem>) {
             for (item in list) {
                 if (item.name.isBlank()) continue
-                val key = "${TextMatch.normalize(item.name)}|${TextMatch.normalize(item.artist.orEmpty())}"
+                val key = "${searchNormalize(item.name)}|${searchNormalize(item.artist.orEmpty())}"
                 if (key == "|") continue
                 val existing = mergedByKey[key]
                 if (existing == null) {
@@ -767,7 +767,7 @@ class SearchRepository @Inject constructor(
         fun add(item: SearchResultItem?): Boolean {
             if (item == null || item.name.isBlank()) return false
             if (item.resultType == SearchResultType.TRACK) {
-                val songKey = "${TextMatch.normalize(item.name)}|${TextMatch.normalize(item.artist.orEmpty())}"
+                val songKey = "${searchNormalize(item.name)}|${searchNormalize(item.artist.orEmpty())}"
                 if (songKey != "|" && !seenSongKeys.add(songKey)) return false
             }
             if (!seen.add(keyOf(item))) return false
@@ -775,9 +775,9 @@ class SearchRepository @Inject constructor(
             return true
         }
 
-        val normQuery = TextMatch.normalize(query)
+        val normQuery = searchNormalize(query)
         fun isStrongMatch(name: String): Boolean {
-            val n = TextMatch.normalize(name)
+            val n = searchNormalize(name)
             return normQuery.isNotBlank() && (n == normQuery || n.startsWith(normQuery) || (normQuery.length >= 4 && n.contains(normQuery)))
         }
 
@@ -785,7 +785,7 @@ class SearchRepository @Inject constructor(
         // burying it below 10 songs with identical album artwork.
         val topArtist = artists.firstOrNull { isStrongMatch(it.name) }
         val topAlbum = albums.firstOrNull { isStrongMatch(it.name) }
-        val exactTrack = tracks.firstOrNull { TextMatch.normalize(it.name) == normQuery }
+        val exactTrack = tracks.firstOrNull { searchNormalize(it.name) == normQuery }
 
         if (exactTrack != null) {
             add(exactTrack)
@@ -1408,14 +1408,17 @@ class SearchRepository @Inject constructor(
          */
         internal fun scoreTrackTitleRelevance(query: String, item: SearchResultItem): Int {
             val rawQ = query.trim().lowercase()
-            val normQ = TextMatch.normalize(query)
+            // Fold apostrophes inside words before normalising: "cant stop" must
+            // match "Can't Stop" (which otherwise normalises to "can t stop" and
+            // fell all the way to the loose-match tier).
+            val normQ = searchNormalize(query)
             if (rawQ.isBlank() && normQ.isBlank()) return 0
 
             val rawTitle = item.name.trim().lowercase()
             val baseRawTitle = TextMatch.baseTitle(item.name).trim().lowercase()
-            val normTitle = TextMatch.normalize(item.name)
-            val normBaseTitle = TextMatch.normalize(TextMatch.baseTitle(item.name))
-            val normArtist = TextMatch.normalize(item.artist.orEmpty())
+            val normTitle = searchNormalize(item.name)
+            val normBaseTitle = searchNormalize(TextMatch.baseTitle(item.name))
+            val normArtist = searchNormalize(item.artist.orEmpty())
             val titleWords = normTitle.split(' ').filter(String::isNotBlank)
             val baseTitleWords = normBaseTitle.split(' ').filter(String::isNotBlank)
             val qWords = normQ.split(' ').filter(String::isNotBlank)
@@ -1488,3 +1491,12 @@ class SearchRepository @Inject constructor(
         }
     }
 }
+
+private val APOSTROPHE_INSIDE_WORD = Regex("(?<=\\p{L})['\u2019\u2018`](?=\\p{L})")
+
+/**
+ * Normalisation used by search ranking and de-duplication. Apostrophes inside
+ * words are dropped so "Can't Stop" and "Cant Stop" compare equal.
+ */
+internal fun searchNormalize(value: String): String =
+    TextMatch.normalize(APOSTROPHE_INSIDE_WORD.replace(value, ""))

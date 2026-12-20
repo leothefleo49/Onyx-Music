@@ -28,7 +28,7 @@ internal class ResolutionAttemptLog : AbstractCoroutineContextElement(Resolution
     }
 
     companion object : CoroutineContext.Key<ResolutionAttemptLog> {
-        private const val MAX_LINES = 24
+        private const val MAX_LINES = 40
     }
 }
 

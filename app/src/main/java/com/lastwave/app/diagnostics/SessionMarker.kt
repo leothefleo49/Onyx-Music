@@ -2,6 +2,7 @@ package com.lastwave.app.diagnostics
 
 import android.content.Context
 import android.os.Process
+import com.lastwave.app.BuildConfig
 import java.io.File
 
 /**
@@ -38,7 +39,7 @@ object SessionMarker {
         lastState = state
         runCatching {
             val activity = if (state == RUNNING) {
-                " playing=$playing trackLoaded=$trackLoaded uiVisible=$uiVisible"
+                " playing=$playing trackLoaded=$trackLoaded uiVisible=$uiVisible versionCode=${BuildConfig.VERSION_CODE}"
             } else ""
             file(context).writeText("$state pid=${Process.myPid()} at=${System.currentTimeMillis()}$activity")
         }

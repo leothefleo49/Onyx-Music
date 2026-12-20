@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 enum class SearchStatus { IDLE, LOADING, EMPTY, RESULTS }
@@ -39,6 +40,8 @@ data class SearchUiState(
     val results: List<SearchResultItem> = emptyList(),
     /** Query the current [results] belong to, so stale rows are never kept. */
     val resultsQuery: String = "",
+    /** True once the full multi-source search has replaced the fast pass for [resultsQuery]. */
+    val resultsEnriched: Boolean = false,
     val suggestions: List<String> = emptyList(),
     val recentSearches: List<String> = emptyList(),
     val isShowingSuggestions: Boolean = false,
@@ -115,6 +118,7 @@ class SearchViewModel @Inject constructor(
                     status = SearchStatus.IDLE,
                     results = emptyList(),
                     resultsQuery = "",
+                    resultsEnriched = false,
                     suggestions = emptyList(),
                     isShowingSuggestions = false,
                 )
@@ -140,18 +144,29 @@ class SearchViewModel @Inject constructor(
             delay(200)
             val tab = _uiState.value.tab
             val startedAt = SystemClock.elapsedRealtime()
-            val fast = repository.searchFast(tab, trimmed)
+            // A slow fast-pass (network congestion, large local library) must not
+            // land seconds later and reshuffle an already enriched result list
+            // under the user's finger.
+            val fast = withTimeoutOrNull(FAST_SEARCH_TIMEOUT_MS) {
+                repository.searchFast(tab, trimmed)
+            }.orEmpty()
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             if (generation != searchGeneration ||
                 _uiState.value.query.trim() != trimmed ||
                 _uiState.value.tab != tab
             ) return@launch
+            val current = _uiState.value
+            // Full results for this exact query are already on screen: keep them.
+            // Replacing them with the lightweight fast pass reordered rows (e.g.
+            // "Can't Stop" jumping away while the user was tapping it).
+            if (current.resultsQuery == trimmed && current.resultsEnriched) return@launch
             if (fast.isNotEmpty()) {
                 _uiState.update {
                     it.copy(
                         status = SearchStatus.RESULTS,
                         results = fast,
                         resultsQuery = trimmed,
+                        resultsEnriched = false,
                     )
                 }
                 FlightRecorder.recordResponse(
@@ -190,6 +205,7 @@ class SearchViewModel @Inject constructor(
                 isShowingSuggestions = false,
                 results = emptyList(),
                 resultsQuery = "",
+                resultsEnriched = false,
                 status = if (it.query.isBlank()) SearchStatus.IDLE else SearchStatus.LOADING,
             )
         }
@@ -220,21 +236,31 @@ class SearchViewModel @Inject constructor(
                 status = SearchStatus.LOADING,
                 results = emptyList(),
                 resultsQuery = "",
+                resultsEnriched = false,
                 isShowingSuggestions = false,
             )
         }
         fastSearchJob = viewModelScope.launch {
             val tab = _uiState.value.tab
             val startedAt = SystemClock.elapsedRealtime()
-            val fast = repository.searchFast(tab, trimmed)
+            val fast = withTimeoutOrNull(FAST_SEARCH_TIMEOUT_MS) {
+                repository.searchFast(tab, trimmed)
+            }.orEmpty()
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             if (generation != searchGeneration ||
                 _uiState.value.query.trim() != trimmed ||
                 _uiState.value.tab != tab
             ) return@launch
+            val current = _uiState.value
+            if (current.resultsQuery == trimmed && current.resultsEnriched) return@launch
             if (fast.isNotEmpty()) {
                 _uiState.update {
-                    it.copy(status = SearchStatus.RESULTS, results = fast, resultsQuery = trimmed)
+                    it.copy(
+                        status = SearchStatus.RESULTS,
+                        results = fast,
+                        resultsQuery = trimmed,
+                        resultsEnriched = false,
+                    )
                 }
                 FlightRecorder.recordResponse(
                     action = "search.fast",
@@ -427,6 +453,7 @@ class SearchViewModel @Inject constructor(
                     status = if (finalResults.isEmpty()) SearchStatus.EMPTY else SearchStatus.RESULTS,
                     results = finalResults,
                     resultsQuery = if (finalResults.isEmpty()) "" else query.trim(),
+                    resultsEnriched = finalResults.isNotEmpty() && !keepCurrent,
                 )
             }
             // Log both the intent and the verified outcome: what we searched
@@ -498,10 +525,16 @@ class SearchViewModel @Inject constructor(
                 status = SearchStatus.IDLE,
                 results = emptyList(),
                 resultsQuery = "",
+                resultsEnriched = false,
                 suggestions = emptyList(),
                 isShowingSuggestions = false,
             )
         }
+    }
+
+    private companion object {
+        /** Upper bound for the lightweight first-paint pass. */
+        const val FAST_SEARCH_TIMEOUT_MS = 2_500L
     }
 }
 

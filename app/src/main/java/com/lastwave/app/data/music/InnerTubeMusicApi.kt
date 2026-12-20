@@ -3502,7 +3502,7 @@ class InnerTubeMusicApi @Inject constructor(
         const val VIDEO_CLIENT_TIMEOUT_MS = 6_000L
         const val VIDEO_CIPHER_CONTEXT_TTL_MS = 30 * 60 * 1000L
         const val MAX_VIDEO_PROBES_PER_CLIENT = 2
-        const val MAX_FORMAT_PROBES_PER_CLIENT = 4
+        const val MAX_FORMAT_PROBES_PER_CLIENT = 6
         const val MAX_PLAYER_REQUEST_ATTEMPTS = 2
         const val CONFIG_REQUEST_TIMEOUT_MS = 6_000L
         /** Cooldown before a cached-but-synthetic web config is re-fetched. */

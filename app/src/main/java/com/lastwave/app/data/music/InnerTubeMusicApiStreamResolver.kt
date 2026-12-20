@@ -576,7 +576,7 @@ internal suspend fun InnerTubeMusicApi.resolveAudioStreamInternal(
 
         // Use whichever validated source finishes first. In particular, a usable
         // NewPipe URL must not wait for every authenticated client to miss.
-        val resolved = try {
+        var resolved = try {
             racePlaybackCandidates(
                 first = { resolveDirectUrlFastPath(videoId, authScope, maxBitrateBps) },
                 second = { racePlayableFallback(videoId, authScope, now, startedAt, maxBitrateBps) },
@@ -586,6 +586,14 @@ internal suspend fun InnerTubeMusicApi.resolveAudioStreamInternal(
             noteAttempt("fallback=failed ${resolutionFailureDetail(error)}")
             logResolveAttempts(videoId, failed = true)
             throw error
+        }
+        if (resolved == null) {
+            // The fast path can exhaust on a busy network: the player POSTs
+            // returned formats (e.g. VISIONOS 5 audio renditions, signed-in
+            // WEB_REMIX 6 renditions) but every 900 ms probe timed out while
+            // startup search traffic saturated the connection. Re-try the
+            // leading clients with patient call/probe budgets before failing.
+            resolved = resolveDirectSlowPath(videoId, authScope, now, startedAt, maxBitrateBps)
         }
         if (resolved == null) {
             noteAttempt("fallback=exhausted")
@@ -599,6 +607,84 @@ internal suspend fun InnerTubeMusicApi.resolveAudioStreamInternal(
         resolved
         }
     }
+
+/**
+ * Patient retry after the fast path exhausted its short probes. Keeps the
+ * same player clients and format ranking, but gives each of the leading
+ * clients a multi-second probe window. Stops as soon as one stream proves
+ * playable; the outer resolve timeout still bounds the whole attempt.
+ */
+internal suspend fun InnerTubeMusicApi.resolveDirectSlowPath(
+    videoId: String,
+    authScope: String,
+    nowMs: Long,
+    startedAt: Long,
+    maxBitrateBps: Int?,
+): YouTubeAudioStream? {
+    val visitorData = webConfig?.visitorData?.takeIf { isValidVisitorData(it) }
+        ?: runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(VISITOR_BOOTSTRAP_BUDGET_MS) { getWebConfig() }
+        }.getOrNull()?.visitorData?.takeIf { isValidVisitorData(it) }
+    val poToken = runCatching { fastPoToken(videoId, visitorData) }.getOrNull()
+    val config = webConfig
+    val signedIn = ytAuth.connection.value.isConnected
+    val ordered = DIRECT_FAST_CLIENT_ORDER.mapNotNull { name ->
+        val client = PLAYER_CLIENTS.firstOrNull { it.name == name } ?: return@mapNotNull null
+        if (client.name == "WEB_REMIX" && config != null) {
+            client.copy(version = config.clientVersion, apiKey = config.apiKey)
+        } else {
+            client
+        }
+    }.sortedBy { playbackClientPriority(it.name, signedIn, lastSuccessfulClientName) }
+    if (ordered.isEmpty()) return null
+    noteAttempt("slow-recover=start")
+    for (client in ordered.take(3)) {
+        val usesCipherContext = signedIn && client.name == "WEB_REMIX"
+        val clientBudget = if (usesCipherContext) SLOW_SIGNED_IN_CLIENT_BUDGET_MS else SLOW_DIRECT_CLIENT_BUDGET_MS
+        val stream = try {
+            kotlinx.coroutines.withTimeoutOrNull(clientBudget) {
+                val cipherContext = if (usesCipherContext) {
+                    videoCipherContext(videoId, allowReuse = false)
+                } else null
+                val sigTimestamp = cipherContext?.signatureTimestamp ?: if (client.needsSignatureTimestamp) {
+                    streamExtractor.getSignatureTimestamp(videoId)
+                } else null
+                resolveDirectClientStream(
+                    videoId = videoId,
+                    client = client,
+                    visitorData = visitorData,
+                    signatureTimestamp = sigTimestamp,
+                    cipherContext = cipherContext,
+                    playerPoToken = if (client.needsPoToken) poToken?.playerToken else null,
+                    gvsPoToken = if (client.needsGvsPoToken) poToken?.sessionToken else null,
+                    authScope = authScope,
+                    probeCandidates = true,
+                    allowCipherFormats = client.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" || client.name == "WEB_REMIX" || client.name == "IOS" || client.name == "TVHTML5",
+                    maxAttempts = 1,
+                    maxBitrateBps = maxBitrateBps,
+                    probeTimeoutMs = SLOW_STREAM_PROBE_TIMEOUT_MS,
+                    maxProbes = MAX_FORMAT_PROBES_PER_CLIENT,
+                    callTimeoutMsOverride = SLOW_PLAYER_REQUEST_CALL_TIMEOUT_MS,
+                )
+            }
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancellation
+            null
+        } catch (error: Exception) {
+            noteAttempt("slow=${client.name} outcome=error ${resolutionFailureDetail(error)}")
+            null
+        }
+        if (stream != null) {
+            noteAttempt("slow=${client.name} outcome=direct-url itag=${stream.itag ?: -1}")
+            lastSuccessfulClientName = client.name
+            logStreamEvent("slow-recover", stream)
+            logStage(videoId, "slow-recover", startedAt)
+            return stream
+        }
+        noteAttempt("slow=${client.name} outcome=miss")
+    }
+    return null
+}
 
 internal suspend fun InnerTubeMusicApi.racePlayableFallback(
         videoId: String,
@@ -769,6 +855,9 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
         allowCipherFormats: Boolean = true,
         maxAttempts: Int = MAX_PLAYER_REQUEST_ATTEMPTS,
         maxBitrateBps: Int? = null,
+        probeTimeoutMs: Long = FAST_STREAM_PROBE_TIMEOUT_MS,
+        maxProbes: Int = MAX_FORMAT_PROBES_PER_CLIENT,
+        callTimeoutMsOverride: Long? = null,
     ): YouTubeAudioStream {
         val playerContext = playerRequestContext(client, visitorData)
         cipherContext?.requireMatches(videoId, ytAuth.connection.value)
@@ -787,7 +876,7 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
             maxAttempts = maxAttempts,
             // Whole-call cap (connect + read + body): tight budget for direct
             // clients so a hung POST fails fast instead of blocking startup.
-            callTimeoutMs = if (client.name == "WEB_REMIX" && ytAuth.connection.value.isConnected) {
+            callTimeoutMs = callTimeoutMsOverride ?: if (client.name == "WEB_REMIX" && ytAuth.connection.value.isConnected) {
                 FAST_SIGNED_IN_CALL_TIMEOUT_MS
             } else {
                 FAST_PLAYER_REQUEST_CALL_TIMEOUT_MS
@@ -926,9 +1015,9 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
         return ParallelProbe.selectBestPlayable(
             candidates = candidates,
             urlOf = { it.url },
-            probe = { candidate -> probeStream(candidate, "client-probe") },
-            limit = MAX_FORMAT_PROBES_PER_CLIENT,
-            perProbeTimeoutMs = FAST_STREAM_PROBE_TIMEOUT_MS,
+            probe = { candidate -> probeStream(candidate, "client-probe", timeoutMs = probeTimeoutMs) },
+            limit = maxProbes,
+            perProbeTimeoutMs = probeTimeoutMs,
         ) ?: throw IOException("${client.key} returned no usable audio URL")
     }
 
@@ -947,6 +1036,7 @@ internal suspend fun InnerTubeMusicApi.probeStream(
         stream: YouTubeAudioStream,
         stage: String,
         retry: Int = 0,
+        timeoutMs: Long = FAST_STREAM_PROBE_TIMEOUT_MS,
     ): Boolean {
         val now = System.currentTimeMillis()
         if (stream.expiresAtEpochMs != null && stream.expiresAtEpochMs - now <= URL_EXPIRY_MARGIN_MS) {
@@ -966,7 +1056,7 @@ internal suspend fun InnerTubeMusicApi.probeStream(
             playbackProbeRequest(stream.url, stream.requestHeaders)
         }
         val call = innerTubeClient.newCall(request)
-        call.timeout().timeout(FAST_STREAM_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        call.timeout().timeout(timeoutMs.coerceAtLeast(500L), TimeUnit.MILLISECONDS)
         return try {
             val (status, contentType, valid) = call.readResponse { response ->
                 val contentType = response.header("Content-Type").orEmpty().lowercase()
@@ -1341,18 +1431,22 @@ internal suspend fun InnerTubeMusicApi.preWarmPlaybackImpl() {
 
 private const val BOTGUARD_PREWARM_DELAY_MS = 1_200L
 private const val PARALLEL_CLIENT_WAVE_SIZE = 3
-private const val FAST_STREAM_PROBE_TIMEOUT_MS = 900L
-private const val FAST_PLAYER_REQUEST_CALL_TIMEOUT_MS = 2_200L
-private const val FAST_SIGNED_IN_CALL_TIMEOUT_MS = 4_500L
-private const val FAST_DIRECT_CLIENT_TIMEOUT_MS = 1_800L
-private const val FAST_DIRECT_PATH_BUDGET_MS = 3_600L
-private const val FAST_SIGNED_IN_CIPHER_CLIENT_BUDGET_MS = 5_500L
-private const val FAST_SIGNED_IN_CIPHER_PATH_BUDGET_MS = 7_500L
+private const val FAST_STREAM_PROBE_TIMEOUT_MS = 1_400L
+private const val FAST_PLAYER_REQUEST_CALL_TIMEOUT_MS = 2_600L
+private const val FAST_SIGNED_IN_CALL_TIMEOUT_MS = 5_000L
+private const val FAST_DIRECT_CLIENT_TIMEOUT_MS = 2_600L
+private const val FAST_DIRECT_PATH_BUDGET_MS = 4_200L
+private const val FAST_SIGNED_IN_CIPHER_CLIENT_BUDGET_MS = 6_500L
+private const val FAST_SIGNED_IN_CIPHER_PATH_BUDGET_MS = 8_500L
 private const val FAST_INNERTUBEX_TIMEOUT_MS = 3_500L
 private const val FAST_SIGNED_IN_INNERTUBEX_TIMEOUT_MS = 6_500L
 private const val FAST_NEWPIPE_TIMEOUT_MS = 4_000L
 private const val FAST_VISITOR_LOOKUP_MS = 500L
+private const val SLOW_STREAM_PROBE_TIMEOUT_MS = 2_500L
+private const val SLOW_PLAYER_REQUEST_CALL_TIMEOUT_MS = 5_000L
+private const val SLOW_DIRECT_CLIENT_BUDGET_MS = 5_500L
+private const val SLOW_SIGNED_IN_CLIENT_BUDGET_MS = 8_000L
 // Under concurrent background downloads the YouTube fallback chain can need
 // a little longer than 9s; timing out kills playback at the transition.
-private const val FAST_STREAM_RESOLVE_TOTAL_TIMEOUT_MS = 14_000L
+private const val FAST_STREAM_RESOLVE_TOTAL_TIMEOUT_MS = 18_000L
 

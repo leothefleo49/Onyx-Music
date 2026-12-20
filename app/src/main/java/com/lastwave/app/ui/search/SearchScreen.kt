@@ -574,6 +574,33 @@ fun SearchScreen(
                                         viewModel.dismissSuggestions()
                                     }
                                 }
+                                // Stable, content-derived keys (never the row index):
+                                // when late provider results re-rank the list, Compose keeps
+                                // each row's identity and click target with its data instead
+                                // of reusing the node at the old position for a different song.
+                                val keyedResults = remember(state.results) {
+                                    val seen = HashMap<String, Int>()
+                                    state.results.map { item ->
+                                        val base = buildString {
+                                            append(item.resultType?.name ?: "X")
+                                            append('|')
+                                            append(item.entityId.orEmpty())
+                                            append('|')
+                                            append(item.videoId.orEmpty())
+                                            append('|')
+                                            append(item.url)
+                                            append('|')
+                                            append(item.name.trim().lowercase())
+                                            append('|')
+                                            append(item.artist.orEmpty().trim().lowercase())
+                                            append('|')
+                                            append(item.subtitle.orEmpty().trim().lowercase())
+                                        }
+                                        val occurrence = (seen[base] ?: 0) + 1
+                                        seen[base] = occurrence
+                                        item to if (occurrence == 1) base else "$base#$occurrence"
+                                    }
+                                }
                                 LazyColumn(
                                     state = resultsListState,
                                     contentPadding = PaddingValues(
@@ -581,11 +608,11 @@ fun SearchScreen(
                                         bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
                                     ),
                                 ) {
-                                    itemsIndexed(
-                                        state.results,
-                                        key = { index, item -> "${item.resultType?.name ?: "X"}_${item.entityId ?: item.url.ifBlank { "${item.name}_${item.artist.orEmpty()}" }}_$index" },
-                                        contentType = { _, _ -> "search_result" },
-                                    ) { _, item ->
+                                    items(
+                                        items = keyedResults,
+                                        key = { it.second },
+                                        contentType = { "search_result" },
+                                    ) { (item, _) ->
                                         val itemTab = item.effectiveTab(state.tab)
                                         val isOfflinePlaylist = item.entityId?.startsWith("offline_playlist:") == true
                                         val isTrackRow = (itemTab == SearchTab.TRACKS || itemTab == SearchTab.LOCAL || itemTab == SearchTab.PODCASTS) && !isOfflinePlaylist
