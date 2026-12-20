@@ -167,6 +167,7 @@ fun ArtistDetailScreen(
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var showHeaderVideo by rememberSaveable(artistName, settings.canvasEnabled) { mutableStateOf(settings.canvasEnabled) }
     var showFullscreenMotion by rememberSaveable { mutableStateOf(false) }
+    var showStatSourceMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val scrollOffset by remember {
@@ -393,19 +394,109 @@ fun ArtistDetailScreen(
                                         )
                                     }
 
-                                    if (!data.subscribers.isNullOrBlank() || !data.monthlyListeners.isNullOrBlank()) {
+                                    val statSource = settings.artistStatSource
+                                    val statsToShow = remember(data.stats, statSource) {
+                                        when (statSource) {
+                                            com.lastwave.app.data.local.ArtistStatSource.ALL -> data.stats
+                                            else -> data.stats.filter { it.source == statSource }
+                                        }
+                                    }
+                                    val legacyText = if (statSource == com.lastwave.app.data.local.ArtistStatSource.ALL) {
+                                        data.selectedStatText(statSource)
+                                    } else {
+                                        "${statSource.label} stats unavailable"
+                                    }
+                                    if (statsToShow.isNotEmpty() || !legacyText.isNullOrBlank()) {
                                         Spacer(Modifier.height(6.dp))
-                                        Surface(
-                                            shape = RoundedCornerShape(50),
-                                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f),
-                                        ) {
-                                            Text(
-                                                text = data.subscribers ?: data.monthlyListeners.orEmpty(),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onBackground,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                            )
+                                        Box {
+                                            if (statsToShow.isNotEmpty()) {
+                                                Row(
+                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    statsToShow.forEach { stat ->
+                                                        Surface(
+                                                            onClick = {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                                                showStatSourceMenu = true
+                                                            },
+                                                            shape = RoundedCornerShape(50),
+                                                            color = if (statSource == com.lastwave.app.data.local.ArtistStatSource.ALL) {
+                                                                MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f)
+                                                            } else {
+                                                                MaterialTheme.colorScheme.primaryContainer
+                                                            },
+                                                        ) {
+                                                            Text(
+                                                                text = if (statSource == com.lastwave.app.data.local.ArtistStatSource.ALL) {
+                                                                    stat.shortLabel
+                                                                } else {
+                                                                    "${stat.sourceLabel}: ${stat.value}"
+                                                                },
+                                                                style = MaterialTheme.typography.labelMedium,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = if (statSource == com.lastwave.app.data.local.ArtistStatSource.ALL) {
+                                                                    MaterialTheme.colorScheme.onBackground
+                                                                } else {
+                                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                                },
+                                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                Surface(
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                                        showStatSourceMenu = true
+                                                    },
+                                                    shape = RoundedCornerShape(50),
+                                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f),
+                                                ) {
+                                                    Text(
+                                                        text = legacyText.orEmpty(),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onBackground,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                            DropdownMenu(
+                                                expanded = showStatSourceMenu,
+                                                onDismissRequest = { showStatSourceMenu = false },
+                                            ) {
+                                                com.lastwave.app.data.local.ArtistStatSource.entries.forEach { source ->
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                text = if (source == com.lastwave.app.data.local.ArtistStatSource.ALL) {
+                                                                    source.label
+                                                                } else {
+                                                                    source.label
+                                                                },
+                                                                fontWeight = if (source == statSource) FontWeight.Bold else FontWeight.Normal,
+                                                            )
+                                                        },
+                                                        trailingIcon = if (source == statSource) {
+                                                            {
+                                                                Icon(
+                                                                    Icons.Filled.Verified,
+                                                                    contentDescription = null,
+                                                                    tint = MaterialTheme.colorScheme.primary,
+                                                                    modifier = Modifier.size(18.dp),
+                                                                )
+                                                            }
+                                                        } else null,
+                                                        onClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                                            showStatSourceMenu = false
+                                                            viewModel.setArtistStatSource(source)
+                                                        },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1442,13 +1533,15 @@ fun ArtistDetailScreen(
                                         modifier = Modifier.size(22.dp),
                                     )
                                 }
-                                val stats = artistData?.subscribers ?: artistData?.monthlyListeners
+                                val stats = artistData?.selectedStatText(settings.artistStatSource)
                                 if (!stats.isNullOrBlank()) {
                                     Spacer(Modifier.height(4.dp))
                                     Text(
                                         text = stats,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = Color.White.copy(alpha = 0.75f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -1681,3 +1774,15 @@ private fun com.lastwave.app.data.canvas.CanvasArtwork.motionUrlFor(containerAsp
     return candidates.firstOrNull { !it.isNullOrBlank() }
 }
 
+
+/** Text shown for the artist audience stat strip / collapsed header. */
+private fun ArtistPageData.selectedStatText(
+    source: com.lastwave.app.data.local.ArtistStatSource,
+): String? = when (source) {
+    com.lastwave.app.data.local.ArtistStatSource.ALL ->
+        stats.joinToString("  \u00b7  ") { it.shortLabel }.takeIf { it.isNotBlank() }
+            ?: monthlyListeners?.takeIf { it.isNotBlank() }
+            ?: subscribers?.takeIf { it.isNotBlank() }
+    else -> stats.firstOrNull { it.source == source }?.let { "${it.sourceLabel}: ${it.value}" }
+        ?: "${source.label}: unavailable"
+}

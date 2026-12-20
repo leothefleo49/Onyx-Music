@@ -25,6 +25,24 @@ class YouTubeDownloadResolverTest {
         every { api.peekCachedStream("song") } returns null
     }
 
+    @Test fun higherBitrateAacBeatsLowerBitrateOpus() = runTest {
+        // The old Opus-first list saved a 64 kbps Opus file even when the
+        // playback resolver already had a 130 kbps AAC rendition.
+        val highAac = aac.copy(bitrate = 130_000)
+        val lowOpus = opus.copy(bitrate = 64_000)
+        coEvery { api.resolveAudioStream("song") } returns highAac
+        coEvery { api.resolveDownloadStream("song") } returns lowOpus
+        assertSame(highAac, api.resolveDownloadCandidate("song", emptySet()) { 1_000 })
+    }
+
+    @Test fun higherBitrateNewPipeOpusBeatsLowBitratePlaybackAac() = runTest {
+        val lowAac = aac.copy(bitrate = 64_000)
+        val highOpus = opus.copy(bitrate = 160_000, url = "https://media.googlevideo.com/high-opus")
+        coEvery { api.resolveAudioStream("song") } returns lowAac
+        coEvery { api.resolveDownloadStream("song") } returns highOpus
+        assertSame(highOpus, api.resolveDownloadCandidate("song", emptySet()) { 1_000 })
+    }
+
     @Test fun adaptiveOpusIsDownloadableWithoutAnotherExtraction() = runTest {
         coEvery { api.resolveAudioStream("song") } returns opus
         assertSame(opus, api.resolveDownloadCandidate("song", emptySet()) { 1_000 })

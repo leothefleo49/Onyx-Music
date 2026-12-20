@@ -174,6 +174,14 @@ class InnerTubeMusicApi @Inject constructor(
         allowQueryFallbacks: Boolean = true,
     ): YouTubeMusicTrack? =
         findBestMatchOrNullImpl(title, artist, prefetchStreams, expectedDurationMs, allowQueryFallbacks)
+    /** Official clean twin (or verified clean upload) for an explicit song. */
+    suspend fun findCleanMatch(
+        title: String,
+        artist: String,
+        expectedDurationMs: Long? = null,
+        excludedVideoId: String? = null,
+    ): YouTubeMusicTrack? =
+        findCleanMatchImpl(title, artist, expectedDurationMs, excludedVideoId)
     suspend fun findDownloadCandidates(
         title: String,
         artist: String,

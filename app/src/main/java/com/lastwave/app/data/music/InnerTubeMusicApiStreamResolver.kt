@@ -384,7 +384,7 @@ internal suspend fun InnerTubeMusicApi.resolveVideoBundleFromClient(
                     ?: (System.currentTimeMillis() + UNKNOWN_STREAM_EXPIRY_TTL_MS),
             )
         }
-        val playable = ParallelProbe.selectFirstPlayable(
+        val playable = ParallelProbe.selectBestPlayable(
             candidates = rankedForAutoPlayback(available),
             urlOf = { it.url },
             probe = streamExtractor::probePlayableVideoSuspend,
@@ -923,7 +923,7 @@ internal suspend fun InnerTubeMusicApi.resolveDirectClientStream(
             return candidates.firstOrNull()
                 ?: throw IOException("${client.key} returned no usable audio URL")
         }
-        return ParallelProbe.selectFirstPlayable(
+        return ParallelProbe.selectBestPlayable(
             candidates = candidates,
             urlOf = { it.url },
             probe = { candidate -> probeStream(candidate, "client-probe") },

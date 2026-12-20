@@ -60,7 +60,9 @@ class YouTubeStreamExtractor @Inject constructor(
         val ordered = info.audioStreams.sortedWith(
             compareBy<org.schabi.newpipe.extractor.stream.AudioStream> { isDrcAudioUrl(it.content.orEmpty()) }
                 .thenBy { audioPreference(it, preferM4a, preferOpus) }
-                .thenByDescending { maxOf(it.averageBitrate, it.bitrate) },
+                .thenByDescending { maxOf(it.averageBitrate, it.bitrate) }
+                // Same bitrate: Opus is the better codec at YouTube's typical rates.
+                .thenBy { if (isOpusAudio(it)) 0 else 1 },
         )
         if (ordered.isEmpty()) throw IOException("YouTube returned no playable audio stream for $videoId")
         val resolvedTitle = runCatching { info.name }.getOrNull()?.trim()?.takeIf { it.isNotBlank() }
@@ -75,7 +77,7 @@ class YouTubeStreamExtractor @Inject constructor(
             it.meetsBitrateLimit(maxBitrateBps)
         }
         if (candidates.isEmpty()) throw IOException("YouTube returned no audio within the requested bitrate for $videoId")
-        val playable = ParallelProbe.selectFirstPlayable(
+        val playable = ParallelProbe.selectBestPlayable(
             candidates = candidates,
             urlOf = { it.url },
             probe = ::probePlayableSuspend,
@@ -143,7 +145,7 @@ class YouTubeStreamExtractor @Inject constructor(
         }
 
         // For default (Auto), prefer 720p or 1080p for instant playback without buffer stalls
-        val playableDefault = ParallelProbe.selectFirstPlayable(
+        val playableDefault = ParallelProbe.selectBestPlayable(
             candidates = rankedForAutoPlayback(availableStreams),
             urlOf = { it.url },
             probe = ::probePlayableVideoSuspend,
@@ -386,20 +388,26 @@ class YouTubeStreamExtractor @Inject constructor(
         )
     }
 
+    private fun isOpusAudio(stream: org.schabi.newpipe.extractor.stream.AudioStream): Boolean {
+        val mime = stream.format?.mimeType.orEmpty().lowercase()
+        return mime.contains("webm") || stream.codec?.contains("opus", ignoreCase = true) == true
+    }
+
     private fun audioPreference(
         stream: org.schabi.newpipe.extractor.stream.AudioStream,
         preferM4a: Boolean,
         preferOpus: Boolean,
     ): Int {
+        // No explicit codec request: every stream ties here so the bitrate sort
+        // above decides (highest quality wins). Codec flags only reorder when a
+        // caller deliberately asks for one (downloads remuxing Opus).
         val mime = stream.format?.mimeType.orEmpty().lowercase()
-        val opus = mime.contains("webm") || stream.codec?.contains("opus", ignoreCase = true) == true
+        val opus = isOpusAudio(stream)
         val m4a = mime.contains("mp4") || mime.contains("m4a")
         return when {
-            preferOpus && opus -> 0
-            preferM4a && m4a -> 0
-            stream.itag == 140 || m4a -> 1
-            stream.itag == 251 || opus -> 2
-            else -> 3
+            preferOpus -> if (opus) 0 else 1
+            preferM4a -> if (m4a) 0 else 1
+            else -> 0
         }
     }
 

@@ -106,6 +106,7 @@ private fun JsonObject.badgesSayExplicit(): Boolean {
     return badges.any { badge ->
         val text = badge.toString()
         text.contains("MUSIC_BADGE_LABEL_EXPLICIT", ignoreCase = true) ||
+            text.contains("MUSIC_EXPLICIT_BADGE", ignoreCase = true) ||
             text.contains("\"label\":\"Explicit\"", ignoreCase = true)
     }
 }
@@ -560,18 +561,7 @@ internal fun InnerTubeMusicApi.parseHomeContinuationShelves(root: JsonElement): 
     }
 
 internal fun InnerTubeMusicApi.directWatchVideoId(renderer: JsonObject): String? =
-        renderer.obj("playlistItemData")?.string("videoId")
-            ?: renderer.obj("navigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
-            ?: (renderer.obj("overlay") ?: renderer.obj("thumbnailOverlay"))
-                ?.obj("musicItemThumbnailOverlayRenderer")
-                ?.obj("content")?.obj("musicPlayButtonRenderer")
-                ?.obj("playNavigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
-            ?: renderer.obj("onTap")?.obj("watchEndpoint")?.string("videoId")
-            ?: renderer.array("flexColumns")?.firstOrNull()?.asObject()
-                ?.obj("musicResponsiveListItemFlexColumnRenderer")?.obj("text")
-                ?.array("runs")?.firstOrNull()?.asObject()
-                ?.obj("navigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
-            ?: renderer.obj("doubleTapCommand")?.obj("watchEndpoint")?.string("videoId")
+        directWatchTargetId(renderer)
 
 internal fun InnerTubeMusicApi.parseCardShelfSong(renderer: JsonObject): YouTubeMusicTrack? {
         val subRuns = renderer.obj("subtitle")?.array("runs")?.mapNotNull { it.asObject() }.orEmpty()

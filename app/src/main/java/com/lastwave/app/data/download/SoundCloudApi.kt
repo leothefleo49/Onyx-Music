@@ -65,6 +65,7 @@ class SoundCloudApi @Inject constructor(
         val transcodingMime: String,
         val transcodingPreset: String,
         val bitrateKbps: Int,
+        val trackAuthorization: String?,
     )
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -189,6 +190,8 @@ class SoundCloudApi @Inject constructor(
             transcodingMime = chosen.mimeType,
             transcodingPreset = chosen.preset,
             bitrateKbps = chosen.bitrateKbps,
+            trackAuthorization = item["track_authorization"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -244,10 +247,22 @@ class SoundCloudApi @Inject constructor(
     }
 
     private fun resolveStreamUrl(clientId: String, candidate: Candidate): Pair<String, String>? {
+        // SoundCloud rejects transcoding resolves without the per-track
+        // authorization token for monetized uploads (HTTP 404).
         val url = candidate.transcodingUrl.toHttpUrlOrNull()?.newBuilder()
             ?.addQueryParameter("client_id", clientId)
+            ?.apply {
+                candidate.trackAuthorization?.let { addQueryParameter("track_authorization", it) }
+            }
             ?.build()?.toString()
-            ?: (candidate.transcodingUrl + (if (candidate.transcodingUrl.contains('?')) "&" else "?") + "client_id=" + clientId)
+            ?: buildString {
+                append(candidate.transcodingUrl)
+                append(if (candidate.transcodingUrl.contains('?')) "&" else "?")
+                append("client_id=").append(clientId)
+                candidate.trackAuthorization?.let {
+                    append("&track_authorization=").append(java.net.URLEncoder.encode(it, "UTF-8"))
+                }
+            }
         val body = httpGetText(url)
         val streamUrl = json.parseToJsonElement(body).jsonObject["url"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.startsWith("https://") } ?: return null

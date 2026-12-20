@@ -1,18 +1,26 @@
 package com.lastwave.app.data.repository
 
+import com.lastwave.app.data.local.ArtistStatSource
 import com.lastwave.app.data.local.SessionPreferences
 import com.lastwave.app.data.local.awaitLoadedSession
 import com.lastwave.app.data.artwork.ArtworkNormalizer
 import com.lastwave.app.data.model.ArtistAlbumItem
 import com.lastwave.app.data.model.ArtistPageData
+import com.lastwave.app.data.model.ArtistStatEntry
 import com.lastwave.app.data.model.ArtistSummaryItem
+import com.lastwave.app.data.model.formatArtistAudienceCount
 import com.lastwave.app.data.music.InnerTubeMusicApi
+import com.lastwave.app.data.music.TextMatch
 import com.lastwave.app.data.network.LastFmApiService
 import com.lastwave.app.playback.PlayableTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -27,6 +35,7 @@ class ArtistRepository @Inject constructor(
     private val relatedGraph: RelatedGraphRepository,
     private val lastFmApi: LastFmApiService,
     private val sessionPreferences: SessionPreferences,
+    private val artistStatsRepository: ArtistStatsRepository,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val artistCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ArtistPageData>>()
@@ -68,13 +77,18 @@ class ArtistRepository @Inject constructor(
             val resolvedId = targetBrowseId
 
             coroutineScope {
-            // Load InnerTube artist data in parallel with Last.fm metadata
+            // Load InnerTube artist data in parallel with Last.fm metadata and
+            // external audience/chart providers (Spotify, Deezer).
             val innerTubeDeferred = async {
                 runCatching { resolvedId?.let { innerTube.fetchArtistPage(it, artistNameFallback = cleanName, onLoaded = onLoaded, includeFullDiscography = true) } }.getOrNull()
             }
 
             val lastFmDeferred = async {
                 runCatching { fetchLastFmArtistInfo(cleanName) }.getOrNull()
+            }
+
+            val externalStatsDeferred = async {
+                runCatching { artistStatsRepository.fetch(cleanName) }.getOrNull()
             }
 
             val ytData = innerTubeDeferred.await()
@@ -94,9 +108,61 @@ class ArtistRepository @Inject constructor(
                 ?: searchArtwork
             val banner = ytData?.bannerUrl?.takeIf(ArtworkNormalizer::isRealImage) ?: artwork
             val bio = ytData?.bio?.takeIf(String::isNotBlank)
-            val listeners = ytData?.subscribers
 
-            var topSongs = ytData?.topSongs.orEmpty()
+            val lfmData = lastFmDeferred.await()
+            val externalStats = externalStatsDeferred.await()
+
+            // Audience figures per service. Each source keeps its own metric so
+            // the UI can show any one of them or all side by side.
+            val stats = buildList {
+                externalStats?.spotify?.let(::add)
+                ytData?.subscribers?.takeIf { it.isNotBlank() }?.let { subscribersText ->
+                    add(
+                        ArtistStatEntry(
+                            source = ArtistStatSource.YOUTUBE_MUSIC,
+                            sourceLabel = "YouTube Music",
+                            metricLabel = "subscribers",
+                            value = subscribersText,
+                        ),
+                    )
+                }
+                lfmData?.listenersCount?.takeIf { it > 0L }?.let { count ->
+                    add(
+                        ArtistStatEntry(
+                            source = ArtistStatSource.LAST_FM,
+                            sourceLabel = "Last.fm",
+                            metricLabel = "listeners",
+                            value = formatArtistAudienceCount(count, "listeners"),
+                            rawCount = count,
+                        ),
+                    )
+                } ?: lfmData?.listeners?.takeIf { it.isNotBlank() }?.let { listenersText ->
+                    add(
+                        ArtistStatEntry(
+                            source = ArtistStatSource.LAST_FM,
+                            sourceLabel = "Last.fm",
+                            metricLabel = "listeners",
+                            value = listenersText,
+                        ),
+                    )
+                }
+                externalStats?.deezer?.let(::add)
+            }.distinctBy { it.source }
+            val spotifyMonthly = externalStats?.spotify?.takeIf { it.metricLabel == "monthly listeners" }?.value
+            val lastFmListeners = lfmData?.listenersCount?.takeIf { it > 0L }
+                ?.let { formatArtistAudienceCount(it, "listeners") } ?: lfmData?.listeners
+
+            // Top songs: chart order from Spotify/Deezer is authoritative when
+            // available (resolved to playable YT Music videos), then the YT Music
+            // popular shelf fills the rest.
+            val ytTopSongs = ytData?.topSongs.orEmpty()
+            val chartedTopSongs = resolveExternalTopTracks(
+                external = externalStats?.topTracks.orEmpty(),
+                wantedArtist = cleanName,
+                fallbackArtwork = artwork,
+                ytTopSongs = ytTopSongs,
+            )
+            var topSongs = mergeArtistTopSongs(chartedTopSongs, ytTopSongs)
 
             // Search only when the artist page has no playable songs.
             if (topSongs.isEmpty() && finalName.isNotBlank()) {
@@ -128,23 +194,21 @@ class ArtistRepository @Inject constructor(
                 artworkUrl = artwork,
                 fallbackArtworkUrl = searchArtwork,
                 bannerUrl = banner,
-                monthlyListeners = ytData?.monthlyListeners ?: listeners,
-                subscribers = ytData?.subscribers ?: listeners,
+                monthlyListeners = spotifyMonthly ?: ytData?.monthlyListeners ?: lastFmListeners,
+                subscribers = ytData?.subscribers ?: lastFmListeners,
                 bio = bio,
                 topSongs = topSongs,
                 albums = ytData?.albums.orEmpty(),
                 singles = ytData?.singles.orEmpty(),
                 similarArtists = ytData?.similarArtists.orEmpty(),
+                stats = stats,
             )
             if (topSongs.isNotEmpty()) onLoaded(pageData)
-            val lfmData = lastFmDeferred.await()
             pageData.copy(
                 artworkUrl = pageData.artworkUrl ?: lfmData?.artworkUrl?.takeIf(ArtworkNormalizer::isRealImage),
                 bannerUrl = pageData.bannerUrl ?: lfmData?.artworkUrl?.takeIf(ArtworkNormalizer::isRealImage),
                 bio = pageData.bio ?: lfmData?.bio,
                 tags = lfmData?.tags.orEmpty(),
-                monthlyListeners = pageData.monthlyListeners ?: lfmData?.listeners,
-                subscribers = pageData.subscribers ?: lfmData?.listeners,
                 similarArtists = pageData.similarArtists.ifEmpty { lfmData?.similarArtists.orEmpty() },
             )
             }
@@ -175,9 +239,92 @@ class ArtistRepository @Inject constructor(
         val bio: String? = null,
         val artworkUrl: String? = null,
         val listeners: String? = null,
+        val listenersCount: Long? = null,
+        val playcountCount: Long? = null,
         val tags: List<String> = emptyList(),
         val similarArtists: List<ArtistSummaryItem> = emptyList(),
     )
+
+    /**
+     * Resolves chart-ordered top tracks from Spotify/Deezer to playable YouTube
+     * Music videos. Tracks already on the YT Music shelf are reused without a
+     * search; the rest get one bounded, fallback-free catalog search each.
+     */
+    private suspend fun resolveExternalTopTracks(
+        external: List<ArtistStatsRepository.ExternalTopTrack>,
+        wantedArtist: String,
+        fallbackArtwork: String?,
+        ytTopSongs: List<PlayableTrack>,
+    ): List<PlayableTrack> = coroutineScope {
+        if (external.isEmpty()) return@coroutineScope emptyList()
+        fun songKey(title: String, artist: String): String =
+            TextMatch.normalize(TextMatch.baseTitle(title)) + "|" +
+                TextMatch.normalize(com.lastwave.app.util.ArtistHelper.primaryArtist(artist))
+        val ytByKey = HashMap<String, PlayableTrack>()
+        for (track in ytTopSongs) {
+            ytByKey.putIfAbsent(songKey(track.title, track.artist), track)
+        }
+        val gate = Semaphore(4)
+        external.take(10).map { ext ->
+            async {
+                val key = songKey(ext.title, ext.artist)
+                ytByKey[key]?.let { hit ->
+                    return@async hit.copy(
+                        album = ext.album ?: hit.album,
+                        artworkUrl = ext.artworkUrl?.takeIf(ArtworkNormalizer::isRealImage)
+                            ?: hit.artworkUrl ?: fallbackArtwork,
+                        durationMs = ext.durationMs ?: hit.durationMs,
+                    )
+                }
+                gate.withPermit {
+                    val match = withTimeoutOrNull(6_000L) {
+                        runCatching {
+                            innerTube.findBestMatchOrNull(
+                                title = ext.title,
+                                artist = ext.artist.ifBlank { wantedArtist },
+                                prefetchStreams = false,
+                                expectedDurationMs = ext.durationMs,
+                                allowQueryFallbacks = false,
+                            )
+                        }.getOrNull()
+                    }
+                    match?.let { m ->
+                        PlayableTrack(
+                            title = ext.title.ifBlank { m.title },
+                            artist = m.artist.takeUnless { it.equals("Unknown artist", ignoreCase = true) }
+                                ?: ext.artist.ifBlank { wantedArtist },
+                            album = ext.album ?: m.album,
+                            artworkUrl = ext.artworkUrl?.takeIf(ArtworkNormalizer::isRealImage)
+                                ?: m.artworkUrl ?: fallbackArtwork,
+                            videoId = m.videoId,
+                            durationMs = ext.durationMs ?: m.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+                        )
+                    }
+                }
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    private fun mergeArtistTopSongs(
+        charted: List<PlayableTrack>,
+        ytTopSongs: List<PlayableTrack>,
+    ): List<PlayableTrack> {
+        val seenIds = HashSet<String>()
+        val seenKeys = HashSet<String>()
+        val merged = ArrayList<PlayableTrack>(24)
+        fun offer(track: PlayableTrack) {
+            if (merged.size >= 24) return
+            val id = track.videoId?.takeIf { it.isNotBlank() }
+            val key = TextMatch.normalize(TextMatch.baseTitle(track.title)) + "|" +
+                TextMatch.normalize(com.lastwave.app.util.ArtistHelper.primaryArtist(track.artist))
+            if (id != null && !seenIds.add(id)) return
+            if (key != "|" && !seenKeys.add(key)) return
+            merged += track
+        }
+        charted.forEach(::offer)
+        ytTopSongs.forEach(::offer)
+        return merged
+    }
 
     private suspend fun fetchLastFmArtistInfo(artistName: String): LastFmArtistMeta? {
         val session = runCatching { sessionPreferences.awaitLoadedSession() }.getOrNull()
@@ -210,12 +357,11 @@ class ArtistRepository @Inject constructor(
         val bio = fullBio ?: summaryBio
 
         val listenersCount = artistObj["stats"]?.jsonObject?.get("listeners")?.jsonPrimitive?.contentOrNull
-        val listenersFormatted = listenersCount?.toLongOrNull()?.let { count ->
-            when {
-                count >= 1_000_000 -> "%.1fM listeners".format(count / 1_000_000.0)
-                count >= 1_000 -> "%.1fK listeners".format(count / 1_000.0)
-                else -> "$count listeners"
-            }
+            ?.toLongOrNull()
+        val playcountCount = artistObj["stats"]?.jsonObject?.get("playcount")?.jsonPrimitive?.contentOrNull
+            ?.toLongOrNull()
+        val listenersFormatted = listenersCount?.let { count ->
+            formatArtistAudienceCount(count, "listeners")
         }
 
         val tags = artistObj["tags"]?.jsonObject?.get("tag")?.jsonArray?.mapNotNull {
@@ -239,6 +385,8 @@ class ArtistRepository @Inject constructor(
             bio = bio,
             artworkUrl = artworkUrl,
             listeners = listenersFormatted,
+            listenersCount = listenersCount,
+            playcountCount = playcountCount,
             tags = tags,
             similarArtists = similar,
         )

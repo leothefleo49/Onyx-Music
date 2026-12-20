@@ -82,13 +82,16 @@ internal fun JsonElement.int(key: String): Int? = (this as? JsonObject)?.int(key
 /**
  * Iterative walk: large YouTube Music search/playlist responses can nest deeply
  * enough that the old recursive version risked stack pressure, and it allocated
- * an iterator per object on every pass. The queue walks the tree once.
+ * an iterator per object on every pass. The FIFO queue walks the tree once and,
+ * unlike a LIFO stack, keeps renderers in the order the server returned them
+ * (search relevance order matters: the best matches are the first rows and
+ * callers truncate with `take(limit)`).
  */
 internal fun collectObjects(element: JsonElement, key: String, output: MutableList<JsonObject>) {
     val pending = ArrayDeque<JsonElement>()
     pending.addLast(element)
     while (pending.isNotEmpty()) {
-        when (val current = pending.removeLast()) {
+        when (val current = pending.removeFirst()) {
             is JsonObject -> current.forEach { (name, child) ->
                 if (name == key && child is JsonObject) output += child
                 if (child is JsonObject || child is JsonArray) pending.addLast(child)
@@ -105,6 +108,7 @@ internal fun collectObjects(element: JsonElement, key: String, output: MutableLi
  * Collects every requested renderer key in a single pass. Playlist/search
  * responses used to be walked five or six times, which was both slower and a
  * large avoidable allocation spike while several searches were in flight.
+ * Keeps document/relevance order for the same reason as [collectObjects].
  */
 internal fun collectObjectsMulti(
     element: JsonElement,
@@ -114,7 +118,7 @@ internal fun collectObjectsMulti(
     val pending = ArrayDeque<JsonElement>()
     pending.addLast(element)
     while (pending.isNotEmpty()) {
-        when (val current = pending.removeLast()) {
+        when (val current = pending.removeFirst()) {
             is JsonObject -> current.forEach { (name, child) ->
                 if (name in keys && child is JsonObject) {
                     output.getValue(name) += child
@@ -130,12 +134,36 @@ internal fun collectObjectsMulti(
     return output
 }
 
+/**
+ * The concrete playable video a row points at, if any. Mirrors the paths the
+ * parsers accept as a direct song row (playlist item data, thumbnail play
+ * overlay, row/title watch endpoints).
+ */
+internal fun directWatchTargetId(renderer: JsonObject): String? =
+    renderer.obj("playlistItemData")?.string("videoId")
+        ?: renderer.obj("navigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
+        ?: (renderer.obj("overlay") ?: renderer.obj("thumbnailOverlay"))
+            ?.obj("musicItemThumbnailOverlayRenderer")
+            ?.obj("content")?.obj("musicPlayButtonRenderer")
+            ?.obj("playNavigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
+        ?: renderer.obj("onTap")?.obj("watchEndpoint")?.string("videoId")
+        ?: renderer.array("flexColumns")?.firstOrNull()?.asObject()
+            ?.obj("musicResponsiveListItemFlexColumnRenderer")?.obj("text")
+            ?.array("runs")?.firstOrNull()?.asObject()
+            ?.obj("navigationEndpoint")?.obj("watchEndpoint")?.string("videoId")
+        ?: renderer.obj("doubleTapCommand")?.obj("watchEndpoint")?.string("videoId")
+
 internal fun isSuggestionItem(renderer: JsonObject): Boolean {
+    // A row that plays a concrete video is a real song row. Signed-in YouTube
+    // Music responses attach a "Save to playlist" menu (playlistEditEndpoint
+    // ACTION_ADD_VIDEO) to ordinary search rows, so that endpoint alone must
+    // never classify a playable row as an autocomplete suggestion.
+    if (directWatchTargetId(renderer) != null) return false
     var hasAdd = false
     val pending = ArrayDeque<JsonElement>()
     pending.addLast(renderer)
     while (pending.isNotEmpty()) {
-        when (val current = pending.removeLast()) {
+        when (val current = pending.removeFirst()) {
             is JsonObject -> {
                 val endpoint = current.obj("playlistEditEndpoint")
                 if (endpoint != null) {

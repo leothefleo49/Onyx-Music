@@ -422,11 +422,11 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
             val searchGeneration = playRequestGeneration.incrementAndGet()
             playRequest = applicationScope.launch(Dispatchers.IO) {
                 val clean = runCatching {
-                    innerTube.findBestMatchOrNull(
-                        title = "${originalTrack.title} clean",
+                    innerTube.findCleanMatch(
+                        title = originalTrack.title,
                         artist = originalTrack.artist,
-                        prefetchStreams = false,
                         expectedDurationMs = originalTrack.durationMs,
+                        excludedVideoId = originalTrack.videoId,
                     )
                 }.getOrNull()
                 withContext(Dispatchers.Main.immediate) {
@@ -436,6 +436,9 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                         return@withContext
                     }
                     if (clean != null) {
+                        // Pin the verified clean twin so the next play opens it
+                        // directly instead of searching the network again.
+                        pinCleanVideoId(originalTrack, clean.videoId)
                         val cleanTrack = originalTrack.copy(
                             videoId = clean.videoId,
                             internalTrackId = clean.videoId,

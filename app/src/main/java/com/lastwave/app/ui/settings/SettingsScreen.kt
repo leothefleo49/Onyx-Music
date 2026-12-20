@@ -471,6 +471,7 @@ fun SettingsScreen(
     var showQualityDialog by remember { mutableStateOf(false) }
     var editingCellularQuality by remember { mutableStateOf(false) }
     var showDownloadQualityDialog by remember { mutableStateOf(false) }
+    var showArtistStatSourceDialog by remember { mutableStateOf(false) }
     var showHiResStartDialog by remember { mutableStateOf(false) }
     var showEqSheet by remember { mutableStateOf(false) }
     var showAutoEq by remember { mutableStateOf(false) }
@@ -1117,6 +1118,22 @@ fun SettingsScreen(
                                             onClick = { showDownloadQualityDialog = true },
                                             position = position,
                                             isHighlighted = (highlightedSettingId == "audio.download_quality"),
+                                        )
+                                    }
+                                    add { position ->
+                                        SettingsActionCard(
+                                            icon = Icons.Filled.Public,
+                                            iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            title = "Artist stats source",
+                                            subtitle = if (misc.artistStatSource == com.lastwave.app.data.local.ArtistStatSource.ALL) {
+                                                "All sources \u2022 Spotify, YouTube Music, Last.fm & Deezer"
+                                            } else {
+                                                "${misc.artistStatSource.label} \u2022 tap to change"
+                                            },
+                                            onClick = { showArtistStatSourceDialog = true },
+                                            position = position,
+                                            isHighlighted = (highlightedSettingId == "audio.artist_stat_source"),
                                         )
                                     }
                                     add { position ->
@@ -4231,6 +4248,127 @@ fun SettingsScreen(
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showArtistStatSourceDialog) {
+        val statSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+        val selectedSource = misc.artistStatSource
+        val sourceDescriptions = mapOf(
+            com.lastwave.app.data.local.ArtistStatSource.ALL to "Show every service's figure side by side on artist pages",
+            com.lastwave.app.data.local.ArtistStatSource.SPOTIFY to "Spotify monthly listeners (requires connected Spotify)",
+            com.lastwave.app.data.local.ArtistStatSource.YOUTUBE_MUSIC to "YouTube Music channel subscribers",
+            com.lastwave.app.data.local.ArtistStatSource.LAST_FM to "Last.fm listeners (requires your Last.fm API key)",
+            com.lastwave.app.data.local.ArtistStatSource.DEEZER to "Deezer fans",
+        )
+        ModalBottomSheet(
+            onDismissRequest = { showArtistStatSourceDialog = false },
+            sheetState = statSheetState,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            dragHandle = {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .padding(top = 12.dp, bottom = 8.dp)
+                        .size(width = 36.dp, height = 4.dp),
+                ) {}
+            },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .adaptiveContentWidth(maxWidth = 640.dp)
+                    .align(Alignment.CenterHorizontally)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp + safeDrawingBottomPadding()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.tertiaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Filled.Public,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            "Artist Stats Source",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "Which service's audience figure artist pages show",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                com.lastwave.app.data.local.ArtistStatSource.entries.forEach { source ->
+                    val isSelected = selectedSource == source
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.ContextClick)
+                            viewModel.setArtistStatSource(source)
+                            showArtistStatSourceDialog = false
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = if (isSelected) androidx.compose.foundation.BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    source.label,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    sourceDescriptions[source].orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (isSelected) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = stringResource(R.string.set_selected_cd),
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
                             }
                         }

@@ -300,6 +300,8 @@ data class MiscSettings(
     val cellularStreamingQuality: Int = 5,
     /** Preferred quality preset for downloads (27: 24/192, 7: 24/96, 6: 16/44.1, 5: 320k, -1: YouTube Music). */
     val downloadQuality: Int = 27,
+    /** Audience-stat source shown on artist pages (per service or all of them). */
+    val artistStatSource: ArtistStatSource = ArtistStatSource.ALL,
     /** Optional studio-clarity curve. On by default; Bit-Perfect disables it. */
     val isStudioMasterClarityEnabled: Boolean = true,
     /** Clarity output preset index (0 Reference, 1 Speaker, 2 Headphone, 3 DAC). */
@@ -654,6 +656,7 @@ class SettingsPreferences @Inject constructor(
         val WIFI_STREAMING_QUALITY = intPreferencesKey("lw_wifi_streaming_quality")
         val CELLULAR_STREAMING_QUALITY = intPreferencesKey("lw_cellular_streaming_quality")
         val DOWNLOAD_QUALITY = intPreferencesKey("lw_download_quality")
+        val ARTIST_STAT_SOURCE = stringPreferencesKey("lw_artist_stat_source")
         val MUSIC_ENHANCER = booleanPreferencesKey("lw_music_enhancer")
         val CLARITY_PRESET = intPreferencesKey("lw_clarity_preset")
         val CLARITY_ATMOS_BYPASS = booleanPreferencesKey("lw_clarity_atmos_bypass")
@@ -813,6 +816,7 @@ class SettingsPreferences @Inject constructor(
                     ?: p.readSafely(Keys.LOSSLESS_QUALITY)?.let(::normalizeStreamingQuality)
                     ?: 5,
                 downloadQuality = p.readSafely(Keys.DOWNLOAD_QUALITY)?.takeIf { it in DOWNLOAD_QUALITIES } ?: 27,
+                artistStatSource = ArtistStatSource.fromId(p.readSafely(Keys.ARTIST_STAT_SOURCE)),
                 systemEffectsMode = p.readSafely(Keys.SYSTEM_EFFECTS_MODE) ?: false,
                 buttonNowPlayingEnabled = p.readSafely(Keys.BUTTON_NOW_PLAYING_ENABLED) ?: false,
                 musicVideoEnabled = p.readSafely(Keys.MUSIC_VIDEO_ENABLED) ?: true,
@@ -1259,6 +1263,10 @@ class SettingsPreferences @Inject constructor(
             val q = quality.takeIf { it in DOWNLOAD_QUALITIES } ?: 27
             it[Keys.DOWNLOAD_QUALITY] = q
         }
+    }
+
+    suspend fun setArtistStatSource(source: ArtistStatSource) {
+        dataStore.edit { it[Keys.ARTIST_STAT_SOURCE] = source.id }
     }
 
     suspend fun setSystemEffectsMode(enabled: Boolean) {

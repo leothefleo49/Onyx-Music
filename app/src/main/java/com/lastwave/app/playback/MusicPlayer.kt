@@ -8050,6 +8050,28 @@ class MusicPlayer @Inject constructor(
         com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
     ]?.cleanVideoId?.takeIf { it.isNotBlank() }
 
+    /**
+     * Remembers the clean upload chosen for a song so later plays (and
+     * CLEAN_ONLY mode) do not repeat the network search every time.
+     */
+    internal fun pinCleanVideoId(
+        track: com.lastwave.app.playback.PlayableTrack,
+        cleanVideoId: String,
+    ) {
+        if (cleanVideoId.isBlank()) return
+        val key = com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+        val existing = trackOverrides[key]
+        val updated = (existing ?: com.lastwave.app.data.local.TrackOverride(
+            id = key,
+            title = track.title,
+            artist = track.artist,
+        )).copy(cleanVideoId = cleanVideoId)
+        trackOverrides[key] = updated
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching { trackOverridesRepository.setOverride(updated) }
+        }
+    }
+
     internal fun applyExplicitPreference(
         track: com.lastwave.app.playback.PlayableTrack,
     ): com.lastwave.app.playback.PlayableTrack? {

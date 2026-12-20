@@ -256,6 +256,12 @@ class ArtistViewModel @Inject constructor(
         }
     }
 
+    fun setArtistStatSource(source: com.lastwave.app.data.local.ArtistStatSource) {
+        viewModelScope.launch {
+            runCatching { settingsPreferences.setArtistStatSource(source) }
+        }
+    }
+
     fun startArtistMix() {
         val state = _uiState.value as? ArtistUiState.Success ?: return
         val artistName = state.data.name

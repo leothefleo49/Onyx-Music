@@ -248,6 +248,11 @@ internal object TextMatch {
     private val PACKAGING_WORDS = setOf("single", "ep", "album")
 
     private val FEATURING_CLAUSE = Regex("(?i)[(\\[]\\s*(feat(?:uring)?|ft|with|w/)\\.?\\s+.*?[)\\]]")
+    // Bare trailing credit: "Justin Bieber - Baby ft. Ludacris". "with" is
+    // deliberately excluded because it is often part of the real title
+    // ("Stay With Me"), while ft/feat/featuring are always credit markers.
+    private val BARE_FEATURING_CLAUSE = Regex("(?i)\\s+(?:feat(?:uring)?|ft)\\.?\\s+.*$")
+    private val FEATURE_MARKER_WORDS = setOf("ft", "feat", "featuring")
     private val SOUNDTRACK_OR_OST_CLAUSE =
         Regex("(?i)[(\\[]\\s*(from\\s+[\"']?|ost\\b|original\\s+(?:motion\\s+picture\\s+)?soundtrack)[^)\\]]*[)\\]]")
     // Only strip harmless display/packaging clauses in baseTitle — NEVER strip remix/acoustic/live/piano/lofi!
@@ -423,6 +428,7 @@ internal object TextMatch {
         .replace(FEATURING_CLAUSE, " ")
         .replace(SOUNDTRACK_OR_OST_CLAUSE, " ")
         .replace(VERSION_OR_LABEL_CLAUSE, " ")
+        .replace(BARE_FEATURING_CLAUSE, " ")
 
     fun similarity(a: String, b: String): Int {
         val normA = normalize(a)
@@ -448,6 +454,28 @@ internal object TextMatch {
         return maxOf(dice, subset)
     }
 
+    /**
+     * Strips a leading artist credit from a normalized title. Tries the full
+     * artist string first, then every individual credit, so
+     * "Justin Bieber - Baby" matches wanted artist "Justin Bieber, Ludacris".
+     */
+    private fun stripArtistPrefixes(normText: String, artist: String): String {
+        if (artist.isBlank() || normText.isBlank()) return normText
+        val prefixes = buildList {
+            add(normalize(artist))
+            artist.split(ARTIST_CREDIT_SPLIT).forEach { add(normalize(it)) }
+        }.filter { it.isNotBlank() }.distinct().sortedByDescending { it.length }
+        for (prefix in prefixes) {
+            // Require a word boundary so artist "Sia" never strips the start of
+            // "Siam", and "Tyler" never eats into "Tylers".
+            if (normText.startsWith("$prefix ")) {
+                val rest = normText.removePrefix(prefix).trim().removePrefix("-").trim()
+                if (rest.isNotBlank()) return rest
+            }
+        }
+        return normText
+    }
+
     fun isSafeTitleMatch(candidateTitle: String, wantedTitle: String, artist: String = ""): Boolean {
         if (!isSameTake(candidateTitle, wantedTitle, artist)) return false
         val normWanted = normalize(wantedTitle)
@@ -455,23 +483,13 @@ internal object TextMatch {
         if (normWanted == normCandidate) return true
         if (normWanted.isBlank() || normCandidate.isBlank()) return false
 
-        val cleanCandidate = if (artist.isNotBlank()) {
-            val normArtist = normalize(artist)
-            if (normArtist.isNotBlank() && normCandidate.startsWith(normArtist)) {
-                normCandidate.removePrefix(normArtist).trim().removePrefix("-").trim()
-            } else normCandidate
-        } else normCandidate
+        val cleanCandidate = stripArtistPrefixes(normCandidate, artist)
 
         if (cleanCandidate == normWanted) return true
 
         val baseWanted = normalize(baseTitle(wantedTitle))
         val rawBaseCandidate = normalize(baseTitle(candidateTitle))
-        val baseCandidate = if (artist.isNotBlank()) {
-            val normArtist = normalize(artist)
-            if (normArtist.isNotBlank() && rawBaseCandidate.startsWith(normArtist)) {
-                rawBaseCandidate.removePrefix(normArtist).trim()
-            } else rawBaseCandidate
-        } else rawBaseCandidate
+        val baseCandidate = stripArtistPrefixes(rawBaseCandidate, artist)
         if (baseWanted.isNotBlank() && baseWanted == baseCandidate) return true
 
         val wantedTokens = tokens(wantedTitle)
@@ -479,7 +497,8 @@ internal object TextMatch {
         if (wantedTokens.isEmpty() || candidateTokens.isEmpty()) return false
 
         val artistTokens = if (artist.isNotBlank()) tokens(artist) else emptySet()
-        val allAllowedNoise = (VARIANT_WORDS - TAKE_WORDS) + MATCH_NOISE_WORDS + artistTokens + PACKAGING_WORDS
+        val allAllowedNoise = (VARIANT_WORDS - TAKE_WORDS) + MATCH_NOISE_WORDS + artistTokens +
+            PACKAGING_WORDS + FEATURE_MARKER_WORDS
         val common = wantedTokens.intersect(candidateTokens)
         if (common.size == wantedTokens.size || common.size == candidateTokens.size) {
             val extraWords = (wantedTokens + candidateTokens) - common

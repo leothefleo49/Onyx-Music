@@ -36,13 +36,31 @@ internal suspend fun InnerTubeMusicApi.resolveDownloadCandidate(
     val playback = attempt {
         peekCachedStream(videoId)?.takeUnless { it.isHlsPlaylist() || wasRejected(it) } ?: resolveAudioStream(videoId)
     }
-    val opus = playback?.takeIf { it.isOpusStream() && !wasRejected(it) }
-        ?: attempt { resolveDownloadStream(videoId) }
-    val candidates = listOfNotNull(opus?.takeIf { it.isOpusStream() }, playback, opus)
+    // Playback resolution already ranks formats highest-bitrate first, so an
+    // Opus rendition there is the best download source and needs no second
+    // extraction. Any other result (or a rejected rendition) asks NewPipe for
+    // an alternative and both are compared by quality — never Opus-first at
+    // the cost of a lower bitrate.
+    val needsAlternative = playback == null || !playback.isOpusStream() || wasRejected(playback)
+    val alternative = if (needsAlternative) attempt { resolveDownloadStream(videoId) } else null
+    val candidates = listOfNotNull(playback, alternative)
+        .distinctBy { it.downloadRenditionKey() }
+        .sortedWith(downloadStreamPreference)
     // Prefer an alternative after a failed rendition, but allow its renewed URL if it is all we have.
     return candidates.firstOrNull { !wasRejected(it) } ?: candidates.firstOrNull()
         ?: throw (lastError ?: IOException("YouTube returned no downloadable audio file"))
 }
+
+/**
+ * Download quality order: avoid YouTube's quiet DRC renditions, take the
+ * highest bitrate, then prefer Opus over M4A at the same rate for lossless
+ * remuxing into .opus.
+ */
+internal val downloadStreamPreference: Comparator<YouTubeAudioStream> =
+    compareBy<YouTubeAudioStream> { it.isDrc }
+        .thenByDescending { it.bitrate }
+        .thenByDescending { it.isOpusStream() }
+        .thenBy { it.isAdaptive }
 
 internal fun YouTubeAudioStream.downloadRenditionKey(): String =
     "$videoId|$clientProfile|${itag?.toString() ?: "$mimeType|$codec"}"

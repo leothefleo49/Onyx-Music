@@ -720,6 +720,29 @@ class HttpSpotifyCatalogClient @Inject constructor(
         isLenient = true
     }
 
+    // Spotify's Web API rate-limits catalog searches aggressively (HTTP 429
+    // with Retry-After). Firing the three-query fallback for every track in a
+    // large playlist while rate-limited produced the HTTP_ERROR_STORM logs and
+    // pushed the backoff further out. Once a 429 arrives, short-circuit every
+    // catalog search until the window expires; the matcher's negative cache
+    // and later retries recover once Spotify reopens the window.
+    @Volatile private var rateLimitedUntilMs: Long = 0L
+
+    private fun remainingRateLimitMs(): Long =
+        (rateLimitedUntilMs - System.currentTimeMillis()).coerceAtLeast(0L)
+
+    private fun noteRateLimited(response: okhttp3.Response): Long {
+        val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
+        val waitMs = (retryAfterSec?.coerceIn(1L, 600L) ?: 60L) * 1_000L
+        val until = System.currentTimeMillis() + waitMs.coerceAtLeast(30_000L)
+        val wasLimited = rateLimitedUntilMs > System.currentTimeMillis()
+        if (!wasLimited || until > rateLimitedUntilMs) rateLimitedUntilMs = until
+        if (!wasLimited) {
+            Log.w(TAG, "Spotify catalog search rate-limited (HTTP ${response.code}); pausing catalog lookups for ${waitMs / 1000}s")
+        }
+        return waitMs
+    }
+
     override suspend fun searchByIsrc(isrc: String): List<SpotifyCatalogCandidate> =
         withContext(Dispatchers.IO) {
             val token = authRepository.getPersonalToken() ?: return@withContext emptyList()
@@ -778,6 +801,7 @@ class HttpSpotifyCatalogClient @Inject constructor(
         query: String,
         limit: Int,
     ): List<SpotifyCatalogCandidate> {
+        if (remainingRateLimitMs() > 0L) return emptyList()
         val url = SEARCH_ENDPOINT.toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
             .addQueryParameter("type", "track")
@@ -790,8 +814,14 @@ class HttpSpotifyCatalogClient @Inject constructor(
             .build()
         return runCatching {
             okHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 429) {
+                    noteRateLimited(response)
+                    return@use emptyList()
+                }
                 if (!response.isSuccessful) {
-                    Log.w(TAG, "Spotify catalog search failed HTTP ${response.code}")
+                    if (response.code != 404) {
+                        Log.w(TAG, "Spotify catalog search failed HTTP ${response.code}")
+                    }
                     return@use emptyList()
                 }
                 val body = response.body?.string().orEmpty()
@@ -799,7 +829,9 @@ class HttpSpotifyCatalogClient @Inject constructor(
                 parsed.tracks?.items.orEmpty().mapNotNull { it.toCandidate() }
             }
         }.getOrElse { error ->
-            Log.w(TAG, "Spotify catalog search error: ${error.message}")
+            if (remainingRateLimitMs() == 0L) {
+                Log.w(TAG, "Spotify catalog search error: ${error.message}")
+            }
             emptyList()
         }
     }
