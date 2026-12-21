@@ -762,7 +762,16 @@ class MusicPlayer @Inject constructor(
         val carMode = uiMode?.currentModeType == Configuration.UI_MODE_TYPE_CAR
         val am = audioManager
         val bluetoothActive = am?.isBluetoothA2dpOn == true || am?.isBluetoothScoOn == true
-        isRemoteVolumeRoute(routeKind, carMode, bluetoothActive)
+        // Android Auto / car projection (and cast audio) expose a remote-submix
+        // output device (TYPE_REMOTE_SUBMIX = 25) even when A2DP never connects
+        // and the route monitor still reports phone speakers. The phone log from
+        // the Subaru showed exactly that: TYPE_25:remote-submix + BT_SCO:Subaru BT,
+        // no A2DP, phone STREAM_MUSIC at 0 -> playback was blocked in the car.
+        val remoteSubmixActive = runCatching {
+            am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                ?.any { it.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX } == true
+        }.getOrDefault(false)
+        isRemoteVolumeRoute(routeKind, carMode, bluetoothActive, remoteSubmixActive)
     }.getOrDefault(false)
 
     internal fun shouldBlockPlayForZeroVolume(): Boolean {

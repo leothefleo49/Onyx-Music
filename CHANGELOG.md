@@ -24,7 +24,7 @@
 * When YouTube resolution fails, the fallback chain now tries **Audius** (320 kbps MP3) and then **SoundCloud** (progressive MP3 or HLS with `Referer` header) in addition to YouTube / lossless providers. `MusicPlayer` now injects `SoundCloudApi`. Manual pinned sources surface their error instead of silently using another source.
 
 ### Car / Android Auto zero-volume guard
-* `isRemoteVolumeRoute` (`AudioOutputRouteMonitor.kt`): remote when the route is Bluetooth **or** `AudioManager.isBluetoothA2dpOn`/`isBluetoothScoOn` **or** `UiModeManager` reports car mode (Android Auto projection, USB or wireless). The zero-volume pause/block guard stands down on all remote-volume routes.
+* `isRemoteVolumeRoute` (`AudioOutputRouteMonitor.kt`): remote when the route is Bluetooth **or** `AudioManager.isBluetoothA2dpOn`/`isBluetoothScoOn` **or** `UiModeManager` reports car mode (Android Auto projection, USB or wireless) **or** an output device of type `AudioDeviceInfo.TYPE_REMOTE_SUBMIX` is active (the Android Auto remote-submix case seen in the Dec 21 Subaru log: `TYPE_25:remote-submix` + `BT_SCO:Subaru BT`, no A2DP, phone volume 0 -> `play_blocked_zero_volume`). The zero-volume pause/block guard stands down on all remote-volume routes.
 * `ZeroVolumePlaybackObserver` snackbar flow uses `replay = 0` so a stale "Increase volume idiot !" message never resurfaces in the car or when the player screen reopens.
 
 ### Shuffle fixes

@@ -35,7 +35,7 @@
 
 ## Volume guard now understands cars and Android Auto
 
-- The zero-volume pause/block guard now stands down whenever audio is routed to something that owns its own volume: **Android Auto / car mode projection (USB or wireless)**, **Bluetooth A2DP / SCO**, plus any Bluetooth route from the route monitor. A phone sitting at 0% in the car no longer pauses playback or blocks Play.
+- The zero-volume pause/block guard now stands down whenever audio is routed to something that owns its own volume: **Android Auto / car mode projection (USB or wireless)**, **Bluetooth A2DP / SCO**, any Bluetooth route from the route monitor, and **any active `TYPE_REMOTE_SUBMIX` audio device** (the remote-submix device Android Auto creates even when only BT_SCO connects and the phone still thinks it is on speakers). The Dec 21 Subaru log showed exactly that: `TYPE_25:remote-submix` + `BT_SCO:Subaru BT`, no A2DP, phone volume at 0 → `play_blocked_zero_volume` twice. A phone sitting at 0% in the car no longer pauses playback or blocks Play.
 - The "Increase volume idiot !" snackbar event no longer replays stale messages when the player screen reopens or the car connects — it only fires when the phone's own volume actually blocks playback on speakers/wired output.
 
 ## Shuffle that plays what you tapped

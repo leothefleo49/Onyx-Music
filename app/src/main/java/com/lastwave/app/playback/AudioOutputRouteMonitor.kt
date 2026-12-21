@@ -40,8 +40,11 @@ internal fun isRemoteVolumeRoute(
     routeKind: AudioRouteKind,
     carMode: Boolean,
     bluetoothActive: Boolean,
+    /** Android Auto / projection exposes a remote-submix audio device (TYPE_REMOTE_SUBMIX). */
+    remoteSubmixActive: Boolean = false,
 ): Boolean = carMode ||
     bluetoothActive ||
+    remoteSubmixActive ||
     routeKind == AudioRouteKind.BLUETOOTH
 
 @Immutable

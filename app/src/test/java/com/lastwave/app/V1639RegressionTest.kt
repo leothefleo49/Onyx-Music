@@ -143,6 +143,16 @@ class V1639RegressionTest {
         // the phone's media stream reads 0.
         assertThat(isRemoteVolumeRoute(AudioRouteKind.SPEAKER, carMode = true, bluetoothActive = false)).isTrue()
         assertThat(isRemoteVolumeRoute(AudioRouteKind.USB_DAC, carMode = true, bluetoothActive = false)).isTrue()
+        // Logged Subaru/Android Auto case: TYPE_REMOTE_SUBMIX (25) + BT_SCO only, no
+        // A2DP, car mode possibly unreported, route monitor still thinks "speaker".
+        assertThat(
+            isRemoteVolumeRoute(
+                AudioRouteKind.SPEAKER,
+                carMode = false,
+                bluetoothActive = false,
+                remoteSubmixActive = true,
+            ),
+        ).isTrue()
     }
 
     @Test
