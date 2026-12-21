@@ -44,6 +44,7 @@ import com.lastwave.app.data.playlist.SpotifyUserPlaylist
 import com.lastwave.app.data.playlist.SpotifyPlaylistImporter
 import com.lastwave.app.data.spotify.SpotifyPreferences
 import com.lastwave.app.data.local.SettingsPreferences
+import com.lastwave.app.playback.toPlayableTrack
 
 enum class ExportFormat { CSV, M3U }
 enum class PlaylistSortMode { DATE_DESC, DATE_ASC, NAME, TRACK_COUNT }
@@ -1400,6 +1401,43 @@ class PlaylistViewModel @Inject constructor(
             }
             if (queued > 0) {
                 routeNavigator.navigateTo(com.lastwave.app.ui.navigation.Screen.Downloads.route)
+            }
+        }
+    }
+
+    /**
+     * One-click "Like all songs": adds every not-yet-liked song in the playlist
+     * to Liked Songs (built-in list, YouTube Music like queue, synced devices).
+     */
+    fun likeAllSongs(playlistId: Long) {
+        viewModelScope.launch {
+            var playlist = _uiState.value.playlists.firstOrNull { it.id == playlistId }
+                ?: _uiState.value.detailPlaylist?.takeIf { it.id == playlistId }
+                ?: runCatching { playlistRepository.getById(playlistId) }.getOrNull()
+            if (playlist == null && playlistId < 0L) {
+                playlist = runCatching { ytMusicLibraryManager.loadDetail(playlistId) }.getOrNull()
+            }
+            val tracks = playlist?.tracks.orEmpty()
+            if (tracks.isEmpty()) {
+                _uiState.update { it.copy(toastMessage = "No songs to like in this playlist") }
+                return@launch
+            }
+            val result = runCatching {
+                trackLikeController.likeAll(
+                    tracks.map(com.lastwave.app.data.generate.GeneratedTrack::toPlayableTrack),
+                )
+            }
+            _uiState.update { current ->
+                val message = result.fold(
+                    onSuccess = { added ->
+                        when {
+                            added > 0 -> if (added == 1) "Liked 1 song" else "Liked $added songs"
+                            else -> "All songs in this playlist are already liked"
+                        }
+                    },
+                    onFailure = { "Couldn't like all songs. Try again." },
+                )
+                current.copy(toastMessage = message)
             }
         }
     }

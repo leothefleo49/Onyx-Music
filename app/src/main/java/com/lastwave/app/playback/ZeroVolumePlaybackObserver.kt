@@ -52,8 +52,10 @@ class ZeroVolumePlaybackObserver(
     var pausedByZeroVolume: Boolean = false
         internal set
 
+    // replay = 0: a snackbar shown while on phone speakers must never resurface
+    // later (for example when the car connects or the player screen reopens).
     private val _snackbarEvent = MutableSharedFlow<String>(
-        replay = 1,
+        replay = 0,
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )

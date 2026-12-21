@@ -183,6 +183,7 @@ internal fun MusicPlayer.restorePlaybackSession(): Boolean {
             queue = restoredQueue,
             currentIndex = restoredIndex,
             sourceLabel = session.sourceLabel,
+            sourcePlaylistId = session.sourcePlaylistId,
             isEndlessQueue = session.isEndlessQueue,
             positionMs = restoredPos,
             durationMs = restoredDuration,
@@ -302,6 +303,7 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
             append(persistedQueue[persistedIndex].queueKey()).append('|')
             append(posBucket).append('|')
             append(snapshot.sourceLabel).append('|')
+            append(snapshot.sourcePlaylistId.orEmpty()).append('|')
             append(snapshot.isEndlessQueue).append('|')
             append(snapshot.shuffleEnabled).append('|')
             append(snapshot.repeatMode).append('|')
@@ -320,6 +322,7 @@ internal fun MusicPlayer.persistPlaybackSession(immediate: Boolean = false) {
             currentIndex = persistedIndex,
             positionMs = livePosMs,
             sourceLabel = snapshot.sourceLabel,
+            sourcePlaylistId = snapshot.sourcePlaylistId,
             isEndlessQueue = snapshot.isEndlessQueue,
             shuffleEnabled = snapshot.shuffleEnabled,
             repeatMode = snapshot.repeatMode,

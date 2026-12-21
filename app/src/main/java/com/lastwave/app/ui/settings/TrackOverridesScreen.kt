@@ -28,10 +28,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,9 +49,15 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lastwave.app.data.local.AlbumOverride
 import com.lastwave.app.data.local.DefaultPlayerMode
+import com.lastwave.app.data.local.OverridePriority
+import com.lastwave.app.data.local.PlaylistOverride
+import com.lastwave.app.data.local.PlaylistTrackOverride
 import com.lastwave.app.data.local.TrackOverride
 
-/** Manage per-song and whole-album playback overrides. */
+/**
+ * Manage playback overrides: per-song, per-playlist, per-song-inside-one-playlist
+ * and whole-album, plus which layer wins when a song and its playlist disagree.
+ */
 @Composable
 fun TrackOverridesScreen(
     onBack: () -> Unit,
@@ -92,14 +98,18 @@ fun TrackOverridesScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                "${state.all.size} songs • ${state.allAlbums.size} albums customized",
+                                "${state.all.size} songs • ${state.allPlaylists.size} playlists • " +
+                                    "${state.allPlaylistTracks.size} in-playlist songs • ${state.allAlbums.size} albums",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
 
-                    TabRow(selectedTabIndex = selectedTab) {
+                    ScrollableTabRow(
+                        selectedTabIndex = selectedTab,
+                        edgePadding = 12.dp,
+                    ) {
                         Tab(
                             selected = selectedTab == 0,
                             onClick = { selectedTab = 0 },
@@ -108,75 +118,115 @@ fun TrackOverridesScreen(
                         Tab(
                             selected = selectedTab == 1,
                             onClick = { selectedTab = 1 },
+                            text = { Text("Playlists (${state.allPlaylists.size})") },
+                        )
+                        Tab(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            text = { Text("In playlists (${state.allPlaylistTracks.size})") },
+                        )
+                        Tab(
+                            selected = selectedTab == 3,
+                            onClick = { selectedTab = 3 },
                             text = { Text("Albums (${state.allAlbums.size})") },
                         )
                     }
 
-                    Spacer(Modifier.height(10.dp))
+                    // Priority selector: which layer wins when both a song and its
+                    // playlist define the same setting.
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "Song vs playlist:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OverridePriority.entries.forEach { priority ->
+                            val picked = state.priority == priority
+                            Surface(
+                                onClick = { viewModel.setPriority(priority) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (picked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            ) {
+                                Text(
+                                    priority.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (picked) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        state.priority.subtitle + ". A song customized only inside one playlist always wins for that playlist.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                    )
+
+                    Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = state.query,
                         onValueChange = viewModel::setQuery,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        placeholder = { Text("Search title, album, artist or mode") },
+                        placeholder = { Text("Search title, playlist, artist or setting") },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                         singleLine = true,
                         shape = RoundedCornerShape(18.dp),
                     )
                     Spacer(Modifier.height(8.dp))
 
-                    if (selectedTab == 0) {
-                        if (state.all.isEmpty()) {
-                            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    "No per-song overrides yet.\nOpen any song's ⋮ menu → Per-song settings.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        } else if (state.filtered.isEmpty()) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("No matches", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(state.filtered, key = { it.id }) { override ->
-                                    OverrideCard(
-                                        override = override,
-                                        onChange = viewModel::save,
-                                        onRemove = { viewModel.remove(override.id) },
-                                    )
-                                }
-                            }
+                    when (selectedTab) {
+                        0 -> OverrideList(
+                            items = state.filtered,
+                            emptyAll = "No per-song overrides yet.\nOpen any song's ⋮ menu → Per-song settings.",
+                            emptyFiltered = "No matches",
+                            key = { it.id },
+                        ) { override ->
+                            OverrideCard(
+                                override = override,
+                                onChange = viewModel::save,
+                                onRemove = { viewModel.remove(override.id) },
+                            )
                         }
-                    } else {
-                        if (state.allAlbums.isEmpty()) {
-                            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    "No album defaults yet.\nOpen any album and tap the sliders icon to set defaults for the whole album.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        } else if (state.filteredAlbums.isEmpty()) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("No matches", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(state.filteredAlbums, key = { it.id }) { override ->
-                                    AlbumOverrideCard(
-                                        override = override,
-                                        onChange = viewModel::saveAlbum,
-                                        onRemove = { viewModel.removeAlbum(override.id) },
-                                    )
-                                }
-                            }
+                        1 -> OverrideList(
+                            items = state.filteredPlaylists,
+                            emptyAll = "No playlist overrides yet.\nOpen any playlist's ⋮ menu → Playlist settings.",
+                            emptyFiltered = "No matches",
+                            key = { it.id },
+                        ) { override ->
+                            PlaylistOverrideCard(
+                                override = override,
+                                onChange = viewModel::savePlaylist,
+                                onRemove = { viewModel.removePlaylistOverride(override.id) },
+                            )
+                        }
+                        2 -> OverrideList(
+                            items = state.filteredPlaylistTracks,
+                            emptyAll = "No playlist-only song overrides yet.\nInside a playlist: song ⋮ menu → Per-song settings → Only in this playlist.",
+                            emptyFiltered = "No matches",
+                            key = { it.id },
+                        ) { override ->
+                            PlaylistTrackOverrideCard(
+                                override = override,
+                                onChange = { viewModel.savePlaylistTrack(override.playlistId, override.playlistTitle, it.track) },
+                                onRemove = { viewModel.removePlaylistTrackOverride(override.id) },
+                            )
+                        }
+                        else -> OverrideList(
+                            items = state.filteredAlbums,
+                            emptyAll = "No album defaults yet.\nOpen any album and tap the sliders icon to set defaults for the whole album.",
+                            emptyFiltered = "No matches",
+                            key = { it.id },
+                        ) { override ->
+                            AlbumOverrideCard(
+                                override = override,
+                                onChange = viewModel::saveAlbum,
+                                onRemove = { viewModel.removeAlbum(override.id) },
+                            )
                         }
                     }
                 }
@@ -203,6 +253,34 @@ fun TrackOverridesScreen(
     }
 }
 
+@Composable
+private fun <T> OverrideList(
+    items: List<T>,
+    emptyAll: String,
+    emptyFiltered: String,
+    key: (T) -> Any,
+    card: @Composable (T) -> Unit,
+) {
+    Box(Modifier.fillMaxSize()) {
+        if (items.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    emptyAll,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(items, key = key) { item -> card(item) }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OverrideCard(
@@ -216,25 +294,13 @@ private fun OverrideCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(override.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    Text(
-                        override.artist,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                    Text(
-                        TrackOverridesViewModel.settingLabel(override),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                IconButton(onClick = onRemove) {
-                    Icon(Icons.Filled.Delete, contentDescription = "Remove override", tint = MaterialTheme.colorScheme.error)
-                }
-            }
+            OverrideHeader(
+                title = override.title,
+                subtitle = override.artist,
+                label = TrackOverridesViewModel.settingLabel(override),
+                onRemove = onRemove,
+                removeDescription = "Remove override",
+            )
             ModeChipRow(selected = override.defaultPlayMode) { mode ->
                 onChange(override.copy(defaultPlayMode = mode))
             }
@@ -253,9 +319,9 @@ private fun OverrideCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AlbumOverrideCard(
-    override: AlbumOverride,
-    onChange: (AlbumOverride) -> Unit,
+private fun PlaylistOverrideCard(
+    override: PlaylistOverride,
+    onChange: (PlaylistOverride) -> Unit,
     onRemove: () -> Unit,
 ) {
     Card(
@@ -264,27 +330,13 @@ private fun AlbumOverrideCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(override.album, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    if (override.artist.isNotBlank()) {
-                        Text(
-                            override.artist,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                    }
-                    Text(
-                        TrackOverridesViewModel.albumSettingLabel(override),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                IconButton(onClick = onRemove) {
-                    Icon(Icons.Filled.Delete, contentDescription = "Remove album override", tint = MaterialTheme.colorScheme.error)
-                }
-            }
+            OverrideHeader(
+                title = override.title.ifBlank { "Playlist" },
+                subtitle = "Playlist settings",
+                label = TrackOverridesViewModel.playlistSettingLabel(override),
+                onRemove = onRemove,
+                removeDescription = "Remove playlist override",
+            )
             ModeChipRow(selected = override.defaultPlayMode) { mode ->
                 onChange(override.copy(defaultPlayMode = mode))
             }
@@ -297,6 +349,109 @@ private fun AlbumOverrideCard(
             OverrideToggle("Reduce motion", override.animationsDisabled) {
                 onChange(override.copy(animationsDisabled = it))
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlaylistTrackOverrideCard(
+    override: PlaylistTrackOverride,
+    onChange: (PlaylistTrackOverride) -> Unit,
+    onRemove: () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OverrideHeader(
+                title = override.track.title,
+                subtitle = "${override.track.artist} • only in ${override.playlistTitle.ifBlank { "playlist" }}",
+                label = TrackOverridesViewModel.settingLabel(override.track),
+                onRemove = onRemove,
+                removeDescription = "Remove playlist-only song override",
+            )
+            ModeChipRow(selected = override.track.defaultPlayMode) { mode ->
+                onChange(override.copy(track = override.track.copy(defaultPlayMode = mode)))
+            }
+            OverrideToggle("Disable video", override.track.videoDisabled) {
+                onChange(override.copy(track = override.track.copy(videoDisabled = it)))
+            }
+            OverrideToggle("Disable Canvas", override.track.canvasDisabled) {
+                onChange(override.copy(track = override.track.copy(canvasDisabled = it)))
+            }
+            OverrideToggle("Reduce motion", override.track.animationsDisabled) {
+                onChange(override.copy(track = override.track.copy(animationsDisabled = it)))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AlbumOverrideCard(
+    override: AlbumOverride,
+    onChange: (AlbumOverride) -> Unit,
+    onRemove: () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OverrideHeader(
+                title = override.album,
+                subtitle = override.artist,
+                label = TrackOverridesViewModel.albumSettingLabel(override),
+                onRemove = onRemove,
+                removeDescription = "Remove album override",
+            )
+            ModeChipRow(selected = override.defaultPlayMode) { mode ->
+                onChange(override.copy(defaultPlayMode = mode))
+            }
+            OverrideToggle("Disable video", override.videoDisabled) {
+                onChange(override.copy(videoDisabled = it))
+            }
+            OverrideToggle("Disable Canvas", override.canvasDisabled) {
+                onChange(override.copy(canvasDisabled = it))
+            }
+            OverrideToggle("Reduce motion", override.animationsDisabled) {
+                onChange(override.copy(animationsDisabled = it))
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverrideHeader(
+    title: String,
+    subtitle: String,
+    label: String,
+    onRemove: () -> Unit,
+    removeDescription: String,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        IconButton(onClick = onRemove) {
+            Icon(Icons.Filled.Delete, contentDescription = removeDescription, tint = MaterialTheme.colorScheme.error)
         }
     }
 }

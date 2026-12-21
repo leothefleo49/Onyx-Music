@@ -1,7 +1,9 @@
 package com.lastwave.app.playback
 
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -174,6 +176,7 @@ class MusicPlayer @Inject constructor(
     internal val http: OkHttpClient,
     internal val innerTube: InnerTubeMusicApi,
     internal val audiusApi: com.lastwave.app.data.music.AudiusApi,
+    internal val soundCloudApi: com.lastwave.app.data.download.SoundCloudApi,
     internal val recommendationRepository: RecommendationRepository,
     internal val losslessMusicApi: LosslessMusicApi,
     internal val moduleDrmFactory: ModuleDrmFactory,
@@ -693,6 +696,13 @@ class MusicPlayer @Inject constructor(
     internal val losslessBypassMediaIds = ConcurrentHashMap.newKeySet<String>()
     /** Per-song explicit/clean and presentation overrides, read on the main thread. */
     private val trackOverrides = ConcurrentHashMap<String, com.lastwave.app.data.local.TrackOverride>()
+    /** Playlist-wide override layer (all song settings can be set per playlist). */
+    private val playlistOverrides = ConcurrentHashMap<String, com.lastwave.app.data.local.PlaylistOverride>()
+    /** Single-song overrides scoped to one playlist, keyed by playlistTrackOverrideId. */
+    private val playlistTrackOverrides = ConcurrentHashMap<String, com.lastwave.app.data.local.PlaylistTrackOverride>()
+    @Volatile
+    private var overridePriority: com.lastwave.app.data.local.OverridePriority =
+        com.lastwave.app.data.local.OverridePriority.TRACK_WINS
     // Written by the settings collector, read on the main thread.
     @Volatile
     internal var bitPerfectEnabled = false
@@ -738,10 +748,21 @@ class MusicPlayer @Inject constructor(
         )
     }
 
-    /** True while audio goes to a Bluetooth sink (car head unit, speaker) that owns its own volume. */
+    /**
+     * True while audio goes somewhere that owns its own volume: Bluetooth sinks,
+     * Android Auto / car mode projection (USB or wireless) and anything else
+     * remote. The phone's STREAM_MUSIC level can read 0 there while the car is
+     * playing loudly, so the zero-volume pause/block guard must stand down.
+     */
+    @Suppress("DEPRECATION")
     internal fun isOnRemoteVolumeRoute(): Boolean = runCatching {
         outputRouteMonitor.refresh()
-        outputRouteMonitor.activeOutput.value.routeKind == AudioRouteKind.BLUETOOTH
+        val routeKind = outputRouteMonitor.activeOutput.value.routeKind
+        val uiMode = appContext.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val carMode = uiMode?.currentModeType == Configuration.UI_MODE_TYPE_CAR
+        val am = audioManager
+        val bluetoothActive = am?.isBluetoothA2dpOn == true || am?.isBluetoothScoOn == true
+        isRemoteVolumeRoute(routeKind, carMode, bluetoothActive)
     }.getOrDefault(false)
 
     internal fun shouldBlockPlayForZeroVolume(): Boolean {
@@ -780,6 +801,7 @@ class MusicPlayer @Inject constructor(
             startShuffled = snap.shuffleEnabled,
             savedShuffleOrder = currentPlayOrder().takeIf { it.size == queue.size }.orEmpty(),
             forceYouTube = forceYouTube,
+            sourcePlaylistId = snap.sourcePlaylistId,
         )
     }
     // ---- App-owned audio focus -------------------------------------------------
@@ -3210,6 +3232,23 @@ class MusicPlayer @Inject constructor(
             }
         }
         applicationScope.launch {
+            trackOverridesRepository.playlistOverrides.collect { overrides ->
+                playlistOverrides.clear()
+                playlistOverrides.putAll(overrides)
+            }
+        }
+        applicationScope.launch {
+            trackOverridesRepository.playlistTrackOverrides.collect { overrides ->
+                playlistTrackOverrides.clear()
+                playlistTrackOverrides.putAll(overrides)
+            }
+        }
+        applicationScope.launch {
+            trackOverridesRepository.overridePriority.collect { priority ->
+                overridePriority = priority
+            }
+        }
+        applicationScope.launch {
             settingsPreferences.settings.collect { settings ->
                 val previousPlaybackSettings = latestPlaybackSettings
                 latestPlaybackSettings = settings
@@ -3454,11 +3493,14 @@ class MusicPlayer @Inject constructor(
         savedShuffleOrder: List<Int> = emptyList(),
         isQueueReplay: Boolean = false,
         /**
-         * True when the user tapped a specific row. That exact song must start
-         * even if shuffle is enabled (shuffle only orders the songs after it);
-         * otherwise tapping an already-played row picks a random different song.
+         * True (the default) means the selected [startIndex] always plays first,
+         * even with shuffle on — shuffle only orders the rest afterwards. This
+         * applies to row taps AND Play buttons: "play what I clicked, shuffle
+         * the rest". Only explicit reshuffle/replay paths pass false.
          */
-        preserveStartIndex: Boolean = false,
+        preserveStartIndex: Boolean = true,
+        /** Playlist id for playlist-specific overrides; null for non-playlist queues. */
+        sourcePlaylistId: String? = null,
     ) {
         playlistRecencyStore.onPlaybackContextChanged(sourceLabel)
         if (!enableRadioContinuation) disableRadioQueue()
@@ -3473,6 +3515,7 @@ class MusicPlayer @Inject constructor(
             savedShuffleOrder = savedShuffleOrder,
             isQueueReplay = isQueueReplay,
             preserveStartIndex = preserveStartIndex,
+            sourcePlaylistId = sourcePlaylistId,
         )
     }
 
@@ -3528,6 +3571,7 @@ class MusicPlayer @Inject constructor(
         captureUndo: Boolean = true,
         isQueueReplay: Boolean = false,
         preserveStartIndex: Boolean = false,
+        sourcePlaylistId: String? = null,
     ) {
         if (tracks.isEmpty()) return
         // Snapshot the currently playing song & session play history BEFORE replacing the queue
@@ -3639,6 +3683,7 @@ class MusicPlayer @Inject constructor(
             endlessDiscover = endlessDiscover || (enableRadioContinuation && autoplaySimilarEnabled),
             startShuffled = startShuffled,
             savedShuffleOrder = effectiveShuffleOrder,
+            sourcePlaylistId = sourcePlaylistId,
         )
     }
 
@@ -3677,6 +3722,8 @@ class MusicPlayer @Inject constructor(
         radioSeedAfterPrepare: PlayableTrack? = null,
         /** False for resume/retry of an existing song: a failed resolve holds instead of skipping. */
         allowFailureSkip: Boolean = true,
+        /** Playlist id for playlist-specific overrides; null for non-playlist queues. */
+        sourcePlaylistId: String? = null,
     ) {
         if (playWhenReady && shouldBlockPlayForZeroVolume()) return
         if (playWhenReady) zeroVolumePlaybackObserver.onManualAction()
@@ -3692,7 +3739,8 @@ class MusicPlayer @Inject constructor(
                 _state.value = _state.value.copy(current = selectedTrack, queue = tracks,
                     currentIndex = selectedIndex, positionMs = startPositionMs,
                     durationMs = selectedTrack.durationMs ?: findKnownDuration(selectedTrack) ?: 0L,
-                    sourceLabel = sourceLabel, isEndlessQueue = endlessDiscover,
+                    sourceLabel = sourceLabel, sourcePlaylistId = sourcePlaylistId,
+                    isEndlessQueue = endlessDiscover,
                     shuffleEnabled = startShuffled, error = null)
                 durationOwnerMediaId = selectedTrack.mediaIdKey()
                 castPlayback?.load(_state.value)
@@ -3729,6 +3777,7 @@ class MusicPlayer @Inject constructor(
                 queue = tracks,
                 currentIndex = selectedIndex,
                 sourceLabel = sourceLabel,
+                sourcePlaylistId = sourcePlaylistId,
                 isEndlessQueue = endlessDiscover || radioQueueActive,
                 isBuffering = true,
                 isPlaying = playWhenReady,
@@ -3752,7 +3801,36 @@ class MusicPlayer @Inject constructor(
         val selectedMediaId = selectedTrack.mediaIdKey()
         resolvingMediaIds[selectedMediaId] = generation
         playRequest = applicationScope.launch(Dispatchers.IO) {
+            var playSource = selectedTrack
             try {
+                // Honour the explicit/clean preference before ANY resolution,
+                // including the very first song of a queue. Previously only
+                // row taps ran findCleanMatch, so pressing Play on an explicit
+                // song (or letting the queue auto-advance) played it explicit
+                // even with "Prefer clean" selected.
+                val effectiveTrack = try {
+                    resolveExplicitVersion(selectedTrack, sourcePlaylistId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Throwable) {
+                    selectedTrack
+                }
+                if (effectiveTrack == null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (generation == playRequestGeneration.get()) {
+                            _state.update {
+                                it.copy(
+                                    current = selectedTrack,
+                                    isPlaying = false,
+                                    isBuffering = false,
+                                    error = "No clean version found for \"${selectedTrack.title}\"",
+                                )
+                            }
+                        }
+                    }
+                    return@launch
+                }
+                playSource = effectiveTrack
                 // Always resolve through the local-first path, even when the
                 // track arrived from Downloads with a playbackUrl. A stale
                 // MediaStore URI used to be handed straight to ExoPlayer, fail
@@ -3760,9 +3838,10 @@ class MusicPlayer @Inject constructor(
                 // "downloaded song isn't instant" bug. Resolving here checks
                 // the file/row off-main and falls back before the player opens.
                 val resolved = resolveTrackAudioStreamWithRetry(
-                    track = selectedTrack,
-                    videoId = selectedTrack.videoId,
+                    track = effectiveTrack,
+                    videoId = effectiveTrack.videoId,
                     allowLossless = selectedTrack.mediaIdKey() !in losslessBypassMediaIds,
+                    playlistId = sourcePlaylistId,
                 )
                 currentCoroutineContext().ensureActive()
                 if (generation != playRequestGeneration.get()) return@launch
@@ -3771,21 +3850,38 @@ class MusicPlayer @Inject constructor(
                     val isShuffle = startShuffled
                     if (resolved != null) {
                         registerPreparedStream(resolved)
-                        stagePendingQuality(selectedTrack.mediaIdKey(), resolved)
-                        publishResolvedQuality(resolved, expectedMediaId = selectedTrack.mediaIdKey())
+                        stagePendingQuality(playSource.mediaIdKey(), resolved)
+                        publishResolvedQuality(resolved, expectedMediaId = playSource.mediaIdKey())
                         applyDacRoutingFor(dacRateFor(resolved))
                         logStreamEvent("player-prepare", resolved, retry = 0)
                         cacheCurrentTrackStream(resolved)
                     }
                     val learnedVideoId = resolved.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
                     val playbackTrack = if (learnedVideoId != null &&
-                        (selectedTrack.videoId.isNullOrBlank() || selectedTrack.videoId == resolved.rematchedFromVideoId)
+                        (playSource.videoId.isNullOrBlank() || playSource.videoId == resolved.rematchedFromVideoId)
                     ) {
-                        selectedTrack.copy(videoId = learnedVideoId, internalTrackId = learnedVideoId)
+                        playSource.copy(videoId = learnedVideoId, internalTrackId = learnedVideoId)
                     } else {
-                        selectedTrack
+                        playSource
                     }
-                    learnQueueVideoId(selectedIndex, selectedTrack, learnedVideoId, resolved?.rematchedFromVideoId)
+                    if (playSource === selectedTrack) {
+                        learnQueueVideoId(selectedIndex, selectedTrack, learnedVideoId, resolved?.rematchedFromVideoId)
+                    }
+                    if (playSource !== selectedTrack || playbackTrack !== selectedTrack) {
+                        // Clean swap or learned id: keep the visible queue row
+                        // and now-playing state in sync with what is playing.
+                        _state.update { live ->
+                            val queue = live.queue.toMutableList()
+                            if (selectedIndex in queue.indices) queue[selectedIndex] = playbackTrack
+                            val currentMatches = live.current == null ||
+                                live.current?.videoId == selectedTrack.videoId ||
+                                live.current?.title == selectedTrack.title
+                            live.copy(
+                                queue = queue,
+                                current = if (currentMatches) playbackTrack else live.current,
+                            )
+                        }
+                    }
                     val mediaItems = tracks.mapIndexed { index, track ->
                         val itemTrack = if (index == selectedIndex) playbackTrack else track
                         itemTrack.toMediaItem(if (index == selectedIndex) resolved else null)
@@ -3885,7 +3981,7 @@ class MusicPlayer @Inject constructor(
                     losslessBypassMediaIds += selectedTrack.mediaIdKey()
                     val ytFallback = try {
                         withTimeoutOrNull(8_000L) {
-                            resolveYoutubeTrackAudioStream(selectedTrack, selectedTrack.videoId)
+                            resolveYoutubeTrackAudioStream(playSource, playSource.videoId)
                         }
                     } catch (cancellation: CancellationException) {
                         throw cancellation
@@ -3898,13 +3994,15 @@ class MusicPlayer @Inject constructor(
                             val isShuffle = startShuffled
                             val fallbackLearnedId = ytFallback.youtubeCandidate?.videoId?.takeIf { it.isNotBlank() }
                             val fallbackTrack = if (fallbackLearnedId != null &&
-                                (selectedTrack.videoId.isNullOrBlank() || selectedTrack.videoId == ytFallback.rematchedFromVideoId)
+                                (playSource.videoId.isNullOrBlank() || playSource.videoId == ytFallback.rematchedFromVideoId)
                             ) {
-                                selectedTrack.copy(videoId = fallbackLearnedId, internalTrackId = fallbackLearnedId)
+                                playSource.copy(videoId = fallbackLearnedId, internalTrackId = fallbackLearnedId)
                             } else {
-                                selectedTrack
+                                playSource
                             }
-                            learnQueueVideoId(selectedIndex, selectedTrack, fallbackLearnedId, ytFallback.rematchedFromVideoId)
+                            if (playSource === selectedTrack) {
+                                learnQueueVideoId(selectedIndex, selectedTrack, fallbackLearnedId, ytFallback.rematchedFromVideoId)
+                            }
                             registerPreparedStream(ytFallback)
                             stagePendingQuality(fallbackTrack.mediaIdKey(), ytFallback)
                             publishResolvedQuality(ytFallback, expectedMediaId = fallbackTrack.mediaIdKey())
@@ -4020,6 +4118,7 @@ class MusicPlayer @Inject constructor(
                                 endlessDiscover = endlessDiscover,
                                 startShuffled = isShuffle,
                                 savedShuffleOrder = preservedShuffleOrder,
+                                sourcePlaylistId = sourcePlaylistId,
                             )
                         } else {
                             val isOffline = isNetworkException(error)
@@ -4469,6 +4568,7 @@ class MusicPlayer @Inject constructor(
                 startShuffled = _state.value.shuffleEnabled,
                 savedShuffleOrder = currentPlayOrder().takeIf { it.size == q.size }.orEmpty(),
                 allowFailureSkip = false,
+                sourcePlaylistId = _state.value.sourcePlaylistId,
             )
             return@onMain
         }
@@ -4916,6 +5016,7 @@ class MusicPlayer @Inject constructor(
             endlessDiscover = snapshot.isEndlessQueue,
             startShuffled = snapshot.shuffleEnabled,
             allowFailureSkip = false,
+            sourcePlaylistId = snapshot.sourcePlaylistId,
         )
         return true
     }
@@ -5491,7 +5592,19 @@ class MusicPlayer @Inject constructor(
     }
 
     /** The live play order: shuffle order when shuffling, list order otherwise. */
-    fun toggleShuffle() = setShuffleEnabled(!state.value.shuffleEnabled)
+    fun toggleShuffle() {
+        // Read the engine state on the main thread when possible: a stale
+        // state flag could otherwise make the toggle flip twice or re-shuffle
+        // when the user meant to turn shuffle off.
+        onMain {
+            val currentlyOn = if (playerDelegate.isInitialized()) {
+                player.shuffleModeEnabled || _state.value.shuffleEnabled
+            } else {
+                _state.value.shuffleEnabled
+            }
+            setShuffleEnabled(!currentlyOn)
+        }
+    }
 
     fun setShuffleEnabled(enabled: Boolean) = onMain {
         if (isCasting) {
@@ -5901,6 +6014,7 @@ class MusicPlayer @Inject constructor(
             endlessDiscover = snapshot.isEndlessQueue,
             startShuffled = snapshot.shuffleEnabled,
             savedShuffleOrder = activeShuffleOrder,
+            sourcePlaylistId = snapshot.sourcePlaylistId,
         )
     }
 
@@ -8042,21 +8156,52 @@ class MusicPlayer @Inject constructor(
         raw.split(Regex("""(?i)\s*(,|&|feat\.|ft\.|/|with)\s*""")).firstOrNull()?.trim() ?: raw.trim()
 
     /**
-     * Applies the global/per-song explicit preference. Returns null only for
-     * "clean only" when no clean upload has been configured for the song.
+     * Resolves the effective override for [track] in the context of [playlistId]
+     * (defaults to the playlist currently playing). Song overrides, playlist
+     * overrides and playlist-only row overrides are merged using the user's
+     * priority setting.
+     */
+    internal fun effectiveOverrideFor(
+        track: com.lastwave.app.playback.PlayableTrack,
+        playlistId: String? = _state.value.sourcePlaylistId,
+    ): com.lastwave.app.data.local.EffectiveTrackOverride {
+        val key = com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+        val requestedPid = playlistId?.takeIf { it.isNotBlank() }
+        // Some entry points (widget, cards in the playlist list, older callers)
+        // only pass the playlist title as sourceLabel. Fall back to the override
+        // whose title matches that label so playlist settings still apply.
+        val playlist = requestedPid?.let { playlistOverrides[it] } ?: if (requestedPid == null) {
+            val label = _state.value.sourceLabel
+            playlistOverrides.values.firstOrNull {
+                it.title.isNotBlank() && it.title.equals(label, ignoreCase = true)
+            }
+        } else null
+        val pid = requestedPid ?: playlist?.id
+        val rowOverride = pid?.let {
+            playlistTrackOverrides[com.lastwave.app.data.local.playlistTrackOverrideId(it, key)]?.track
+        }
+        return com.lastwave.app.data.local.resolveEffectiveOverride(
+            track = trackOverrides[key],
+            playlist = playlist,
+            playlistTrack = rowOverride,
+            priority = overridePriority,
+        )
+    }
+
+    /**
+     * Applies the global / playlist / per-song explicit preference. Returns null
+     * only for "clean only" when no clean upload has been configured for the song.
      */
     internal fun explicitHandlingFor(
         track: com.lastwave.app.playback.PlayableTrack,
+        playlistId: String? = _state.value.sourcePlaylistId,
     ): com.lastwave.app.data.local.ExplicitHandling =
-        trackOverrides[
-            com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
-        ]?.explicitPreference ?: latestPlaybackSettings.explicitHandling
+        effectiveOverrideFor(track, playlistId).explicitPreference ?: latestPlaybackSettings.explicitHandling
 
     internal fun pinnedCleanVideoIdFor(
         track: com.lastwave.app.playback.PlayableTrack,
-    ): String? = trackOverrides[
-        com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
-    ]?.cleanVideoId?.takeIf { it.isNotBlank() }
+        playlistId: String? = _state.value.sourcePlaylistId,
+    ): String? = effectiveOverrideFor(track, playlistId).cleanVideoId?.takeIf { it.isNotBlank() }
 
     /**
      * Remembers the clean upload chosen for a song so later plays (and
@@ -8080,6 +8225,55 @@ class MusicPlayer @Inject constructor(
         }
     }
 
+    /**
+     * Single funnel for the explicit/clean preference used by EVERY playback
+     * path (first track of a queue, row taps, auto-advance and preloads):
+     *  - explicit song + clean preference -> pinned clean id, else findCleanMatch()
+     *  - returns the clean-equivalent track, the original track, or null when
+     *    CLEAN_ONLY has no clean version.
+     * A manual audio-source override always wins over clean auto-detection.
+     * This used to exist only in the row-tap path, so queue starts and
+     * auto-advance silently played the explicit version even with "Prefer clean"
+     * selected.
+     */
+    internal suspend fun resolveExplicitVersion(
+        track: com.lastwave.app.playback.PlayableTrack,
+        playlistId: String? = _state.value.sourcePlaylistId,
+        allowCleanSearch: Boolean = true,
+    ): com.lastwave.app.playback.PlayableTrack? {
+        if (!track.isExplicit) return track
+        val effective = effectiveOverrideFor(track, playlistId)
+        if (effective.hasManualAudioSource) return track
+        val handling = effective.explicitPreference ?: latestPlaybackSettings.explicitHandling
+        if (handling == com.lastwave.app.data.local.ExplicitHandling.PLAY_EXPLICIT) return track
+        var cleanId = effective.cleanVideoId?.takeIf { it.isNotBlank() }
+        if (cleanId == null && allowCleanSearch && !track.isLocalTrack()) {
+            cleanId = try {
+                innerTube.findCleanMatch(
+                    title = track.title,
+                    artist = track.artist,
+                    expectedDurationMs = track.durationMs,
+                    excludedVideoId = track.videoId,
+                )?.videoId?.takeIf { it.isNotBlank() }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Throwable) {
+                null
+            }
+            if (cleanId != null) pinCleanVideoId(track, cleanId)
+        }
+        if (cleanId != null) {
+            return track.copy(
+                videoId = cleanId,
+                internalTrackId = cleanId,
+                isExplicit = false,
+                // Never let a direct/preview URL for the explicit upload leak into the clean play.
+                playbackUrl = null,
+            )
+        }
+        return if (handling == com.lastwave.app.data.local.ExplicitHandling.CLEAN_ONLY) null else track
+    }
+
     internal fun applyExplicitPreference(
         track: com.lastwave.app.playback.PlayableTrack,
     ): com.lastwave.app.playback.PlayableTrack? {
@@ -8092,6 +8286,7 @@ class MusicPlayer @Inject constructor(
                 videoId = cleanId,
                 internalTrackId = cleanId,
                 isExplicit = false,
+                playbackUrl = null,
             )
         }
         return if (handling == com.lastwave.app.data.local.ExplicitHandling.CLEAN_ONLY) null else track
@@ -8698,11 +8893,23 @@ class MusicPlayer @Inject constructor(
         allowLocalDownloads: Boolean = true,
         losslessBudget: LosslessBudget = LosslessBudget.Interactive,
         claimPlayback: Boolean = true,
+        playlistId: String? = null,
     ): ResolvedStream = withContext(Dispatchers.IO) {
         // Use the live cached playback settings snapshot directly instead of suspending on
         // DataStore .first() on every single track resolution.
         val miscSnapshot = latestPlaybackSettings
         val requestedQuality = selectedStreamingQuality(miscSnapshot)
+        val effectivePlaylistId = playlistId ?: _state.value.sourcePlaylistId
+        // The override layer (manual source / explicit preference / clean id)
+        // is part of the request identity: two playlists can resolve the same
+        // song differently (one clean-only, one explicit).
+        val overrideSignature = run {
+            val o = effectiveOverrideFor(track, effectivePlaylistId)
+            listOf(
+                o.explicitPreference?.id, o.cleanVideoId, o.preferredAudioVideoId,
+                o.preferredAudioUrl, o.preferredAudioMime,
+            )
+        }
         val identityKey = track.playbackIdentity()?.cacheKey
             ?: track.internalTrackId?.takeIf { it.isNotBlank() }
             ?: videoId?.takeIf { it.isNotBlank() }
@@ -8718,6 +8925,8 @@ class MusicPlayer @Inject constructor(
             losslessBudget,
             claimPlayback,
             requestedQuality,
+            effectivePlaylistId.orEmpty(),
+            overrideSignature,
         )
         val now = SystemClock.elapsedRealtime()
         resolutionRequests.entries.removeIf { now - it.value.first > 60_000L }
@@ -8727,7 +8936,7 @@ class MusicPlayer @Inject constructor(
         val request = resolutionRequests.computeIfAbsent(key) {
             now to applicationScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 resolveRemoteTrackAudioStream(
-                    track = track,
+                    rawTrack = track,
                     videoId = videoId,
                     allowLocalDownloads = allowLocalDownloads,
                     allowLossless = allowLossless,
@@ -8736,6 +8945,7 @@ class MusicPlayer @Inject constructor(
                     claimPlayback = claimPlayback,
                     miscSnapshot = miscSnapshot,
                     requestedQuality = requestedQuality,
+                    playlistId = effectivePlaylistId,
                 )
             }
         }
@@ -8809,7 +9019,7 @@ class MusicPlayer @Inject constructor(
     }
 
     private suspend fun resolveRemoteTrackAudioStream(
-        track: PlayableTrack,
+        rawTrack: PlayableTrack,
         videoId: String?,
         allowLocalDownloads: Boolean,
         allowLossless: Boolean,
@@ -8818,13 +9028,65 @@ class MusicPlayer @Inject constructor(
         claimPlayback: Boolean,
         miscSnapshot: MiscSettings,
         requestedQuality: Int,
+        playlistId: String? = null,
     ): ResolvedStream = coroutineScope {
+        val effectivePlaylistId = playlistId ?: _state.value.sourcePlaylistId
+        val effectiveOverride = effectiveOverrideFor(rawTrack, effectivePlaylistId)
+        // 0. A manually chosen audio source is the user's explicit pick and
+        // beats downloads, lossless providers and clean auto-detection.
+        effectiveOverride.preferredAudioUrl
+            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            ?.let { directUrl ->
+                val mime = effectiveOverride.preferredAudioMime
+                    ?.takeIf { it.startsWith("audio/", true) || it.equals("application/x-mpegURL", true) || it.equals("application/vnd.apple.mpegurl", true) }
+                    ?: guessAudioMimeType(directUrl)
+                return@coroutineScope ResolvedStream(
+                    url = directUrl,
+                    mimeType = mime,
+                    bitrateKbps = if (mime.contains("mpeg", true) && !mime.contains("mpegurl", true)) 320 else null,
+                    audioCodec = when {
+                        mime.contains("mpegurl", true) -> "HLS"
+                        mime.contains("mpeg", true) -> "MP3"
+                        mime.contains("mp4", true) || mime.contains("aac", true) -> "AAC"
+                        else -> null
+                    },
+                    cacheKey = "manual:" + Integer.toHexString(directUrl.hashCode()),
+                    isLossless = false,
+                    samplingRateKHz = 44.1,
+                    durationMs = rawTrack.durationMs,
+                    expiresAtEpochMs = Long.MAX_VALUE,
+                )
+            }
+        val manualVideoId = effectiveOverride.preferredAudioVideoId?.takeIf { it.isNotBlank() }
+        // 0b. Explicit/clean preference applies to EVERY resolution path (queue
+        // start, auto-advance, loader, row taps), not just manual row taps.
+        // A manual video pick wins over clean auto-detection.
+        val track = if (manualVideoId != null) rawTrack else {
+            // allowCleanSearch is always on here: ExoPlayer's auto-advance loader
+            // and preloads resolve with claimPlayback=false, and they must honour
+            // "Prefer clean" too. A found clean id is pinned immediately so the
+            // search runs once per song.
+            resolveExplicitVersion(rawTrack, effectivePlaylistId, allowCleanSearch = true)
+                ?: throw java.io.IOException("No clean version found for \"${rawTrack.title}\"")
+        }
+        val effectiveVideoId = when {
+            manualVideoId != null -> manualVideoId
+            track !== rawTrack -> track.videoId
+            else -> videoId
+        }
+        val trustedVideoId = manualVideoId
         // A downloaded copy always wins, even when the track also carries a
         // remote playbackUrl (provider/module tracks). Checking the URL first
         // used to hand a stale remote stream to ExoPlayer before the download
         // was consulted, so a downloaded song could still start over the
         // network and stall when Wi-Fi dropped.
-        if (allowLocalDownloads) {
+        // Exception: when this play resolved to a DIFFERENT (clean) upload than
+        // the row's explicit videoId, download rows match by title/artist and
+        // would hand back the explicit local file — skip them so "Prefer clean"
+        // is honoured even when the explicit copy was downloaded.
+        val cleanReplacedExplicit = rawTrack.isExplicit &&
+            !track.videoId.isNullOrBlank() && track.videoId != rawTrack.videoId
+        if (allowLocalDownloads && !cleanReplacedExplicit) {
             resolveLocalDownloadedAudioStream(track, deepScan = false)?.let { local ->
                 if (claimPlayback) {
                     PlaybackStartupLog.sourceSelected(
@@ -8861,7 +9123,7 @@ class MusicPlayer @Inject constructor(
             requestedQuality != LosslessMusicApi.QUALITY_YOUTUBE &&
             losslessBudget != LosslessBudget.Disabled
         PlaybackStartupLog.cacheLookupStart()
-        val prepared = findPreparedStreamFor(track, videoId, bypassLossless = !wantProvider, requestedQuality)
+        val prepared = findPreparedStreamFor(track, effectiveVideoId, bypassLossless = !wantProvider, requestedQuality)
             ?.takeIf { it.url !in excludedLosslessUrls }
             ?.takeIf {
                 val isLocal = it.cacheKey.startsWith("local:") || it.cacheKey.startsWith("offline:")
@@ -8880,7 +9142,11 @@ class MusicPlayer @Inject constructor(
         val generation = playRequestGeneration.get()
         // The selected track can keep resolving its preferred tier after first audio.
         // A loader resolving a future queue item must never replace the active track's upgrade.
-        val canPromote = claimPlayback && _state.value.current?.mediaIdKey() == track.mediaIdKey()
+        val currentForPromote = _state.value.current
+        val canPromote = claimPlayback && currentForPromote != null && (
+            currentForPromote.mediaIdKey() == track.mediaIdKey() ||
+                (currentForPromote.title == track.title && currentForPromote.artist == track.artist)
+            )
         val preparedProvider = prepared?.takeIf { it.youtubeCandidate == null }
         if (preparedProvider != null && !preparedProvider.isExpired() &&
             isStreamAllowedForQuality(preparedProvider, requestedQuality, miscSnapshot)
@@ -8953,7 +9219,13 @@ class MusicPlayer @Inject constructor(
                     cached
                 } else {
                     kotlinx.coroutines.withTimeout(STARTUP_FALLBACK_KEEPALIVE_MS) {
-                        resolveYoutubeTrackAudioStream(track, videoId, claimPlayback, requestedQuality)
+                        resolveYoutubeTrackAudioStream(
+                            track,
+                            effectiveVideoId,
+                            claimPlayback,
+                            requestedQuality,
+                            trustedVideoId = trustedVideoId,
+                        )
                     }
                 }
                 Result.success(stream)
@@ -8962,8 +9234,12 @@ class MusicPlayer @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                // Last resort for songs YouTube cannot identify: Audius serves
-                // a complete progressive stream without needing a videoId.
+                // A manually pinned YouTube video that fails must surface the
+                // failure instead of silently playing some other source.
+                if (trustedVideoId != null) return@async Result.failure(error)
+                // Backup sources for songs YouTube can't identify or refuses:
+                // Audius (complete progressive MP3) and SoundCloud (clean-marked
+                // uploads / underground edits) need no videoId at all.
                 val audius = try {
                     withTimeoutOrNull(4_000L) {
                         audiusApi.findBest(track.title, track.artist, track.durationMs)
@@ -8974,7 +9250,7 @@ class MusicPlayer @Inject constructor(
                     null
                 }
                 if (audius != null && audius.streamUrl.isNotBlank()) {
-                    Result.success(
+                    return@async Result.success(
                         ResolvedStream(
                             url = audius.streamUrl,
                             mimeType = "audio/mpeg",
@@ -8987,9 +9263,38 @@ class MusicPlayer @Inject constructor(
                             expiresAtEpochMs = System.currentTimeMillis() + 2 * 60 * 60 * 1000L,
                         ),
                     )
-                } else {
-                    Result.failure(error)
                 }
+                val soundCloud = try {
+                    withTimeoutOrNull(5_000L) {
+                        soundCloudApi.findBest(track.title, track.artist, track.durationMs)
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                if (soundCloud != null && soundCloud.streamUrl.isNotBlank()) {
+                    val scMime = if (soundCloud.isHls) "application/x-mpegURL" else soundCloud.mimeType.ifBlank { "audio/mpeg" }
+                    return@async Result.success(
+                        ResolvedStream(
+                            url = soundCloud.streamUrl,
+                            mimeType = scMime,
+                            bitrateKbps = soundCloud.bitrateKbps.takeIf { it > 0 },
+                            audioCodec = when {
+                                scMime.contains("mpegurl", true) -> "HLS"
+                                scMime.contains("mp4", true) || scMime.contains("aac", true) -> "AAC"
+                                else -> "MP3"
+                            },
+                            cacheKey = "soundcloud:${soundCloud.id}",
+                            requestHeaders = mapOf("Referer" to "https://soundcloud.com/"),
+                            isLossless = false,
+                            samplingRateKHz = 44.1,
+                            durationMs = soundCloud.durationMs.takeIf { it > 0L } ?: track.durationMs,
+                            expiresAtEpochMs = System.currentTimeMillis() + 2 * 60 * 60 * 1000L,
+                        ),
+                    )
+                }
+                Result.failure(error)
             }
         }
         if (canPromote) {
@@ -9499,6 +9804,8 @@ class MusicPlayer @Inject constructor(
         videoId: String?,
         claimPlayback: Boolean = true,
         requestedQuality: Int = selectedStreamingQuality(latestPlaybackSettings),
+        /** A video the user picked by hand: never second-guess or rematch it. */
+        trustedVideoId: String? = null,
     ): ResolvedStream {
         vpnYoutubeLoginRequiredExceptionOrNull()?.let { throw it }
         val previewUrl = track.previewUrl?.takeIf { it.isNotBlank() }
@@ -9507,8 +9814,9 @@ class MusicPlayer @Inject constructor(
         val confirmedId = com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(previewUrl, beatTrackKey)
             ?.takeUnless { it.startsWith("lossless:") }
         val rawDirectId = confirmedId ?: videoId?.takeIf { it.isNotBlank() } ?: track.videoId?.takeIf { it.isNotBlank() }
-        val directId = rawDirectId?.takeUnless { it in rejectedIds }
-        if (directId != null && confirmedId == null && track.title.isNotBlank() &&
+        val isTrusted = trustedVideoId != null && rawDirectId == trustedVideoId
+        val directId = rawDirectId?.takeUnless { !isTrusted && it in rejectedIds }
+        if (directId != null && !isTrusted && confirmedId == null && track.title.isNotBlank() &&
             !storedVideoIdStillDescribesTrack(directId, track, previewUrl, beatTrackKey)
         ) {
             // Poisoned stored id: discard it and rematch through the strict search
@@ -9525,7 +9833,7 @@ class MusicPlayer @Inject constructor(
             var entry = try {
                 resolveYoutubeEntry(identity, track.durationMs, claimPlayback, requestedQuality)
             } catch (failure: Throwable) {
-                if (failure is CancellationException || !isDeadVideoIdFailure(failure) || track.title.isBlank()) {
+                if (failure is CancellationException || !isDeadVideoIdFailure(failure) || track.title.isBlank() || isTrusted) {
                     throw failure
                 }
                 return resolveRematchedYoutubeStream(track, directId, claimPlayback, requestedQuality)
@@ -9550,7 +9858,7 @@ class MusicPlayer @Inject constructor(
             // Synchronous /player videoDetails verification: even if fetchSongDetails timed out or
             // track.durationMs was poisoned at import time, reject any stream whose actual YouTube
             // title/author/take does not describe this track!
-            if (confirmedId == null &&
+            if (confirmedId == null && !isTrusted &&
                 !doesYoutubeStreamDescribeTrack(
                     track = track,
                     videoId = directId,
@@ -9577,7 +9885,7 @@ class MusicPlayer @Inject constructor(
             val expectedDurMs = track.durationMs?.takeIf { it > 0L && it != 210_000L }
                 ?: iTunesSearchClient.peekCachedMatch(track.title, track.artist)?.trackTimeMillis?.takeIf { it > 0L }
             val streamDurMs = entry.durationMs?.takeIf { it > 0L }
-            if (confirmedId == null && track.title.isNotBlank() && expectedDurMs != null && streamDurMs != null) {
+            if (confirmedId == null && !isTrusted && track.title.isNotBlank() && expectedDurMs != null && streamDurMs != null) {
                 val hasExternalOrigin = !track.spotifyId.isNullOrBlank() ||
                     !track.isrc.isNullOrBlank() ||
                     !track.previewUrl.isNullOrBlank()
@@ -11923,6 +12231,7 @@ class MusicPlayer @Inject constructor(
         losslessBudget: LosslessBudget = LosslessBudget.Interactive,
         claimPlayback: Boolean = true,
         allowLocalDownloads: Boolean = true,
+        playlistId: String? = null,
     ): ResolvedStream {
         runCatching { streamResolutionWakeLock?.acquire(60_000L) }
         try {
@@ -11936,6 +12245,7 @@ class MusicPlayer @Inject constructor(
                         losslessBudget = losslessBudget,
                         claimPlayback = claimPlayback,
                         allowLocalDownloads = allowLocalDownloads,
+                        playlistId = playlistId,
                     )
                 } catch (error: Throwable) {
                     if (error is CancellationException &&
@@ -12705,6 +13015,7 @@ class MusicPlayer @Inject constructor(
             queue = queue,
             currentIndex = player.currentMediaItemIndex.takeIf { player.mediaItemCount > 0 } ?: -1,
             sourceLabel = previous.sourceLabel,
+            sourcePlaylistId = previous.sourcePlaylistId,
             isEndlessQueue = discoverQueueActive || radioQueueActive,
             isPlaying = isPlayingState,
             isBuffering = isBuffering,
@@ -13265,6 +13576,21 @@ internal fun com.lastwave.app.playback.resolve.StreamCache.toPlayerStream(): Mus
         expiresAtEpochMs = ytStream.expiresAtEpochMs,
         userAgent = ytStream.userAgent,
     )
+}
+
+/** Best-effort container/MIME guess for a manually entered audio URL. */
+internal fun guessAudioMimeType(url: String): String {
+    val path = url.substringBefore('?').substringBefore('#').lowercase()
+    return when {
+        path.endsWith(".m3u8") || path.contains("m3u8") -> "application/x-mpegURL"
+        path.endsWith(".mp3") -> "audio/mpeg"
+        path.endsWith(".m4a") || path.endsWith(".mp4") || path.endsWith(".aac") -> "audio/mp4"
+        path.endsWith(".flac") -> "audio/flac"
+        path.endsWith(".ogg") || path.endsWith(".opus") -> "audio/ogg"
+        path.endsWith(".wav") -> "audio/wav"
+        path.endsWith(".webm") -> "audio/webm"
+        else -> "audio/mpeg"
+    }
 }
 
 internal fun PlayableTrack.mediaIdKey(): String = when {

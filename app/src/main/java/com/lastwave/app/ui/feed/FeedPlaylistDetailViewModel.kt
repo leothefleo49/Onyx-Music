@@ -533,7 +533,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         tracks: List<YouTubeMusicTrack>,
         startIndex: Int = 0,
         startShuffled: Boolean = false,
-        preserveStartIndex: Boolean = false,
+        preserveStartIndex: Boolean = true,
     ) {
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist ?: return
         if (tracks.isEmpty()) return
@@ -544,6 +544,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             sourceLabel = playlist.title.ifBlank { "Feed mix" },
             startShuffled = startShuffled,
             preserveStartIndex = preserveStartIndex,
+            sourcePlaylistId = playlist.id,
         )
     }
 
@@ -601,6 +602,7 @@ class FeedPlaylistDetailViewModel @Inject constructor(
             startIndex = playable.indices.random(),
             sourceLabel = playlist.title.ifBlank { "Feed mix" },
             startShuffled = true,
+            sourcePlaylistId = playlist.id,
         )
     }
 

@@ -1,224 +1,58 @@
 <div align="center">
 
-<img src="LastWave_Desktop_v7_1440p.png" alt="LastWave Desktop Banner" width="100%" style="border-radius: 16px;" />
+# Onyx Music Desktop
 
-<h1>LastWave</h1>
+**The native Windows desktop companion to [Onyx Music](https://github.com/leothefleo49/Onyx-Music) — Tauri 2 + Svelte + Rust, with the Onyx Hub / Web PWA server bundled inside.**
 
-**YouTube Client built with Rust & Tauri — infinite customization via community plugins.**
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/Tauri_v2-24C8D8?style=for-the-badge&logo=tauri&logoColor=white" alt="Tauri v2" />
-  <img src="https://img.shields.io/badge/Svelte-FF3E00?style=for-the-badge&logo=svelte&logoColor=white" alt="Svelte" />
-  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-blueviolet?style=for-the-badge" alt="Platforms" />
-  <a href="https://github.com/Clash-Projects/LastWave-Desktop/releases"><img src="https://img.shields.io/github/v/release/Clash-Projects/LastWave-Desktop?style=for-the-badge&color=brightgreen" alt="Latest Release" /></a>
-</p>
-
-<br/>
-
-<p align="center">
-  <a href="https://t.me/clashprojects" target="_blank"><img src="docs/badges/btn_telegram_support.svg" alt="Telegram Support" height="42" /></a>
-  <a href="https://t.me/MaterialYouApp" target="_blank"><img src="docs/badges/btn_telegram_channel.svg" alt="Telegram Channel" height="42" /></a>
-  <a href="https://discord.gg/DmyM2p2fMe" target="_blank"><img src="docs/badges/btn_discord.svg" alt="Discord Community" height="42" /></a>
-</p>
+[**Download for Windows**](https://github.com/leothefleo49/Onyx-Music/releases/latest) · [Main repository](https://github.com/leothefleo49/Onyx-Music) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music-Callback/)
 
 </div>
 
----
+> [!IMPORTANT]
+> **This repository (`leothefleo49/Onyx-Music-Desktop`) is archived.** Onyx Music Desktop now lives in the single active monorepo **[`leothefleo49/Onyx-Music`](https://github.com/leothefleo49/Onyx-Music)** under [`desktop/`](https://github.com/leothefleo49/Onyx-Music/tree/main/desktop), is built alongside the Android app and Hub, and ships **every release** from [Onyx-Music Releases](https://github.com/leothefleo49/Onyx-Music/releases). This repo is kept read-only for history; the last standalone release here was `v1.6.27`.
 
-## Overview
+## Why are there two GitHub repositories (and two GitHub Pages)?
 
-LastWave Desktop is a fast, native desktop YouTube Music client built with **Rust**, **Tauri v2**, and **Svelte** for Windows, Linux, and macOS. It delivers high-fidelity audio playback, native YouTube video playback up to **4K**, and a fluid interface that adapts to your music.
+- **`Onyx-Music`** — the one active repository: Android app, Desktop app, Hub + Web PWA, and all release assets (APKs, AAB, Windows setup/MSI/portable ZIP, Hub EXE, source ZIP, `latest.json`, checksums).
+- **`Onyx-Music-Desktop`** (this repo) — archived desktop-only history. Nothing new is published here; it points to the main repo so nobody downloads an outdated build by mistake.
+- **`Onyx-Hub`** — archived original home of the Hub/PWA server, kept as a v0.2.8 release mirror and linked to the main repo.
+- The **two GitHub Pages** are separate from the repos: <https://leothefleo49.github.io/Onyx-Music/> is the project landing page, and <https://leothefleo49.github.io/Onyx-Music-Callback/> is the tiny Last.fm OAuth redirect that has to stay at its original URL. They link to one another.
 
-For audio lovers, LastWave Desktop packs Bit-Perfect audio output, Lossless FLAC addon support, 15-band parametric equalizer, smooth Automix transitions, Spotify Canvas & integration, and real-time synchronized lyrics, all in a lightweight desktop application.
+## What Onyx Music Desktop includes
 
----
+| Area | Highlights |
+| --- | --- |
+| **Playback** | Stream tracks and videos from YouTube Music, native video playback, background audio with system media controls, skip silence, sleep timer, reliable queue &amp; shuffle (clicked song always plays first). |
+| **Multi-source audio** | High-quality streaming and downloads with fallbacks — YouTube Music, lossless add-on providers, Audius and SoundCloud — plus a manual audio source picker per song / playlist, clean-version matching, and local `.lrc` lyrics files. |
+| **Audiophile audio** | libmpv-based playback, Bit-Perfect output, Lossless FLAC add-on support, 15-band parametric EQ + AutoEQ presets, ReplayGain / LUFS normalization, tempo &amp; pitch, Automix transitions. |
+| **Lyrics &amp; visuals** | Millisecond-synced lyrics (line + word timing), romanization, translation, multiple lyrics providers per song/playlist, album art, Canvas/animated backgrounds, Fluent / WinUI-inspired glass UI with light, dark and pure-black themes. |
+| **Library &amp; sync** | Full library management, Spotify account login / liked songs / generated playlist merge, public playlist import (Spotify, Apple Music, YouTube Music), local &amp; cloud playlists, custom tags and cover art, and **Onyx Hub sync** with Android and the Web PWA (playlists, Liked Songs order, settings, playback, downloads). |
+| **Overrides** | Every per-song setting can also be set per playlist, with user-selectable priority (song wins vs playlist wins) and playlist-only per-song overrides — synced with the main repo's data model. |
+| **Jam &amp; social** | Listen together in real time by room code or via nearby discovery (the Desktop host broadcasts its open Jam room on the LAN so nearby phones and browsers can join), in-room chat, Discord Rich Presence, Last.fm scrobbling. |
+| **Bundled Hub + PWA** | The Windows installer bundles **Onyx Hub 0.2.8** with the embedded **Onyx Web PWA** so iPhone/iPad/Mac/other devices can sync and Jam with you. |
 
-## Features
+## Install
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
+Download the latest Windows x64 build from the [Onyx-Music releases page](https://github.com/leothefleo49/Onyx-Music/releases/latest):
 
-#### Playback
-- Stream any track or video from YouTube Music
-- Native YouTube video playback up to 4K
-- Background audio playback & system media controls
-- High-res audio downloads with embedded metadata & `.lrc` lyrics
-- Download & cache for offline listening
-- Skip silence & sleep timer
+- `Onyx-Music-Desktop-<version>-x64-setup.exe` — installer
+- `Onyx-Music-Desktop-<version>-x64.msi` — MSI package
+- `Onyx-Music-Desktop-<version>-x64-portable.zip` — portable build (keep `assets/` and `libmpv/` beside `lastwave.exe`)
+- `latest.json` — auto-updater manifest (the app also updates itself from Onyx-Music releases)
 
-</td>
-    <td width="50%" valign="top">
+## Build from source
 
-#### Audio
-- Bit-Perfect audio output (direct hardware bypass)
-- Lossless FLAC addon support (up to 24-bit Hi-Res)
-- 15-band Parametric Equalizer & AutoEQ presets
-- Smart Automix transitions & smooth crossfade
-- Audio normalization (ReplayGain / LUFS)
-- Real-time tempo & pitch control
-
-</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-
-#### Lyrics & Discovery
-- Live millisecond-synchronized lyrics (LRCLIB)
-- Lyrics romanization for non-Latin scripts (Japanese, Korean, etc.)
-- Multi-language lyrics translation
-- Spotify Canvas & animated video backgrounds
-- Personalized quick picks, mood radios & genre discovery
-- Search songs, albums, artists, videos, and playlists
-
-</td>
-    <td width="50%" valign="top">
-
-#### Library & Account
-- Full library management & offline cached library
-- Spotify Integration (Account login, Liked Songs sync & deep links)
-- Import public playlists from Spotify & Apple Music
-- YouTube Music account login & bidirectional sync
-- Local & cloud playlists with custom reordering
-- Custom audio tag editing & cover art selection
-
-</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-
-#### Social
-- Listen together with friends in real-time
-- Built-in Last.fm scrobbler with background tracking
-- Safe Discord Rich Presence with live album art
-- Export and share lyrics as aesthetic quote cards
-
-</td>
-    <td width="50%" valign="top">
-
-#### Interface
-- Clean WinUI & Fluent design interface
-- Real-time acrylic blur and backdrop refraction
-- Dynamic color theming + preset palettes
-- Light, Dark, and Pure Black modes
-- Global media hotkeys & mini-player
-
-</td>
-  </tr>
-</table>
-
----
-
-## Getting Started
-
-### Installation
-
-| Channel | Source | Compatibility |
-|:---|:---|:---|
-| **Windows** | [GitHub Releases](https://github.com/Clash-Projects/LastWave-Desktop/releases) | Windows 10 & 11 (.exe / .msix installer) |
-| **Linux** | [GitHub Releases](https://github.com/Clash-Projects/LastWave-Desktop/releases) | AppImage / Flatpak / deb packages |
-| **macOS** | [GitHub Releases](https://github.com/Clash-Projects/LastWave-Desktop/releases) | Apple Silicon & Intel — Universal (.zip) |
-| **Android App** | [LastWave-Native](https://github.com/Clash-Projects/LastWave-Native) | Official mobile client for Android devices |
-
-### Quick Setup
-
-1. Download and run the installer for your operating system.
-2. *(Optional)* Navigate to **Settings → Audio** to configure:
-   - **Bit-Perfect Output:** Enable exclusive output mode for bit-perfect audio.
-   - **Equalizer Presets:** Apply parametric EQ curves or headphone correction.
-   - **Lossless Addons:** Enable the modular addon service for Hi-Res FLAC playback.
-3. Start streaming music, exploring smart radios, and enjoying synced lyrics!
-
----
-
----
-
-## Plugins & Infinite Customization
-
-LastWave Desktop is built for **infinite customization** through its plugin and theme ecosystem. You can extend the player with custom themes, UI layouts, lyrics providers, scrobblers, and audiophile addons.
-
-- **Official Plugin & Theme Repository:** [Clash-Projects/lastwave-plugins](https://github.com/Clash-Projects/lastwave-plugins) — browse community plugins, install custom themes, or follow the guide to build your own.
-
----
-
-## Building from Source
-
-### Prerequisites
-- **Rust:** Stable toolchain via [rustup](https://rustup.rs/)
-- **Bun:** Latest version via [bun.sh](https://bun.sh/)
-- **System Dependencies:** Visual Studio C++ Build Tools (Windows), `libwebkit2gtk-4.1-dev` & `libmpv-dev` (Linux), or Xcode Command Line Tools (macOS)
-
-### Build Instructions
+Prerequisites: Rust stable, Bun, Visual Studio C++ Build Tools (Windows), and libmpv as staged by the build script.
 
 ```bash
-# Clone the repository
-git clone https://github.com/Clash-Projects/LastWave-Desktop.git
-cd LastWave-Desktop
-
-# Install frontend dependencies
+git clone https://github.com/leothefleo49/Onyx-Music.git
+cd Onyx-Music/desktop
 bun install --frozen-lockfile
-
-# Build release bundle for your platform
 bun run tauri build
 ```
 
-> [!TIP]
-> For local development with hot reload, run `bun run tauri dev`.
+For development with hot reload: `bun run tauri dev`.
 
----
+## Credits &amp; license
 
-## Support the Project
-
-If LastWave has been useful to you, consider supporting its development.
-
-<div align="left">
-  <table style="margin: 0 auto; border-collapse: collapse; border: none;">
-    <tr>
-      <td align="center" style="padding: 15px; border: none;">
-        <a href="https://buymeacoffee.com/ajisth" target="_blank" style="text-decoration:none;"><img src="docs/badges/bmac.png" alt="Buy Me A Coffee" width="140" style="border-radius: 12px; box-shadow: 0 8px 16px rgba(0,0,0,0.2);"/></a>
-      </td>
-      <td align="center" style="padding: 15px; border: none;">
-        <a href="https://buymeachai.ezee.li/ajisth69" target="_blank" style="text-decoration:none;"><img src="docs/badges/upi.png" alt="UPI (Buy Me A Chai)" width="140" style="border-radius: 12px; box-shadow: 0 8px 16px rgba(0,0,0,0.2);"/></a>
-      </td>
-      <td align="center" style="padding: 15px; border: none;">
-        <a href="https://github.com/sponsors/ajisth69" target="_blank" style="text-decoration:none;"><img src="docs/badges/github_sponsors.svg" alt="GitHub Sponsors" width="140" style="border-radius: 12px; box-shadow: 0 8px 16px rgba(0,0,0,0.2);"/></a>
-      </td>
-    </tr>
-  </table>
-</div>
-
----
-
-## Acknowledgements
-
-LastWave Desktop is made possible thanks to these open-source projects:
-
-- **[media_kit](https://github.com/media-kit/media-kit)** — Audio playback engine powered by libmpv
-- **[Limusic](https://github.com/chenyandian/Limusic)** — InnerTube client registry & stream resolution fast path
-- **[ytm-rs](https://github.com/grapedjuice/ytm-rs)** — QuickJS stream cipher & n-challenge resolver architecture
-- **[LRCLIB](https://lrclib.net/)** — Real-time millisecond-synchronized lyrics database
-- **[NewPipe](https://github.com/TeamNewPipe/NewPipeExtractor)** — Signature decipher patterns & extraction logic
-- **[Tauri](https://v2.tauri.app/)** — Rust-powered cross-platform desktop framework
-
----
-
-## Contributors
-
-LastWave wouldn't be possible without our incredible community of contributors. Thank you for making it better every day!
-
-<p align="center">
-  <a href="https://github.com/Clash-Projects/LastWave-Desktop/graphs/contributors">
-    <img src="https://contrib.rocks/image?repo=Clash-Projects/LastWave-Desktop" alt="Contributors" />
-  </a>
-</p>
-
----
-
-## Disclaimer
-
-LastWave is an open-source, non-commercial application developed strictly for educational and research purposes.
-
-- **No Affiliation:** This project is not affiliated with, funded, authorized, endorsed by, or in any way associated with Google LLC, YouTube, YouTube Music, Spotify, Apple Inc., Last.fm, or any of their subsidiaries.
-- **Content Delivery:** LastWave does not host, store on private servers, or distribute copyrighted media. All playback streams and metadata are resolved directly from public endpoints.
-- **Trademarks:** All product names, logos, trademarks, and registered trademarks belong to their respective owners.
+GNU General Public License v3.0 (GPL-3.0). Onyx Music Desktop is derived from the LastWave Desktop project and builds on open-source work including [Tauri](https://v2.tauri.app/), [media_kit](https://github.com/media-kit/media-kit) / libmpv, [Limusic](https://github.com/chenyandian/Limusic), [ytm-rs](https://github.com/grapedjuice/ytm-rs), [LRCLIB](https://lrclib.net/) and [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor). Not affiliated with YouTube, Google, Spotify, Apple or Last.fm.

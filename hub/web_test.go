@@ -24,7 +24,7 @@ func TestWebAppRoutes(t *testing.T) {
 		{"/app/index.html", http.StatusOK, "text/html", "/app/app.js"},
 		{"/app/app.js", http.StatusOK, "text/javascript", "onyx_web_session_v1"},
 		{"/app/app.css", http.StatusOK, "text/css", ".player"},
-		{"/app/sw.js", http.StatusOK, "text/javascript", "onyx-web-v1"},
+		{"/app/sw.js", http.StatusOK, "text/javascript", "onyx-web-v2"},
 		{"/app/manifest.webmanifest", http.StatusOK, "application/manifest+json", "standalone"},
 		{"/app/icon-192.png", http.StatusOK, "image/png", ""},
 		{"/app/icon-512.png", http.StatusOK, "image/png", ""},

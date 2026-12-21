@@ -50,6 +50,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/diagnostics", s.withAuth(s.handleDiagnosticsUpload))
 	mux.HandleFunc("GET /api/v1/diagnostics", s.handleDiagnosticsList)
 	mux.HandleFunc("GET /api/v1/diagnostics/{name}", s.handleDiagnosticsGet)
+	mux.HandleFunc("GET /api/v1/jam/nearby", s.withAuth(s.handleJamNearby))
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	mux.HandleFunc("POST /api/v1/blobs/init", s.withAuth(s.handleBlobInit))
 	mux.HandleFunc("PUT /api/v1/blobs/upload/{id}", s.handleBlobUpload)

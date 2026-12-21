@@ -129,6 +129,51 @@ class TrackLikeController @Inject constructor(
     /** Idempotent local like for artwork double-tap: it never unlikes. */
     suspend fun like(track: PlayableTrack): Boolean = setLiked(track, true)
 
+    /**
+     * One-click bulk like (playlist "Like all songs"). Adds every track that is
+     * not already liked to Liked Songs in one write, queues YouTube Music like
+     * intents in one journal write, and mirrors to Spotify / Last.fm like a
+     * single heart tap. Returns how many tracks were newly liked.
+     */
+    suspend fun likeAll(tracks: List<PlayableTrack>): Int {
+        if (tracks.isEmpty()) return 0
+        var added = 0
+        val online = ArrayList<com.lastwave.app.data.generate.GeneratedTrack>(tracks.size)
+        for (track in tracks) {
+            val localUrl = deviceLocalUrl(track)
+            if (localUrl != null) {
+                val wasLiked = runCatching { localOfflineRepository.isLiked(localUrl) }.getOrDefault(false)
+                val ok = runCatching { localOfflineRepository.setLiked(localUrl, true) }.isSuccess
+                if (ok && !wasLiked) added++
+                continue
+            }
+            if (!isLiked(track)) online += track.toGeneratedTrack()
+        }
+        if (online.isNotEmpty()) {
+            val newlyLiked = likedSongsManager.likeAll(online)
+            added += newlyLiked.size
+            if (newlyLiked.isNotEmpty()) {
+                val newlyMarkers = newlyLiked.flatMapTo(HashSet()) { it.likedMarkers() }
+                val played = tracks.filter { track ->
+                    val gen = track.toGeneratedTrack()
+                    val markers = gen.likedMarkers()
+                    markers.any { it in newlyMarkers }
+                }
+                for (track in played) {
+                    runCatching { spotifyLikedSongsSync.onLocalLikeChanged(track, true) }
+                    runCatching {
+                        scrobbleSyncEngine.setTrackLoved(
+                            artist = track.artist,
+                            title = track.title,
+                            loved = true,
+                        )
+                    }
+                }
+            }
+        }
+        return added
+    }
+
     /** Idempotent media rating / explicit like command with instant optimistic UI. */
     suspend fun setLiked(track: PlayableTrack, liked: Boolean): Boolean {
         val localUrl = deviceLocalUrl(track)

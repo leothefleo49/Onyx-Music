@@ -1382,7 +1382,8 @@
     me: { id: '', name: '', isHost: false, isCoHost: false },
     snap: null, roomMode: 'host_only', playback: null, people: [], queue: [], chat: [],
     userWantsPlay: false, applying: false, ytVideoId: '', applyingTimer: null, ytError: '',
-    lastPingAt: 0
+    lastPingAt: 0,
+    nearby: [], nearbyScanning: false, nearbyAutoJoined: {}, autoJoinSuppressUntil: 0, lastNearbyScanAt: 0
   };
   function jamTrackId(t) { return t && (t.id || t.video_id || t.videoId) || ''; }
   function jamRoomMode() { return (jam.snap && jam.snap.room_mode) || jam.roomMode || 'host_only'; }
@@ -1418,9 +1419,12 @@
     var wasActive = jam.active;
     jam.joined = false; jam.active = false;
     if (jam.ws) {
-      try { if (jam.ws.readyState === 1) jam.ws.send(JSON.stringify({ type: 'leave_room', payload: {} })); } catch (e) {}
-      try { jam.ws.onclose = null; jam.ws.close(); } catch (e) {}
+      var oldWs = jam.ws;
       jam.ws = null;
+      try { oldWs.onclose = null; } catch (e) {}
+      try { if (oldWs.readyState === 1) oldWs.send(JSON.stringify({ type: 'leave_room', payload: {} })); } catch (e) {}
+      // Give the leave frame a moment to flush before closing the socket.
+      setTimeout(function () { try { oldWs.close(); } catch (e) {} }, 80);
     }
     clearTimeout(jam.reconnectTimer);
     clearTimeout(jam.applyingTimer);
@@ -1438,7 +1442,70 @@
     updateYtSlot();
     if (state.currentView === 'library') renderPlaylistDetail();
     else if (state.currentView === 'downloads') renderDownloads();
-    if (wasActive && !silent) toast('Left the Jam room');
+    if (wasActive && !silent) {
+      jam.autoJoinSuppressUntil = Date.now() + 30000;
+      toast('Left the Jam room');
+      setTimeout(scanJamNearby, 350);
+    }
+  }
+  function renderJamNearby(rooms, scanning) {
+    var box = $('jam-nearby');
+    if (!box) return;
+    clear(box);
+    if (!rooms || !rooms.length) {
+      box.appendChild(el('div', 'msg sys', scanning ? 'Looking for nearby rooms\u2026' : 'No nearby Onyx rooms found. Create one on a device on this Wi-Fi or join with a code.'));
+      return;
+    }
+    rooms.forEach(function (r) {
+      var row = el('div', 'nearby-row');
+      var body = el('div', 'track-body');
+      body.appendChild(el('div', 'track-title', r.room || ((r.host || 'Nearby host') + "'s room")));
+      body.appendChild(el('div', 'track-artist', (r.host || 'Nearby') + ' \u2022 ' + r.code + ' \u2022 ' + (r.mode === 'collaborative' ? 'Open DJ' : 'Host only')));
+      row.appendChild(body);
+      var btn = el('button', 'btn small primary', 'Join');
+      btn.type = 'button';
+      btn.addEventListener('click', function () { jamJoinNearby(r); });
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  }
+  function jamJoinNearby(r) {
+    var n = $('jam-name');
+    var name = (n && n.value.trim()) || '';
+    if (!name) { try { name = localStorage.getItem(JAM_NAME_KEY) || ''; } catch (e) {} }
+    if (!name) name = 'Listener';
+    if (n && !n.value.trim()) n.value = name;
+    jam.nearbyAutoJoined[r.code] = true;
+    joinJam(r.code, name);
+  }
+  function scanJamNearby() {
+    if (!state.session || jam.active || jam.nearbyScanning) return;
+    var view = $('jam-view'), wrap = $('jam-nearby-wrap');
+    if (!view || view.classList.contains('hidden') || !wrap) return;
+    jam.nearbyScanning = true;
+    jam.lastNearbyScanAt = Date.now();
+    renderJamNearby(jam.nearby || [], true);
+    api('/api/v1/jam/nearby').then(function (res) {
+      jam.nearbyScanning = false;
+      var rooms = (res && Array.isArray(res.rooms)) ? res.rooms : [];
+      jam.nearby = rooms;
+      renderJamNearby(rooms, false);
+      if (rooms.length === 1 && !jam.active && state.session) {
+        var codeEl = $('jam-code'), nameEl = $('jam-name');
+        var codeEntered = codeEl && codeEl.value.trim();
+        var name = (nameEl && nameEl.value.trim()) || '';
+        if (!name) { try { name = localStorage.getItem(JAM_NAME_KEY) || ''; } catch (e) {} }
+        var r = rooms[0];
+        if (!codeEntered && name && !jam.nearbyAutoJoined[r.code] && Date.now() >= (jam.autoJoinSuppressUntil || 0)) {
+          jam.nearbyAutoJoined[r.code] = true;
+          if (nameEl && !nameEl.value.trim()) nameEl.value = name;
+          joinJam(r.code, name);
+        }
+      }
+    }).catch(function () {
+      jam.nearbyScanning = false;
+      renderJamNearby(jam.nearby || [], false);
+    });
   }
   function jamConnect() {
     if (!jam.joined) return;
@@ -1488,12 +1555,24 @@
         applyJamPlayback(jam.playback, 'sync');
         break;
       case 'sync_playback':
-        jam.playback = p;
-        if (Array.isArray(p.queue)) jam.queue = p.queue;
+        // Server playback_action broadcasts use { action, track, position_ms,
+        // is_playing, server_time_ms } — the same shape as `track`, not the
+        // `current_track` snapshot field. Merge the action into the snapshot
+        // instead of replacing it, otherwise every host action looked like an
+        // empty room and the web player stopped.
+        var action = p.action || 'sync';
+        var nextPlayback = jam.playback ? Object.assign({}, jam.playback) : {};
+        if (p.track) nextPlayback.current_track = p.track;
+        if (typeof p.position_ms === 'number') nextPlayback.position_ms = p.position_ms;
+        if (typeof p.is_playing === 'boolean') nextPlayback.is_playing = p.is_playing;
+        nextPlayback.server_time_ms = Number(p.server_time_ms) || Date.now();
+        if (typeof p.revision === 'number') nextPlayback.revision = p.revision;
+        if (Array.isArray(p.queue)) { nextPlayback.queue = p.queue; jam.queue = p.queue; }
+        jam.playback = nextPlayback;
         jamRenderPlayback();
-        jamRenderQueue();
         jamRenderMode();
-        applyJamPlayback(p, p.action || 'sync');
+        jamRenderQueue();
+        applyJamPlayback(nextPlayback, action);
         break;
       case 'queue_updated':
         jam.queue = Array.isArray(p.queue) ? p.queue : [];
@@ -1575,6 +1654,8 @@
   function jamAction(name, extra) {
     if (!jamCanControl()) { toast('Only the host can control this room'); return; }
     var payload = { action: name, position_ms: Math.round(jamCurrentPosition()), client_time_ms: Date.now() };
+    if (name === 'play') payload.is_playing = true;
+    else if (name === 'pause') payload.is_playing = false;
     if (extra) Object.keys(extra).forEach(function (k) { payload[k] = extra[k]; });
     if (!jamSend('playback_action', payload)) toast('Not connected to the room');
   }
@@ -1665,7 +1746,7 @@
     }
   }
   function renderJamView() {
-    if (jam.active) { jamRenderAll(); } else jamRenderView();
+    if (jam.active) { jamRenderAll(); } else { jamRenderView(); scanJamNearby(); }
   }
   function jamRenderMeta() {
     $('jam-room-pill').textContent = jam.code ? 'Room ' + jam.code : 'Room';
@@ -2023,6 +2104,7 @@
       e.preventDefault();
       joinJam($('jam-code').value, $('jam-name').value);
     });
+    on($('jam-nearby-refresh'), 'click', function () { jam.nearbyAutoJoined = {}; scanJamNearby(); });
     on($('jam-code'), 'input', function (e) { e.target.value = String(e.target.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12); });
     on($('jam-leave'), 'click', function () { jamLeave(false); });
     on($('jam-enable'), 'click', jamEnableAudio);
@@ -2118,6 +2200,11 @@
     if (state.session && state.currentView === 'account') {
       otherNowCounter++;
       if (otherNowCounter % 2 === 0) refreshOtherNow();
+    }
+    // 4) Nearby Jam discovery while on the Jam join screen
+    if (state.session && state.currentView === 'jam' && !jam.active && document.visibilityState === 'visible' &&
+        Date.now() - (jam.lastNearbyScanAt || 0) >= 6000) {
+      scanJamNearby();
     }
   }
 

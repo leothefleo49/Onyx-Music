@@ -5,6 +5,9 @@ import com.google.common.truth.Truth.assertThat
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
 class ZeroVolumePlaybackObserverTest {
@@ -42,7 +45,7 @@ class ZeroVolumePlaybackObserverTest {
     }
 
     @Test
-    fun `attempting to press Play while volume is zero and pauseOnZeroVolume enabled blocks playback and emits snackbar event`() {
+    fun `attempting to press Play while volume is zero and pauseOnZeroVolume enabled blocks playback and emits snackbar event`() = runTest {
         var enabled = true
         val currentVolume = 0
 
@@ -56,11 +59,20 @@ class ZeroVolumePlaybackObserverTest {
             initialVolume = currentVolume,
         )
 
+        // The snackbar flow has replay = 0 so a stale message (for example one
+        // shown on speakers before the car connected) never resurfaces later.
+        // An active collector therefore has to be listening when Play is blocked.
+        val received = mutableListOf<String>()
+        val collector = launch(UnconfinedTestDispatcher(testScheduler)) {
+            observer.snackbarEvent.collect { received += it }
+        }
         val shouldBlock = observer.shouldBlockPlayAction()
 
         assertThat(shouldBlock).isTrue()
-        val emitted = observer.snackbarEvent.replayCache.firstOrNull()
-        assertThat(emitted).isEqualTo("Increase volume idiot !")
+        assertThat(received).containsExactly("Increase volume idiot !")
+        // Nothing is cached for a future collector to replay.
+        assertThat(observer.snackbarEvent.replayCache).isEmpty()
+        collector.cancel()
     }
 
     @Test

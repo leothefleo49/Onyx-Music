@@ -43,7 +43,9 @@ class PlaylistImportManager @Inject constructor(
                 artist = yt.artist,
                 album = yt.album,
                 artworkUrl = yt.artworkUrl,
+                durationMs = yt.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
                 url = "https://music.youtube.com/watch?v=${yt.videoId}",
+                isExplicit = yt.isExplicit,
             )
         }
 
@@ -76,7 +78,9 @@ class PlaylistImportManager @Inject constructor(
                 artist = yt.artist,
                 album = yt.album,
                 artworkUrl = yt.artworkUrl,
+                durationMs = yt.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
                 url = "https://music.youtube.com/watch?v=${yt.videoId}",
+                isExplicit = yt.isExplicit,
             )
         }.distinctSongs()
         if (tracks.isEmpty()) return@withContext playlistRepository.ensureLikedSongs()

@@ -186,6 +186,8 @@ internal data class PersistedPlaybackSession(
     val currentIndex: Int,
     val positionMs: Long,
     val sourceLabel: String = "Onyx",
+    /** Playlist id when this queue was started from a playlist (drives playlist overrides). */
+    val sourcePlaylistId: String? = null,
     val isEndlessQueue: Boolean = false,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
@@ -207,6 +209,8 @@ data class MusicPlayerState(
     val queue: List<PlayableTrack> = emptyList(),
     val currentIndex: Int = -1,
     val sourceLabel: String = "Onyx",
+    /** Playlist id when this queue was started from a playlist (drives playlist overrides). */
+    val sourcePlaylistId: String? = null,
     val isEndlessQueue: Boolean = false,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,

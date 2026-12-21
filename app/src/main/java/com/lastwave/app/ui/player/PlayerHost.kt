@@ -1077,6 +1077,9 @@ internal fun ExpandedPlayer(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val trackOverrides by viewModel.trackOverrides.collectAsStateWithLifecycle()
     val albumOverrides by viewModel.albumOverrides.collectAsStateWithLifecycle()
+    val playlistOverrides by viewModel.playlistOverrides.collectAsStateWithLifecycle()
+    val playlistTrackOverrides by viewModel.playlistTrackOverrides.collectAsStateWithLifecycle()
+    val overridePriority by viewModel.overridePriority.collectAsStateWithLifecycle()
     val likedTrackKeys by viewModel.likedTrackKeys.collectAsStateWithLifecycle()
     val currentTrack = state.current
     val currentOverride = currentTrack?.let {
@@ -1084,22 +1087,36 @@ internal fun ExpandedPlayer(
             com.lastwave.app.data.local.trackOverrideKey(it.title, it.artist, it.videoId)
         ]
     }
+    // Effective override = song vs playlist layer (per OverridePriority), then
+    // any per-song override scoped to the playlist that is currently playing.
+    val currentPlaylistId = state.sourcePlaylistId?.takeIf { it.isNotBlank() }
+    val currentEffectiveOverride = currentTrack?.let { track ->
+        val key = com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+        com.lastwave.app.data.local.resolveEffectiveOverride(
+            track = currentOverride,
+            playlist = currentPlaylistId?.let { playlistOverrides[it] },
+            playlistTrack = currentPlaylistId?.let { pid ->
+                playlistTrackOverrides[com.lastwave.app.data.local.playlistTrackOverrideId(pid, key)]?.track
+            },
+            priority = overridePriority,
+        )
+    }
     val currentAlbumOverride = currentTrack?.album?.takeIf { it.isNotBlank() }?.let { albumName ->
         albumOverrides[com.lastwave.app.data.local.albumOverrideKey(albumName, currentTrack.artist)]
             ?: albumOverrides[com.lastwave.app.data.local.albumOverrideKey(albumName)]
             ?: albumOverrides.values.firstOrNull { it.album.equals(albumName, ignoreCase = true) }
     }
-    val effectivePlayMode = currentOverride?.defaultPlayMode
+    val effectivePlayMode = currentEffectiveOverride?.defaultPlayMode
         ?.takeIf { it != com.lastwave.app.data.local.DefaultPlayerMode.FOLLOW_GLOBAL }
         ?: currentAlbumOverride?.defaultPlayMode
         ?: com.lastwave.app.data.local.DefaultPlayerMode.FOLLOW_GLOBAL
-    val effectiveVideoDisabled = (currentOverride?.videoDisabled == true) ||
+    val effectiveVideoDisabled = (currentEffectiveOverride?.videoDisabled == true) ||
         (currentAlbumOverride?.videoDisabled == true) ||
         effectivePlayMode == com.lastwave.app.data.local.DefaultPlayerMode.NONE
-    val effectiveCanvasDisabled = (currentOverride?.canvasDisabled == true) ||
+    val effectiveCanvasDisabled = (currentEffectiveOverride?.canvasDisabled == true) ||
         (currentAlbumOverride?.canvasDisabled == true) ||
         effectivePlayMode == com.lastwave.app.data.local.DefaultPlayerMode.NONE
-    val effectiveAnimationsDisabled = (currentOverride?.animationsDisabled == true) ||
+    val effectiveAnimationsDisabled = (currentEffectiveOverride?.animationsDisabled == true) ||
         (currentAlbumOverride?.animationsDisabled == true) ||
         effectivePlayMode == com.lastwave.app.data.local.DefaultPlayerMode.NONE
     val effectiveFullBleed = when (effectivePlayMode) {

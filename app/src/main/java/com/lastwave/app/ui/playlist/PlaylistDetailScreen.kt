@@ -70,6 +70,7 @@ import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -79,6 +80,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
@@ -284,7 +286,25 @@ fun PlaylistDetailScreen(
     val isThisPlaylistActive = playbackState.sourceLabel == playlist.title
 
     var coverEditorOpen by remember { mutableStateOf(false) }
-    var shuffleRequested by remember(playlistId) { mutableStateOf(false) }
+    var showPlaylistSettings by remember(playlistId) { mutableStateOf(false) }
+    // Shuffle is remembered per playlist, so the pill can never disagree with
+    // what Play / row taps will do, and switching playlists never silently
+    // flips another playlist's shuffle off.
+    val shuffleMemoryKey = playlistId.toString()
+    var shuffleRequested by remember(playlistId) {
+        mutableStateOf(com.lastwave.app.playback.PlaylistShuffleMemory.isShuffled(context, shuffleMemoryKey))
+    }
+    val shuffleOn = if (isThisPlaylistActive) playbackState.shuffleEnabled else shuffleRequested
+    LaunchedEffect(isThisPlaylistActive, playbackState.shuffleEnabled, playlistId) {
+        if (isThisPlaylistActive) {
+            shuffleRequested = playbackState.shuffleEnabled
+            com.lastwave.app.playback.PlaylistShuffleMemory.setShuffled(
+                context,
+                shuffleMemoryKey,
+                playbackState.shuffleEnabled,
+            )
+        }
+    }
     var downloadToggleOn by remember(playlistId) { mutableStateOf(false) }
     var showRemoveDownloadsConfirm by remember(playlistId) { mutableStateOf(false) }
     var coverSelection by remember(playlistId) { mutableStateOf<List<String>>(emptyList()) }
@@ -486,15 +506,27 @@ fun PlaylistDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // Shuffle is a pure toggle (Spotify-style). It never starts
-                        // playback; the Play pill honors the selected mode.
-                        val shuffleOn = if (isThisPlaylistActive) playbackState.shuffleEnabled else shuffleRequested
+                        // playback; the Play pill and every row tap honor it.
                         FilledTonalIconButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                                 if (isThisPlaylistActive) {
-                                    musicPlayer.toggleShuffle()
+                                    val next = !playbackState.shuffleEnabled
+                                    musicPlayer.setShuffleEnabled(next)
+                                    shuffleRequested = next
+                                    com.lastwave.app.playback.PlaylistShuffleMemory.setShuffled(
+                                        context,
+                                        shuffleMemoryKey,
+                                        next,
+                                    )
                                 } else {
-                                    shuffleRequested = !shuffleRequested
+                                    val next = !shuffleRequested
+                                    shuffleRequested = next
+                                    com.lastwave.app.playback.PlaylistShuffleMemory.setShuffled(
+                                        context,
+                                        shuffleMemoryKey,
+                                        next,
+                                    )
                                 }
                             },
                             shape = CircleShape,
@@ -534,7 +566,9 @@ fun PlaylistDetailScreen(
                                         displayTracks.map(GeneratedTrack::toPlayableTrack),
                                         startIndex = 0,
                                         sourceLabel = currentSourceLabel,
-                                        startShuffled = shuffleRequested,
+                                        startShuffled = shuffleOn,
+                                        preserveStartIndex = true,
+                                        sourcePlaylistId = shuffleMemoryKey,
                                     )
                                 }
                             },
@@ -864,8 +898,9 @@ fun PlaylistDetailScreen(
                                         displayTracks.map(GeneratedTrack::toPlayableTrack),
                                         startIndex = safeIndex,
                                         sourceLabel = playlist.title,
-                                        startShuffled = playbackState.shuffleEnabled,
+                                        startShuffled = shuffleOn,
                                         preserveStartIndex = true,
+                                        sourcePlaylistId = shuffleMemoryKey,
                                     )
                                 }
                             },
@@ -1164,6 +1199,26 @@ fun PlaylistDetailScreen(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
                                     viewModel.downloadPlaylist(playlistId)
+                                    overflowMenuOpen = false
+                                },
+                            )
+                            if (playlist.mode != LIKED_SONGS_MODE && displayTracks.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Like all songs") },
+                                    leadingIcon = { Icon(Icons.Filled.Favorite, contentDescription = null) },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                        viewModel.likeAllSongs(playlistId)
+                                        overflowMenuOpen = false
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Playlist settings") },
+                                leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null) },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                    showPlaylistSettings = true
                                     overflowMenuOpen = false
                                 },
                             )
@@ -1584,14 +1639,26 @@ fun PlaylistDetailScreen(
         }
     }
 
+    if (showPlaylistSettings) {
+        com.lastwave.app.ui.common.PlaylistOverrideDialog(
+            playlistId = playlistId.toString(),
+            playlistTitle = playlist.title,
+            onDismiss = { showPlaylistSettings = false },
+        )
+    }
+
     // Track Context Menu
     menuTarget?.let { (sourceIndex, track) ->
         TrackContextMenuSheet(
             target = TrackMenuTarget.Track(track.name, track.artist, track.url),
             capabilities = TrackMenuCapabilities(showDeleteScrobble = true),
             // Keep the file path so menu actions play / add the local copy.
-            playableTrack = track.takeIf { it.isLocalFile() }?.toPlayableTrack(),
+            playableTrack = track.takeIf { it.isLocalFile() }?.toPlayableTrack() ?: track.toPlayableTrack(),
             playbackSourceLabel = playlist.title,
+            playlistOverrideContext = com.lastwave.app.ui.common.PlaylistOverrideContext(
+                playlistId = playlistId.toString(),
+                playlistTitle = playlist.title,
+            ),
             onDismiss = { menuTarget = null },
             onRemoveFromPlaylist = {
                 selectedPlaylistTrackIndex(playlist.tracks, sourceIndex, track)?.let { realIndex ->

@@ -408,6 +408,20 @@ class PlayerViewModel @Inject constructor(
         trackOverridesRepository.albumOverrides
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
+    /** Playlist-wide override layer keyed by playlist id. */
+    val playlistOverrides: StateFlow<Map<String, com.lastwave.app.data.local.PlaylistOverride>> =
+        trackOverridesRepository.playlistOverrides
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    /** Per-song overrides scoped to one playlist. */
+    val playlistTrackOverrides: StateFlow<Map<String, com.lastwave.app.data.local.PlaylistTrackOverride>> =
+        trackOverridesRepository.playlistTrackOverrides
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    val overridePriority: StateFlow<com.lastwave.app.data.local.OverridePriority> =
+        trackOverridesRepository.overridePriority
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.lastwave.app.data.local.OverridePriority.TRACK_WINS)
+
     val undoQueueSwitch: StateFlow<com.lastwave.app.playback.QueueSwitchUndoSnapshot?> =
         player.undoQueueSwitch
 
@@ -668,11 +682,10 @@ class PlayerViewModel @Inject constructor(
                     currentTrackLyricsKey = key
                     currentTrackLyricsSongIdentity = songIdentity
                     if (songChanged) {
-                        // A per-song source chosen from the lyrics sheet is a
+                        // A per-song / playlist source chosen from the lyrics sheet is a
                         // durable preference, not a one-session override.
                         val savedProvider = track?.let { t ->
-                            val key = com.lastwave.app.data.local.trackOverrideKey(t.title, t.artist, t.videoId)
-                            trackOverridesRepository.overrides.first()[key]?.lyricsProviderId
+                            runCatching { effectiveOverrideForTrack(t).lyricsProviderId }.getOrNull()
                         }?.let { com.lastwave.app.data.local.LyricsProvider.fromId(it) }
                             ?.takeIf { it != com.lastwave.app.data.local.LyricsProvider.AUTO }
                         spotLyricsOverride = Pair(savedProvider, emptySet())
@@ -814,6 +827,24 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
+    /** Effective (song vs playlist vs playlist-only row) override for the current playback context. */
+    private suspend fun effectiveOverrideForTrack(
+        track: PlayableTrack,
+    ): com.lastwave.app.data.local.EffectiveTrackOverride {
+        val key = com.lastwave.app.data.local.trackOverrideKey(track.title, track.artist, track.videoId)
+        val playlistId = player.state.value.sourcePlaylistId?.takeIf { it.isNotBlank() }
+        return com.lastwave.app.data.local.resolveEffectiveOverride(
+            track = trackOverridesRepository.overrides.first()[key],
+            playlist = playlistId?.let { trackOverridesRepository.playlistOverrides.first()[it] },
+            playlistTrack = playlistId?.let { pid ->
+                trackOverridesRepository.playlistTrackOverrides.first()[
+                    com.lastwave.app.data.local.playlistTrackOverrideId(pid, key)
+                ]?.track
+            },
+            priority = trackOverridesRepository.overridePriority.first(),
+        )
+    }
+
     fun selectLyricsProvider(provider: com.lastwave.app.data.local.LyricsProvider) {
         val track = player.state.value.current ?: return
         spotLyricsOverride = Pair(provider, emptySet())
@@ -830,6 +861,11 @@ class PlayerViewModel @Inject constructor(
                 current.copy(
                     lyricsProviderId = provider.id
                         .takeIf { provider != com.lastwave.app.data.local.LyricsProvider.AUTO },
+                    // Choosing a provider from the player sheet means "use this
+                    // provider now", so drop a pinned custom lyrics file that
+                    // would otherwise keep winning.
+                    customLyricsUri = null,
+                    customLyricsName = null,
                 ),
             )
         }
@@ -917,6 +953,15 @@ class PlayerViewModel @Inject constructor(
                         .importedPathOrNull(track.playbackUrl)
                     val resolvedLrc = resolvedLocalUrl?.let { localMusicLibrary.lrcUriFor(it) }
                         ?: resolvedLocalUrl?.let(com.lastwave.app.data.generate.LocalAudioFormats::lrcPathFor)
+                    // A manually chosen lyrics file (song/playlist/row override)
+                    // wins over online providers until the user picks a provider
+                    // or asks for another source in the player sheet.
+                    val effective = runCatching { effectiveOverrideForTrack(track) }.getOrNull()
+                    val pinnedLyricsFile = effective?.customLyricsUri?.takeIf { uri ->
+                        uri.isNotBlank() &&
+                            excludedProviders.isEmpty() &&
+                            (overrideProvider == null || overrideProvider == com.lastwave.app.data.local.LyricsProvider.AUTO)
+                    }
                     lyricsRepository.getLyrics(
                         title = track.title,
                         artist = track.artist,
@@ -926,10 +971,10 @@ class PlayerViewModel @Inject constructor(
                         forceRefresh = forceRefresh,
                         wordByWord = settingsPreferences.settings.first().wordByWordLyrics,
                         videoId = track.videoId,
-                        localLrcPath = resolvedLrc,
+                        localLrcPath = pinnedLyricsFile ?: resolvedLrc,
                         localAudioUrl = track.playbackUrl.takeIf { track.isLocalTrack() },
-                        overrideProvider = overrideProvider,
-                        excludedProviders = excludedProviders,
+                        overrideProvider = if (pinnedLyricsFile != null) null else overrideProvider,
+                        excludedProviders = if (pinnedLyricsFile != null) emptySet() else excludedProviders,
                         onPartialResult = { partial ->
                             withContext(Dispatchers.Main.immediate) {
                                 coroutineContext.ensureActive()

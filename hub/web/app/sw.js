@@ -1,5 +1,5 @@
 /* Onyx Web service worker: app-shell cache, never caches Hub API or audio blobs. */
-const CACHE = 'onyx-web-v1';
+const CACHE = 'onyx-web-v2';
 const SHELL = [
   '/app/',
   '/app/index.html',
@@ -33,16 +33,18 @@ self.addEventListener('fetch', (event) => {
   if (!url.pathname.startsWith('/app/')) return;
   if (url.pathname.endsWith('/sw.js')) return;
 
+  // Network-first for the app shell: a Hub update is visible on the next load
+  // instead of being masked by a stale cache-first app.js/index.html forever.
+  // Offline still falls back to the cached shell.
   event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((cached) => {
-      const network = fetch(req).then((resp) => {
-        if (resp && resp.ok) {
-          const copy = resp.clone();
-          caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
-        }
-        return resp;
-      }).catch(() => cached || caches.match('/app/'));
-      return cached || network;
-    })
+    fetch(req).then((resp) => {
+      if (resp && resp.ok) {
+        const copy = resp.clone();
+        caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
+      }
+      return resp;
+    }).catch(() =>
+      caches.match(req, { ignoreSearch: true }).then((cached) => cached || caches.match('/app/'))
+    )
   );
 });

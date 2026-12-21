@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Onyx Music — Android · Desktop · Web PWA · Hub</title>
+  <meta name="description" content="Onyx Music: an audiophile Android music player, Windows desktop app, self-hosted sync Hub and cross-platform PWA with multi-source high-quality streaming, per-song and per-playlist overrides, one-click Like all, and nearby Jam.">
+  <meta property="og:title" content="Onyx Music">
+  <meta property="og:description" content="Audiophile Android player, desktop app, Hub sync server and Web PWA — one release, every device.">
+  <meta property="og:url" content="https://leothefleo49.github.io/Onyx-Music/">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0b10'/%3E%3Ccircle cx='32' cy='32' r='15' fill='none' stroke='%23ff8a5c' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%23ff8a5c'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #07070b;
+      --panel: rgba(255, 255, 255, 0.045);
+      --line: rgba(255, 255, 255, 0.10);
+      --text: #f5f4f7;
+      --muted: #a8a5b5;
+      --accent: #ff8a5c;
+      --accent-2: #8b7bff;
+      --good: #62e6a8;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(1100px 600px at 12% -8%, rgba(255, 138, 92, 0.20), transparent 60%),
+        radial-gradient(900px 560px at 92% 4%, rgba(139, 123, 255, 0.22), transparent 62%),
+        radial-gradient(700px 500px at 50% 108%, rgba(98, 230, 168, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: Inter, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; }
+    .wrap { width: min(1120px, 92vw); margin: 0 auto; }
+    header.nav {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 22px 0;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; letter-spacing: 0.2px; font-size: 1.1rem; text-decoration: none; }
+    .brand .mark {
+      width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center;
+      background: linear-gradient(135deg, var(--accent), #ff5c8a 55%, var(--accent-2));
+      color: #14090a; font-weight: 900;
+    }
+    nav.links { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 0.93rem; }
+    nav.links a { text-decoration: none; color: var(--muted); }
+    nav.links a:hover { color: var(--text); }
+
+    .hero { padding: 54px 0 34px; display: grid; grid-template-columns: 1.25fr 0.9fr; gap: 34px; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 0.82rem;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good); box-shadow: 0 0 12px var(--good); }
+    h1 { font-size: clamp(2.2rem, 5vw, 3.9rem); line-height: 1.04; margin: 18px 0 14px; letter-spacing: -0.03em; }
+    h1 span { background: linear-gradient(100deg, var(--accent), #ffb36b 45%, var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .lead { color: var(--muted); font-size: 1.08rem; max-width: 62ch; margin: 0 0 26px; }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 10px; padding: 13px 20px; border-radius: 14px;
+      text-decoration: none; font-weight: 700; font-size: 0.95rem; border: 1px solid var(--line);
+      background: var(--panel); transition: transform 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); background: rgba(255, 255, 255, 0.085); }
+    .btn.primary { background: linear-gradient(135deg, var(--accent), #ff6a7c); color: #190b08; border-color: transparent; }
+    .btn.primary:hover { filter: brightness(1.05); }
+
+    .glass {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 24px;
+      padding: 22px; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    }
+    .now { display: grid; gap: 14px; }
+    .now .art {
+      height: 168px; border-radius: 18px;
+      background:
+        radial-gradient(circle at 30% 30%, rgba(255, 255, 255, 0.35), transparent 45%),
+        linear-gradient(135deg, #ff8a5c, #b14dff 55%, #2c2a6b);
+    }
+    .eq { display: flex; align-items: flex-end; gap: 5px; height: 34px; }
+    .eq i { display: block; width: 6px; border-radius: 6px; background: linear-gradient(180deg, var(--accent), var(--accent-2)); animation: bounce 1.1s ease-in-out infinite; }
+    .eq i:nth-child(2) { animation-delay: 0.12s; } .eq i:nth-child(3) { animation-delay: 0.24s; }
+    .eq i:nth-child(4) { animation-delay: 0.36s; } .eq i:nth-child(5) { animation-delay: 0.18s; }
+    .eq i:nth-child(6) { animation-delay: 0.30s; } .eq i:nth-child(7) { animation-delay: 0.06s; }
+    @keyframes bounce { 0%, 100% { height: 22%; } 50% { height: 100%; } }
+    @media (prefers-reduced-motion: reduce) { .eq i { animation: none; height: 55%; } html { scroll-behavior: auto; } }
+    .now h3 { margin: 0; font-size: 1.05rem; }
+    .now p { margin: 2px 0 0; color: var(--muted); font-size: 0.88rem; }
+    .statrow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .stat { border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; background: rgba(0, 0, 0, 0.18); }
+    .stat b { display: block; font-size: 1.02rem; }
+    .stat span { color: var(--muted); font-size: 0.76rem; }
+    @media (max-width: 880px) { .hero { grid-template-columns: 1fr; padding-top: 26px; } }
+
+    section { padding: 30px 0; }
+    .kicker { color: var(--accent); text-transform: uppercase; letter-spacing: 0.16em; font-size: 0.76rem; font-weight: 800; margin: 0 0 8px; }
+    h2 { font-size: clamp(1.5rem, 3vw, 2.15rem); margin: 0 0 10px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); margin: 0 0 22px; max-width: 74ch; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+    .grid.two { grid-template-columns: repeat(2, 1fr); }
+    @media (max-width: 900px) { .grid, .grid.two { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 620px) { .grid, .grid.two { grid-template-columns: 1fr; } }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 18px; }
+    .card h3 { margin: 0 0 6px; font-size: 1.02rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+    .card ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.92rem; }
+    .card li { margin: 3px 0; }
+    .ico { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; margin-bottom: 10px; background: rgba(255, 138, 92, 0.14); color: var(--accent); font-weight: 900; }
+
+    table { width: 100%; border-collapse: collapse; overflow: hidden; border-radius: 18px; border: 1px solid var(--line); font-size: 0.92rem; }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { background: rgba(255, 255, 255, 0.05); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    tr:last-child td { border-bottom: none; }
+    td code { background: rgba(255, 255, 255, 0.08); padding: 1px 6px; border-radius: 6px; font-size: 0.85em; }
+
+    .pages { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 760px) { .pages { grid-template-columns: 1fr; } }
+    .page-card { text-decoration: none; display: block; transition: transform 0.15s ease, border-color 0.15s ease; }
+    .page-card:hover { transform: translateY(-2px); border-color: rgba(255, 138, 92, 0.55); }
+    .page-card .url { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; word-break: break-all; }
+    .page-card .tag { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.04em; margin-bottom: 10px; }
+    .tag.live { background: rgba(98, 230, 168, 0.16); color: var(--good); }
+    .tag.host { background: rgba(139, 123, 255, 0.18); color: #bdb4ff; }
+
+    .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; counter-reset: step; }
+    @media (max-width: 800px) { .steps { grid-template-columns: 1fr; } }
+    .step { position: relative; padding-left: 54px; }
+    .step::before {
+      counter-increment: step; content: counter(step);
+      position: absolute; left: 0; top: 0; width: 38px; height: 38px; border-radius: 12px;
+      display: grid; place-items: center; font-weight: 800;
+      background: linear-gradient(135deg, rgba(255, 138, 92, 0.25), rgba(139, 123, 255, 0.25));
+      border: 1px solid var(--line);
+    }
+    .note { border-left: 3px solid var(--accent); padding: 10px 14px; background: rgba(255, 138, 92, 0.07); border-radius: 0 12px 12px 0; color: var(--muted); font-size: 0.9rem; }
+    footer { padding: 34px 0 46px; color: var(--muted); font-size: 0.86rem; border-top: 1px solid var(--line); margin-top: 26px; display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; }
+    footer a { color: var(--muted); text-decoration: none; margin-right: 14px; }
+    footer a:hover { color: var(--text); }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="nav">
+      <a class="brand" href="#top"><span class="mark">O</span> Onyx Music</a>
+      <nav class="links" aria-label="Page sections">
+        <a href="#features">Features</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#jam">Jam</a>
+        <a href="#pages">Two GitHub Pages</a>
+        <a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener">Download</a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div>
+          <span class="pill"><span class="dot"></span> One release · Android · Windows · Web PWA · Hub</span>
+          <h1>Your music, <span>everywhere</span>, exactly how you want it.</h1>
+          <p class="lead">
+            Onyx Music is an audiophile Android player, a native Windows desktop app, a self-hosted sync Hub and a
+            cross-platform Web PWA. Multi-source high-quality streaming and downloads, official clean-version
+            detection, per-song and per-playlist overrides, one-click <em>Like all songs</em>, reliable shuffle that
+            always starts with what you tapped, and Jam that finds friends nearby or by room code.
+          </p>
+          <div class="cta">
+            <a class="btn primary" href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener">Download the latest release</a>
+            <a class="btn" href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener">Browse the source</a>
+            <a class="btn" href="#pages">Why are there two GitHub Pages?</a>
+          </div>
+        </div>
+        <aside class="glass" aria-label="Now playing preview">
+          <div class="now">
+            <div class="art" role="img" aria-label="Album artwork placeholder"></div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;">
+              <div>
+                <h3>Loser — Clean</h3>
+                <p>Tame Impala · Auto clean match pinned</p>
+              </div>
+              <div class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            </div>
+            <div class="statrow">
+              <div class="stat"><b>4 sources</b><span>YouTube Music · lossless · Audius · SoundCloud</span></div>
+              <div class="stat"><b>1 click</b><span>Like every song in a playlist</span></div>
+              <div class="stat"><b>5–10 ft</b><span>Nearby Jam over LAN</span></div>
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <section id="features">
+        <p class="kicker">What's inside</p>
+        <h2>Built to be polished, not just feature-packed.</h2>
+        <p class="sub">Everything below ships together in one GitHub Release in <code>leothefleo49/Onyx-Music</code> — APKs, AAB, Windows installer/MSI/portable ZIP, Hub EXE, source archive, updater manifest and checksums.</p>
+        <div class="grid">
+          <article class="card">
+            <div class="ico">C</div>
+            <h3>Clean versions that actually play</h3>
+            <p>With <em>Prefer clean</em> selected, every playback path — pressing Play, tapping a row, auto-advance and preloads — resolves the clean version before audio opens. Clean-marked uploads are found even when YouTube Music has no non-explicit catalog twin.</p>
+          </article>
+          <article class="card">
+            <div class="ico">O</div>
+            <h3>Overrides for everything, everywhere</h3>
+            <ul>
+              <li>Per-song: clean/explicit, audio source, lyrics source/file, cover, video, Canvas, motion, default player look.</li>
+              <li>Per-playlist: every song setting once for the whole playlist.</li>
+              <li>Playlist-only song overrides: one row differs only in one playlist.</li>
+              <li>Choose whether song settings or playlist settings win.</li>
+            </ul>
+          </article>
+          <article class="card">
+            <div class="ico">♥</div>
+            <h3>Like all songs in one click</h3>
+            <p>The playlist menu can like every song at once — one atomic Liked Songs write, one YouTube Music like queue, synced to your other devices and mirrored like individual hearts.</p>
+          </article>
+          <article class="card">
+            <div class="ico">♪</div>
+            <h3>Multi-source, high quality</h3>
+            <p>YouTube Music, lossless add-on providers, Audius and SoundCloud back each other up for streaming and downloads. If YouTube Music has no reliable match, Onyx falls back instead of failing — and you can pin any exact source by hand.</p>
+          </article>
+          <article class="card">
+            <div class="ico">⇄</div>
+            <h3>Shuffle you can trust</h3>
+            <p>Tapping a song always plays that song; shuffle orders the rest. Shuffle is remembered per playlist, never randomly disables, and every state is engine-verified.</p>
+          </article>
+          <article class="card">
+            <div class="ico">🚗</div>
+            <h3>Car &amp; Android Auto aware</h3>
+            <p>The zero-volume guard understands Bluetooth, Android Auto / car mode and USB projection. When the car controls the volume, a phone at 0% no longer pauses playback or shows a stale warning.</p>
+          </article>
+          <article class="card">
+            <div class="ico">≈</div>
+            <h3>Jam with anyone</h3>
+            <p>Start or join a Jam by room code, or let nearby devices within about 5–10 feet auto-connect over the local network. Android, Desktop and the Web PWA all join the same room.</p>
+          </article>
+          <article class="card">
+            <div class="ico">☁</div>
+            <h3>Sync that keeps your likes</h3>
+            <p>Liked Songs order, playlists, playback state and settings sync through your own Onyx Hub. Order-insensitive hashing keeps devices converged without upload loops.</p>
+          </article>
+          <article class="card">
+            <div class="ico">✦</div>
+            <h3>Audiophile engine</h3>
+            <p>Lossless FLAC add-ons, Bit-Perfect USB DAC output, 15-band parametric EQ + AutoEQ, ReplayGain/LUFS normalization, tempo &amp; pitch, 3-tier Automix and manual DJ remixing.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="platforms">
+        <p class="kicker">Every device</p>
+        <h2>One release, every download shape.</h2>
+        <p class="sub">Grab everything from the <a href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener" style="color:var(--accent)">latest GitHub Release</a>.</p>
+        <table>
+          <thead>
+            <tr><th>Platform</th><th>Asset</th><th>What it is</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Android</strong></td><td><code>Onyx-Music-&lt;ver&gt;-universal.apk</code></td><td>Main signed APK for phones &amp; tablets (Android 10+).</td></tr>
+            <tr><td><strong>Android 7–9</strong></td><td><code>Onyx-Music-&lt;ver&gt;-android7.apk</code></td><td>Legacy build (minSdk 24) for older devices.</td></tr>
+            <tr><td><strong>vivo / OriginOS</strong></td><td><code>Onyx-Music-&lt;ver&gt;-vivo-origin.apk</code></td><td>OriginOS media-card integration build.</td></tr>
+            <tr><td><strong>Quest 3</strong></td><td><code>Onyx-Music-&lt;ver&gt;-quest3.apk</code></td><td>arm64-v8a build for Quest 3.</td></tr>
+            <tr><td><strong>Play Store</strong></td><td><code>Onyx-Music-&lt;ver&gt;-play-store.aab</code></td><td>Signed Android App Bundle.</td></tr>
+            <tr><td><strong>Windows desktop</strong></td><td><code>Onyx-Music-Desktop-&lt;ver&gt;-x64-setup.exe</code> · <code>.msi</code> · <code>-portable.zip</code></td><td>Native Tauri app with bundled Onyx Hub, libmpv audio, EQ, lyrics &amp; Jam.</td></tr>
+            <tr><td><strong>Onyx Hub + Onyx Web PWA</strong></td><td><code>Onyx-Hub-&lt;hub ver&gt;-windows-x64.exe</code></td><td>Single Go binary: local account/sync server and the embedded PWA at <code>/app/</code> for iPhone, iPad, Mac, Linux, Android, Windows — any modern browser.</td></tr>
+            <tr><td><strong>Source</strong></td><td><code>Onyx-Music-v&lt;ver&gt;-source.zip</code></td><td>Complete monorepo snapshot (Android + Desktop + Hub + PWA + docs).</td></tr>
+            <tr><td><strong>Updater / checks</strong></td><td><code>latest.json</code> · <code>SHA256SUMS-&lt;ver&gt;.txt</code></td><td>Desktop auto-updater manifest and SHA-256 checksums for every asset.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="jam">
+        <p class="kicker">Listen together</p>
+        <h2>Jam: room code or literally right next to each other.</h2>
+        <div class="steps">
+          <div class="card step">
+            <h3>Start or host</h3>
+            <p>Open <strong>Jam</strong> on Android, Desktop, or the Web PWA and create a room. The host's queue, play/pause, seeks and track changes stay in sync for everyone in the room, with in-room chat.</p>
+          </div>
+          <div class="card step">
+            <h3>Join by code</h3>
+            <p>Share the room code and friends can join from any device — phone, PC, iPhone or Mac — through the PWA served by your Hub, locally or over Tailscale / Funnel.</p>
+          </div>
+          <div class="card step">
+            <h3>Or just be nearby</h3>
+            <p>Devices on the same Wi-Fi within roughly 5–10 feet discover each other automatically: the Hub answers LAN probes and the Desktop host broadcasts its open Jam room, so nearby phones and browsers can hop in with one tap.</p>
+          </div>
+        </div>
+        <p class="note" style="margin-top:14px;">Nearby discovery uses the local network (UDP probe / broadcast). For friends outside your Wi-Fi, use a room code or reach your Hub over Tailscale / Funnel.</p>
+      </section>
+
+      <section id="pages">
+        <p class="kicker">Two GitHub Pages — and why</p>
+        <h2>They have different jobs. Here's how they link up.</h2>
+        <p class="sub">
+          Onyx Music has <strong>two</strong> GitHub Pages sites on purpose. One is this project landing page; the other is a tiny
+          sign-in redirect that must never move because it is registered as the OAuth callback URL with Last.fm. Each page links to the other.
+        </p>
+        <div class="pages">
+          <a class="card page-card" href="https://leothefleo49.github.io/Onyx-Music/" target="_blank" rel="noopener">
+            <span class="tag host">Project landing page</span>
+            <h3 style="margin:0 0 6px;">Onyx-Music <span style="color:var(--muted);font-weight:500;">(this page)</span></h3>
+            <div class="url">https://leothefleo49.github.io/Onyx-Music/</div>
+            <p style="margin-top:10px;">Human-friendly overview: features, every download shape, Jam, platforms and links to the source, releases and the callback page. Served from <code>/docs</code> in the <strong>Onyx-Music</strong> repository.</p>
+          </a>
+          <a class="card page-card" href="https://leothefleo49.github.io/Onyx-Music-Callback/" target="_blank" rel="noopener">
+            <span class="tag live">Last.fm OAuth redirect</span>
+            <h3 style="margin:0 0 6px;">Onyx-Music-Callback</h3>
+            <div class="url">https://leothefleo49.github.io/Onyx-Music-Callback/</div>
+            <p style="margin-top:10px;">A single-purpose page: Last.fm sends the user here after approving sign-in, and it forwards <code>?token=…</code> to <code>onyxmusic://auth-callback</code> to open the app. It stays on its original URL because Last.fm API applications have that callback URL saved. It links back to this page if the app isn't installed.</p>
+          </a>
+        </div>
+        <p class="note" style="margin-top:14px;">
+          <strong>Why two?</strong> The project page can be redesigned any time without breaking Last.fm sign-in, and the callback stays tiny, stable and archived with its original URL.
+          Everything else lives in the single <a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener" style="color:var(--accent)">Onyx-Music</a> repository —
+          the older <code>Onyx-Music-Desktop</code> and <code>Onyx-Hub</code> repositories are archived reference mirrors that point here.
+        </p>
+      </section>
+
+      <section id="source">
+        <p class="kicker">Open source</p>
+        <h2>One repository, one release train.</h2>
+        <div class="grid three">
+          <article class="card">
+            <h3><a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">leothefleo49/Onyx-Music</a></h3>
+            <p>The single active monorepo: Android app (Kotlin, Compose, Media3, C++/Oboe), <code>desktop/</code> (Tauri + Svelte + Rust), <code>hub/</code> (Go + embedded Onyx Web PWA), <code>docs/</code> (this page), and all GitHub Releases.</p>
+          </article>
+          <article class="card">
+            <h3><a href="https://github.com/leothefleo49/Onyx-Hub" target="_blank" rel="noopener" style="text-decoration:none;">leothefleo49/Onyx-Hub</a></h3>
+            <p>Archived reference repo for the Hub/PWA server (v0.2.8). Its release mirrors the current Hub EXE and an APK. New code and releases ship from Onyx-Music; its README explains the split and links here.</p>
+          </article>
+          <article class="card">
+            <h3><a href="https://github.com/leothefleo49/Onyx-Music-Callback" target="_blank" rel="noopener" style="text-decoration:none;">leothefleo49/Onyx-Music-Callback</a></h3>
+            <p>Archived single-file GitHub Pages site that powers the Last.fm sign-in redirect. Kept at its original URL for existing Last.fm API registrations and linked from this page.</p>
+          </article>
+        </div>
+        <p class="sub" style="margin-top:16px;">
+          Licensed under GPL-3.0. Derived from <a href="https://github.com/Clash-Projects/LastWave-Native" target="_blank" rel="noopener" style="color:var(--accent)">Clash-Projects/LastWave-Native</a>,
+          with upstream attribution preserved in <code>LICENSE</code> and <code>NOTICE</code>.
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <div>
+        <a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener">Onyx-Music</a>
+        <a href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/leothefleo49/Onyx-Hub" target="_blank" rel="noopener">Onyx-Hub</a>
+        <a href="https://leothefleo49.github.io/Onyx-Music-Callback/" target="_blank" rel="noopener">Last.fm callback page</a>
+      </div>
+      <div>Onyx Music · GPL-3.0 · Not affiliated with YouTube, Google, Spotify, Apple or Last.fm.</div>
+    </footer>
+  </div>
+</body>
+</html>

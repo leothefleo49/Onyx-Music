@@ -277,8 +277,21 @@ private fun PlaylistContent(
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
     val playbackState by musicPlayer.chromeState.collectAsStateWithLifecycle()
     val isThisPlaylistActive = playbackState.sourceLabel == playlist.title
-    var shuffleRequested by remember(playlist.id) { mutableStateOf(false) }
+    val shuffleMemoryKey = playlist.id
+    var shuffleRequested by remember(playlist.id) {
+        mutableStateOf(com.lastwave.app.playback.PlaylistShuffleMemory.isShuffled(context, shuffleMemoryKey))
+    }
     val shuffleOn = if (isThisPlaylistActive) playbackState.shuffleEnabled else shuffleRequested
+    LaunchedEffect(isThisPlaylistActive, playbackState.shuffleEnabled, playlist.id) {
+        if (isThisPlaylistActive) {
+            shuffleRequested = playbackState.shuffleEnabled
+            com.lastwave.app.playback.PlaylistShuffleMemory.setShuffled(
+                context,
+                shuffleMemoryKey,
+                playbackState.shuffleEnabled,
+            )
+        }
+    }
     var downloadTriggered by remember(playlist.id) { mutableStateOf(false) }
     var showRemoveDownloadsConfirm by remember(playlist.id) { mutableStateOf(false) }
     var showUnsaveConfirm by remember(playlist.id) { mutableStateOf(false) }
@@ -375,9 +388,14 @@ private fun PlaylistContent(
                         FilledTonalIconButton(
                             onClick = {
                                 if (isThisPlaylistActive) {
-                                    musicPlayer.toggleShuffle()
+                                    val next = !playbackState.shuffleEnabled
+                                    musicPlayer.setShuffleEnabled(next)
+                                    shuffleRequested = next
+                                    com.lastwave.app.playback.PlaylistShuffleMemory.setShuffled(context, shuffleMemoryKey, next)
                                 } else {
-                                    shuffleRequested = !shuffleRequested
+                                    val next = !shuffleRequested
+                                    shuffleRequested = next
+                                    com.lastwave.app.playback.PlaylistShuffleMemory.setShuffled(context, shuffleMemoryKey, next)
                                 }
                             },
                             enabled = displayedTracks.isNotEmpty(),
@@ -474,7 +492,7 @@ private fun PlaylistContent(
                     }
 
                     Surface(
-                        onClick = { onPlay(displayedTracks, 0, shuffleOn, false) },
+                        onClick = { onPlay(displayedTracks, 0, shuffleOn, true) },
                         enabled = displayedTracks.isNotEmpty(),
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary,

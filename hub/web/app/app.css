@@ -425,3 +425,8 @@ body.in-jam .toast { bottom: calc(28px + env(safe-area-inset-bottom)); }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* Nearby Jam discovery on the join screen */
+.jam-nearby { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.jam-nearby .nearby-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); margin-top: 6px; }
+.jam-nearby .nearby-row .track-body { min-width: 0; }

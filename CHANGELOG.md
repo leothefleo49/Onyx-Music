@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.6.39] - 2026-12-21
+
+### Clean versions play on every path (fixes "Loser" playing explicit with Prefer clean)
+* **Explicit/clean resolution moved into the shared resolution pipeline** (`MusicPlayer.resolveExplicitVersion`, `resolveRemoteTrackAudioStream`, `startResolvedQueuePlayback`, `MusicPlayerQueue`): pressing Play on a playlist, tapping a row, auto-advance, the background loader and preloads now all find and play the clean version when the effective preference is *Prefer clean* or *Clean only*. Previously only `resolveAndPlayQueueItem` (manual row taps) ran `findCleanMatch`, so queue starts and auto-advanced explicit songs silently played explicit.
+* **`CleanMatchResolver`** now queries `"<title> <artist> clean"` and `"<title> clean"` in addition to the catalog query, and accepts clean-marked YouTube uploads when YouTube Music has no non-explicit catalog twin (e.g. Tame Impala's *Loser*). Independent uploads require an exact title + runtime, derivative channels/takes (cover, karaoke, slowed, sped-up, remix, nightcore, reverb...) are rejected, and the winning clean id is pinned to the song override. `stripCleanAndNoiseMarkers` / `titleNamesArtist` helpers are unit-tested.
+* Clean swaps clear `playbackUrl`, update the visible queue row/state to the clean track, and `CLEAN_ONLY` holds with "No clean version found" instead of playing explicit.
+* **Explicit flag propagation on import**: `ExternalTrackRow.isExplicit` is parsed from Spotify Pathfinder `contentRating` / Web API `explicit`; `SpotifyPlaylistImporter.matchRowsToTracks` sets `isExplicit = row.isExplicit || match?.isExplicit == true`; YouTube Music playlist imports (`PlaylistImportManager`) and CSV imports (`CsvPlaylistImporter.trackFrom`) copy `yt.isExplicit` (and runtime). Imported rows were previously always non-explicit, so `findCleanMatch` was skipped for them.
+
+### Playlist overrides for every song setting + selectable priority
+* **Data model (`TrackOverridesRepository.kt`)**: new `PlaylistOverride`, `PlaylistTrackOverride`, `OverridePriority` (Song wins / Playlist wins), `EffectiveTrackOverride` and pure `resolveEffectiveOverride` / `mergeEffectiveOverrides` helpers. A playlist-only row override always wins; otherwise the chosen priority decides, with unset fields falling through and disable flags accumulating.
+* **Player integration**: `MusicPlayerState.sourcePlaylistId` (persisted in the session) carries the playlist context; explicit handling, pinned clean ids, manual audio sources, presentation defaults (via `PlayerHost`), lyrics providers and local lyrics files all resolve through the effective override layer.
+* **UI**: `PlaylistOverrideDialog` (playlist ⋮ → Playlist settings) for per-playlist explicit handling, lyrics source/file, player look, video/Canvas/motion; `TrackOverrideDialog` gains an *Applies to: Everywhere / Only in this playlist* switch, player-look chips and the new source pickers; Settings → Playback Overrides now has Songs / Playlists / In playlists / Albums tabs and the priority selector.
+
+### Manual audio source & lyrics file pickers
+* **Audio source** (`preferredAudioVideoId`, `preferredAudioUrl`, `preferredAudioMime`, `preferredAudioLabel`): real candidates are gathered from YouTube Music catalog search, YouTube video search, Audius and SoundCloud plus manual video-id / direct-URL entry. A manual pick beats downloads, lossless providers and clean auto-detection; pinned video ids are passed as `trustedVideoId` so they are never rejected/rematched by the title/artist/runtime gate.
+* **Lyrics file** (`customLyricsUri`, `customLyricsName`): pick a local `.lrc`/`.txt` file (persisted URI permission) per song, playlist or playlist-only row; it wins over online providers until a provider is selected or *Try another source* is used.
+
+### One-click Like all songs
+* Playlist ⋮ → **Like all songs** (`PlaylistViewModel.likeAllSongs` → `TrackLikeController.likeAll` → `LikedSongsManager.likeAll`): O(n) marker-based dedupe, one CAS write to Liked Songs, one `YtLikedSongsSync.recordIntents` journal write, `SpotifyLikedSongsSync` + Last.fm mirrored for newly liked tracks, local-only files routed to `LocalOfflineRepository`.
+
+### Backup streaming sources
+* When YouTube resolution fails, the fallback chain now tries **Audius** (320 kbps MP3) and then **SoundCloud** (progressive MP3 or HLS with `Referer` header) in addition to YouTube / lossless providers. `MusicPlayer` now injects `SoundCloudApi`. Manual pinned sources surface their error instead of silently using another source.
+
+### Car / Android Auto zero-volume guard
+* `isRemoteVolumeRoute` (`AudioOutputRouteMonitor.kt`): remote when the route is Bluetooth **or** `AudioManager.isBluetoothA2dpOn`/`isBluetoothScoOn` **or** `UiModeManager` reports car mode (Android Auto projection, USB or wireless). The zero-volume pause/block guard stands down on all remote-volume routes.
+* `ZeroVolumePlaybackObserver` snackbar flow uses `replay = 0` so a stale "Increase volume idiot !" message never resurfaces in the car or when the player screen reopens.
+
+### Shuffle fixes
+* `playQueue` defaults `preserveStartIndex = true`: Play buttons and row taps always start the selected song, shuffle only orders the rest (Feed playlist Play button updated too). `FeedPlaylistDetailViewModel.playTracks` passes `sourcePlaylistId`.
+* New `PlaylistShuffleMemory` (per-playlist shared prefs) drives `PlaylistDetailScreen` and `FeedPlaylistDetailScreen`: the shuffle pill always matches what Play/row taps will do and never appears to disable itself when switching playlists.
+* `toggleShuffle` now reads engine state on the main thread.
+
+### Monorepo, docs, GitHub Pages
+* Synced the latest Hub/PWA sources (`jam_nearby.go`, nearby Jam broadcast, PWA shell) into `hub/`; Desktop bundles the current Hub 0.2.8 EXE (previously older than the Hub release); refreshed desktop/hub sources in the monorepo.
+* New project landing page `docs/index.html` (GitHub Pages `/docs`), cross-linked with the Last.fm sign-in page; READMEs for Onyx-Music, Onyx-Hub and Onyx-Music-Desktop rewritten with features, downloads, Jam, overrides and the two-pages explanation.
+
 ## [1.6.25] - 2026-12-16
 
 ### Spotify generated / Made For You / AI playlists now show up

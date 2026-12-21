@@ -412,6 +412,8 @@ fun TrackContextMenuSheet(
     playableTrack: PlayableTrack? = null,
     onDismiss: () -> Unit,
     playbackSourceLabel: String = "Onyx",
+    /** Set when opened from inside a playlist: enables playlist-only song overrides. */
+    playlistOverrideContext: PlaylistOverrideContext? = null,
     onPlayInLastWave: (() -> Unit)? = null,
     onStartMix: ((trackName: String, artistName: String) -> Unit)? = null,
     onExploreGenre: ((genre: String) -> Unit)? = null,
@@ -548,6 +550,7 @@ fun TrackContextMenuSheet(
                 target = target,
                 playableTrack = playableTrack,
                 playbackSourceLabel = playbackSourceLabel,
+                playlistOverrideContext = playlistOverrideContext,
                 capabilities = capabilities,
                 musicPlayer = musicPlayer,
                 addToPlaylist = addToPlaylist,
@@ -903,6 +906,7 @@ private fun ColumnScope.ModernTrackMenuContent(
     target: TrackMenuTarget,
     playableTrack: PlayableTrack?,
     playbackSourceLabel: String,
+    playlistOverrideContext: PlaylistOverrideContext? = null,
     capabilities: TrackMenuCapabilities,
     musicPlayer: MusicPlayer,
     addToPlaylist: (PlayableTrack) -> Unit,
@@ -956,9 +960,16 @@ private fun ColumnScope.ModernTrackMenuContent(
                 .importedPathOrNull(playable.playbackUrl) != null
             val overrideId = trackOverrideKey(t.name, t.artist, playable.videoId)
             if (showOverrideDialog) {
+                val rowOverride = playlistOverrideContext?.let { ctx ->
+                    overrideState.allPlaylistTracks
+                        .firstOrNull { it.playlistId == ctx.playlistId && it.track.id == overrideId }
+                        ?.track
+                }
                 TrackOverrideDialog(
-                    track = overrideState.all.firstOrNull { it.id == overrideId }
+                    track = rowOverride
+                        ?: overrideState.all.firstOrNull { it.id == overrideId }
                         ?: TrackOverride(id = overrideId, title = t.name, artist = t.artist),
+                    playlistContext = playlistOverrideContext,
                     onDismiss = { showOverrideDialog = false },
                 )
             }
@@ -1110,7 +1121,11 @@ private fun ColumnScope.ModernTrackMenuContent(
                     ModernMenuActionRow(
                         Icons.Outlined.Tune,
                         "Per-song settings",
-                        supportingText = "Video, Canvas and motion just for this song",
+                        supportingText = if (playlistOverrideContext != null) {
+                            "Clean, audio source, lyrics, cover & motion — everywhere or just this playlist"
+                        } else {
+                            "Clean, audio source, lyrics, cover, video, Canvas & motion just for this song"
+                        },
                         enabled = !dismissing,
                     ) {
                         showOverrideDialog = true

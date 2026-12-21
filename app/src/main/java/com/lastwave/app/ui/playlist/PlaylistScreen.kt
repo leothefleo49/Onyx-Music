@@ -601,6 +601,11 @@ fun PlaylistScreen(
                                                             startIndex = 0,
                                                             sourceLabel = localSongsPlaylist.title,
                                                             enableRadioContinuation = false,
+                                                            startShuffled = com.lastwave.app.playback.PlaylistShuffleMemory.isShuffled(
+                                                                context,
+                                                                localSongsPlaylist.id.toString(),
+                                                            ),
+                                                            sourcePlaylistId = localSongsPlaylist.id.toString(),
                                                         )
                                                     },
                                                 )
@@ -765,6 +770,11 @@ fun PlaylistScreen(
                                                     playlist.tracks.map(GeneratedTrack::toPlayableTrack),
                                                     startIndex = 0,
                                                     sourceLabel = playlist.title,
+                                                    startShuffled = com.lastwave.app.playback.PlaylistShuffleMemory.isShuffled(
+                                                        context,
+                                                        playlist.id.toString(),
+                                                    ),
+                                                    sourcePlaylistId = playlist.id.toString(),
                                                 )
                                             },
                                             isSelected = selectedPlaylists.contains(playlist.id),

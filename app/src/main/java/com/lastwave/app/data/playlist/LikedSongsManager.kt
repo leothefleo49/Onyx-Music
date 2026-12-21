@@ -360,6 +360,49 @@ class LikedSongsManager @Inject constructor(
         false
     } }
 
+    /**
+     * One-click "Like all songs": adds every not-yet-liked track to the built-in
+     * Liked Songs playlist in a single compare-and-swap write, records YouTube
+     * like intents in one journal write (so connected YT Music syncs too), and
+     * returns the tracks that were newly liked (empty when all were already liked).
+     * Local device files are skipped here; TrackLikeController routes them to
+     * LocalOfflineRepository like single likes do.
+     */
+    suspend fun likeAll(tracks: List<GeneratedTrack>): List<GeneratedTrack> =
+        withContext(NonCancellable + Dispatchers.Default) {
+            if (tracks.isEmpty()) return@withContext emptyList()
+            mutationMutex.withLock {
+                val account = likeSync.captureLocalChanges()
+                repeat(4) {
+                    val saved = playlistRepository.getLikedSongs() ?: playlistRepository.ensureLikedSongs()
+                    val existing = saved.tracks
+                    // O(n) marker check instead of sameSongAs on every pair.
+                    val seenMarkers = HashSet<String>(existing.size * 4 + tracks.size * 4)
+                    for (track in existing) seenMarkers.addAll(track.likedMarkers())
+                    val candidates = tracks.filterNot { it.isLocalFile() }
+                    val newlyLiked = ArrayList<GeneratedTrack>()
+                    for (candidate in candidates) {
+                        val markers = candidate.likedMarkers()
+                        if (markers.any { it in seenMarkers }) continue
+                        newlyLiked += candidate
+                        seenMarkers.addAll(markers)
+                    }
+                    if (newlyLiked.isEmpty()) return@withLock emptyList()
+                    val merged = (existing + newlyLiked).distinctSongs()
+                    if (playlistRepository.replaceTracksForSync(saved.id, merged, expectedTracks = existing) != null) {
+                        synchronized(heartLock) {
+                            heartTapGeneration++
+                            _likedTrackKeys.value = merged.flatMapTo(HashSet()) { it.likedMarkers() }
+                        }
+                        likeSync.recordIntents(newlyLiked, liked = true, account = account)
+                        refresh()
+                        return@withLock newlyLiked
+                    }
+                }
+                throw IllegalStateException("Liked Songs kept changing during the bulk like")
+            }
+        }
+
     suspend fun mergeYouTubeTracks(tracks: List<GeneratedTrack>): Boolean {
         val merged = likeSync.mergeYouTubeLikes(tracks)
         if (merged) refresh()

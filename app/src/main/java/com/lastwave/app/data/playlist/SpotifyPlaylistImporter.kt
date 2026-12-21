@@ -273,6 +273,9 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val previewUrl = (trackData["preview_url"] as? JsonPrimitive)?.contentOrNull
                     ?: trackData["previews"]?.jsonObject?.get("audioPreviews")?.jsonObject?.get("items")
                         ?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                val isExplicit = trackData["contentRating"]?.jsonObject?.get("label")?.jsonPrimitive?.contentOrNull
+                    ?.equals("EXPLICIT", ignoreCase = true) == true ||
+                    (trackData["explicit"] as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) == true
                 out += ExternalTrackRow(
                     title = name,
                     artist = artists,
@@ -283,6 +286,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                     spotifyId = spotifyId,
                     previewUrl = previewUrl?.takeIf { it.isNotBlank() },
                     addedAt = addedAt?.takeIf { it.isNotBlank() },
+                    isExplicit = isExplicit,
                 )
             }
             return out
@@ -1316,6 +1320,7 @@ class SpotifyPlaylistImporter @Inject constructor(
             isrc = isrc,
             spotifyId = id,
             previewUrl = previewUrl,
+            isExplicit = (track["explicit"] as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) == true,
         )
     }
 
@@ -1453,6 +1458,10 @@ class SpotifyPlaylistImporter @Inject constructor(
                         url = match?.videoId?.takeIf { it.isNotBlank() }
                             ?.let { "https://music.youtube.com/watch?v=$it" }
                             .orEmpty(),
+                        // Explicit flag drives clean-version matching when "Prefer clean"
+                        // is selected; Spotify rows used to lose it, so clean matching
+                        // never ran for those songs (e.g. Tame Impala - Loser).
+                        isExplicit = row.isExplicit || match?.isExplicit == true,
                     )
                     track to (match != null)
                 }

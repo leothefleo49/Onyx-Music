@@ -61,7 +61,7 @@ internal data class LikeSyncJournal(
     fun withIntent(track: GeneratedTrack, liked: Boolean, account: String): LikeSyncJournal =
         withIntents(listOf(track to liked), account)
 
-    private fun withIntents(intents: List<Pair<GeneratedTrack, Boolean>>, account: String): LikeSyncJournal {
+    internal fun withIntents(intents: List<Pair<GeneratedTrack, Boolean>>, account: String): LikeSyncJournal {
         val existing = pending.filter { it.account == account }
             .flatMap { change -> change.track.toGenerated().likedMarkers().map { it to change } }.toMap()
         val changes = intents.filterNot { it.first.isLocalFile() }.mapIndexed { index, (track, liked) ->
@@ -288,6 +288,25 @@ class YtLikedSongsSync @Inject constructor(
         writeJournal(
             readJournal()
                 .withIntent(track, liked, account)
+                .copy(localTracks = currentTracks.map { it.toStored() }),
+        )
+        requestSync()
+    }
+
+    /**
+     * Bulk variant of [recordIntent] for "Like all songs": queues every like in
+     * one journal write instead of rewriting the (large) journal per track.
+     */
+    internal suspend fun recordIntents(
+        tracks: List<GeneratedTrack>,
+        liked: Boolean,
+        account: String,
+    ) {
+        if (tracks.isEmpty()) return
+        val currentTracks = playlists.getLikedSongs()?.tracks.orEmpty()
+        writeJournal(
+            readJournal()
+                .withIntents(tracks.map { it to liked }, account)
                 .copy(localTracks = currentTracks.map { it.toStored() }),
         )
         requestSync()

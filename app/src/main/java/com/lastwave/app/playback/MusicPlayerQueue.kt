@@ -325,6 +325,7 @@ internal fun MusicPlayer.playPendingQueueItem(index: Int, pendingState: MusicPla
                 endlessDiscover = pendingState.isEndlessQueue,
                 startShuffled = pendingState.shuffleEnabled,
                 savedShuffleOrder = activeOrder,
+                sourcePlaylistId = pendingState.sourcePlaylistId,
             )
         }
     }
@@ -407,14 +408,18 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
         unavailableSkipJob = null
         val mediaItem = player.getMediaItemAt(index)
         val originalTrack = mediaItem.toPlayableTrack()
-        val explicitHandling = explicitHandlingFor(originalTrack)
+        // Effective override = song / playlist / playlist-only row layers.
+        val effectiveAtEntry = effectiveOverrideFor(originalTrack)
+        val explicitHandling = effectiveAtEntry.explicitPreference ?: latestPlaybackSettings.explicitHandling
         // No pinned clean id yet: look one up on the network before opening
         // the explicit stream. Only explicit songs with a clean preference pay
         // this extra search; everything else keeps the existing fast path.
+        // A manually chosen audio source always wins over clean auto-detection.
         if (allowCleanSearch &&
             originalTrack.isExplicit &&
+            !effectiveAtEntry.hasManualAudioSource &&
             explicitHandling != com.lastwave.app.data.local.ExplicitHandling.PLAY_EXPLICIT &&
-            pinnedCleanVideoIdFor(originalTrack) == null &&
+            effectiveAtEntry.cleanVideoId.isNullOrBlank() &&
             !originalTrack.isLocalTrack()
         ) {
             ensureForegroundService()
@@ -443,6 +448,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                             videoId = clean.videoId,
                             internalTrackId = clean.videoId,
                             isExplicit = false,
+                            playbackUrl = null,
                         )
                         replaceMediaItemPreservingShuffle(index, cleanTrack.toMediaItem())
                         resolveAndPlayQueueItem(
@@ -478,7 +484,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
             }
             return
         }
-        val track = applyExplicitPreference(originalTrack)
+        val track = if (effectiveAtEntry.hasManualAudioSource) originalTrack else applyExplicitPreference(originalTrack)
         if (track == null) {
             _state.update {
                 it.copy(
@@ -486,7 +492,7 @@ internal fun MusicPlayer.resolveAndPlayQueueItem(
                     currentIndex = index,
                     isPlaying = false,
                     isBuffering = false,
-                    error = "Clean version not available for \"${originalTrack.title}\"",
+                    error = "No clean version found for \"${originalTrack.title}\"",
                 )
             }
             persistPlaybackSession(immediate = true)

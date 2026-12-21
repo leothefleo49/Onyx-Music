@@ -28,6 +28,8 @@ data class ExternalTrackRow(
     val spotifyId: String? = null,
     val previewUrl: String? = null,
     val addedAt: String? = null,
+    /** Explicit flag from the source catalog (or the matched YT Music track). */
+    val isExplicit: Boolean = false,
 )
 
 /** A parsed provider playlist — the preview payload shown before importing. */

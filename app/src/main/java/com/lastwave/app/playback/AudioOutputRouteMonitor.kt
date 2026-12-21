@@ -29,6 +29,21 @@ enum class AudioRouteKind(val label: String) {
     USB_DAC("USB DAC"),
 }
 
+/**
+ * True when the phone's STREAM_MUSIC level is NOT what controls the sound the
+ * listener hears. Bluetooth sinks (earbuds, speakers, car head units), Android
+ * Auto / car mode and anything else projected to a car own their own volume —
+ * the phone stream can sit at 0 while the car plays loudly. The zero-volume
+ * guard must stay completely out of the way on these routes.
+ */
+internal fun isRemoteVolumeRoute(
+    routeKind: AudioRouteKind,
+    carMode: Boolean,
+    bluetoothActive: Boolean,
+): Boolean = carMode ||
+    bluetoothActive ||
+    routeKind == AudioRouteKind.BLUETOOTH
+
 @Immutable
 data class ActiveAudioOutput(
     val routeKind: AudioRouteKind = AudioRouteKind.SPEAKER,
