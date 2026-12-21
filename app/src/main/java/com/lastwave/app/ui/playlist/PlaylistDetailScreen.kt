@@ -179,12 +179,13 @@ enum class PlaylistTrackSort(val labelRes: Int) {
  */
 internal object PlaylistSortMemory {
     private const val PREFS = "playlist_track_sort"
-    private const val GLOBAL_KEY = "global_last_sort"
 
     fun load(context: android.content.Context, playlistId: Long): Pair<PlaylistTrackSort, Boolean> {
         val prefs = context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+        // Per-playlist only. The old fallback to one global "last sort" leaked
+        // e.g. NAME sort from one playlist into Liked Songs and every other
+        // list the user had not sorted explicitly.
         val raw = prefs.getString(playlistId.toString(), null)
-            ?: prefs.getString(GLOBAL_KEY, null)
             ?: return PlaylistTrackSort.CUSTOM to true
         val sort = PlaylistTrackSort.entries.firstOrNull { it.name == raw.substringBefore(':') }
             ?: return PlaylistTrackSort.CUSTOM to true
@@ -195,7 +196,6 @@ internal object PlaylistSortMemory {
         val prefs = context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit()
         val serialized = "${sort.name}:${if (ascending) "asc" else "desc"}"
         prefs.putString(playlistId.toString(), serialized)
-        prefs.putString(GLOBAL_KEY, serialized)
         prefs.apply()
     }
 }
@@ -865,6 +865,7 @@ fun PlaylistDetailScreen(
                                         startIndex = safeIndex,
                                         sourceLabel = playlist.title,
                                         startShuffled = playbackState.shuffleEnabled,
+                                        preserveStartIndex = true,
                                     )
                                 }
                             },

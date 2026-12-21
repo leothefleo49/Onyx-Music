@@ -195,6 +195,21 @@ class OnyxSyncManager @Inject constructor(
     private val playlistDocCache = ConcurrentHashMap<Long, CachedPlaylistDoc>()
     /** length, tracksJson.hashCode(), canonical Hub JSON for the liked list. */
     @Volatile private var likedCanonicalCache: Triple<Int, Int, String>? = null
+
+    /**
+     * One-shot flag set after repairing the local Liked Songs display order.
+     * The Hub sync hash ignores track order (so devices with the same set never
+     * ping-pong uploads), which would otherwise leave the Hub copy sorted
+     * alphabetically. While this is set, the next push treats the liked doc as
+     * changed and uploads the repaired order once.
+     */
+    @Volatile private var forceLikedOrderUpload = false
+
+    /** Ask the next sync pass to upload the current local Liked Songs order. */
+    fun requestLikedOrderUpload() {
+        forceLikedOrderUpload = true
+        pushRequests.tryEmit(Unit)
+    }
     private val pushRequests = MutableSharedFlow<Unit>(
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -679,7 +694,10 @@ class OnyxSyncManager @Inject constructor(
                         "applied" -> {
                             applied++
                             val updated = maxOf(result.updatedAt, sent.doc.updatedAt)
-                            meta[sent.key] = OnyxDocMeta(hash = sent.hash, updatedAt = updated)
+                            meta[sent.key] = OnyxDocMeta(
+                                hash = hashPayload(sent.doc.payload),
+                                updatedAt = updated,
+                            )
                         }
                         "conflict" -> {
                             conflicts++
@@ -703,6 +721,7 @@ class OnyxSyncManager @Inject constructor(
                     }
                 }
             }
+            if (applied > 0) forceLikedOrderUpload = false
             persistState()
             accountStore.setLastSync(System.currentTimeMillis())
             _status.update { it.copy(syncing = false, message = "Synced just now") }
@@ -779,9 +798,26 @@ class OnyxSyncManager @Inject constructor(
         )
     }
 
+    /**
+     * Liked Songs sync payload with its track array in canonical set order.
+     * Used only for equality hashing: the payload actually sent to the Hub
+     * keeps the local display order.
+     */
+    private fun canonicalizeLikedPayloadForHash(payload: JsonElement): JsonElement {
+        val obj = payload as? JsonObject ?: return payload
+        if ((obj["mode"] as? JsonPrimitive)?.contentOrNull != com.lastwave.app.data.playlist.LIKED_SONGS_MODE) return payload
+        val raw = (obj["tracksJson"] as? JsonPrimitive)?.contentOrNull ?: return payload
+        val canonicalTracks = likedCanonicalCache
+            ?.takeIf { it.first == raw.length && it.second == raw.hashCode() }
+            ?.third
+            ?: canonicalLikedTracksJson(raw).also { likedCanonicalCache = Triple(raw.length, raw.hashCode(), it) }
+        if (canonicalTracks == raw) return payload
+        return JsonObject(obj.toMutableMap().apply { put("tracksJson", JsonPrimitive(canonicalTracks)) })
+    }
+
     /** Must match the hash used by [buildLocalDocs] for change detection. */
     private fun hashPayload(payload: JsonElement?): String =
-        canonicalJson(payload ?: JsonNull).encodeUtf8().sha256().hex()
+        canonicalJson(canonicalizeLikedPayloadForHash(payload ?: JsonNull)).encodeUtf8().sha256().hex()
 
     private suspend fun buildLocalDocs(): Map<String, LocalDoc> = withContext(Dispatchers.IO) {
         val out = LinkedHashMap<String, LocalDoc>()
@@ -797,7 +833,16 @@ class OnyxSyncManager @Inject constructor(
                 )
                 return
             }
-            val hash = canonicalJson(payload).encodeUtf8().sha256().hex()
+            // Liked Songs hashes by its canonical *set* so two devices with the
+            // same songs but different display order never re-upload each other's
+            // doc forever. The document payload itself keeps the local order.
+            val isLikedPlaylist = collection == "playlist" &&
+                (payload.jsonObject["mode"] as? JsonPrimitive)?.contentOrNull == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
+            val hash = if (isLikedPlaylist && forceLikedOrderUpload) {
+                canonicalJson(payload).encodeUtf8().sha256().hex()
+            } else {
+                hashPayload(payload)
+            }
             val previous = meta[key]
             val updatedAt = if (previous != null && previous.hash == hash) {
                 previous.updatedAt
@@ -856,15 +901,11 @@ class OnyxSyncManager @Inject constructor(
         allPlaylists.forEach { playlist ->
             val isLiked = playlist.mode == com.lastwave.app.data.playlist.LIKED_SONGS_MODE
             if (isLiked && playlist.id != canonicalLiked?.id) return@forEach
-            val payloadTracksJson = if (isLiked) {
-                val raw = playlist.tracksJson
-                val len = raw.length
-                val hash = raw.hashCode()
-                likedCanonicalCache?.takeIf { it.first == len && it.second == hash }?.third
-                    ?: canonicalLikedTracksJson(raw).also { likedCanonicalCache = Triple(len, hash, it) }
-            } else {
-                playlist.tracksJson
-            }
+            // Preserve the local Liked Songs order in the Hub document. Order-
+            // insensitive convergence is handled by [hashPayload] above; sorting
+            // the payload itself made every device that adopted the Hub copy show
+            // Liked Songs alphabetically.
+            val payloadTracksJson = playlist.tracksJson
             if (isLiked && (payloadTracksJson == "[]" || payloadTracksJson.length <= 2)) return@forEach
             val key = "playlist/${playlist.id}"
             val fingerprint = buildString {
@@ -1047,7 +1088,9 @@ class OnyxSyncManager @Inject constructor(
                     title = obj.string("title").ifBlank { "Liked Songs" },
                     subtitle = obj.string("subtitle").ifBlank { "Songs you like in Onyx Music" },
                     mode = com.lastwave.app.data.playlist.LIKED_SONGS_MODE,
-                    tracksJson = canonicalLikedTracksJson(incomingTracksJson),
+                    // Adopt the sender's order verbatim (the canonical sort is
+                    // only for equality hashing, never for the stored playlist).
+                    tracksJson = incomingTracksJson,
                     createdAtMillis = obj.long("createdAtMillis").takeIf { it > 0L } ?: System.currentTimeMillis(),
                     discoverSignature = null,
                     customCoverUri = obj.string("customCoverUri").ifBlank { null },

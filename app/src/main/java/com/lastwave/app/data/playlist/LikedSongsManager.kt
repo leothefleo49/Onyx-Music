@@ -10,6 +10,7 @@ import com.lastwave.app.data.generate.sameSongAs
 import com.lastwave.app.data.generate.toGenerated
 import com.lastwave.app.data.generate.toStored
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
+import com.lastwave.app.data.onyx.OnyxSyncManager
 import com.lastwave.app.data.ytmusic.YtLikedSongsSync
 import com.lastwave.app.data.local.SettingsPreferences
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -137,6 +138,7 @@ class LikedSongsManager @Inject constructor(
     private val applicationScope: CoroutineScope,
     private val settingsPreferences: SettingsPreferences,
     private val likeSync: YtLikedSongsSync,
+    private val onyxSyncManager: OnyxSyncManager,
 ) {
     private val mutationMutex get() = likeSync.mutationMutex
     private val json = Json { ignoreUnknownKeys = true }
@@ -147,14 +149,20 @@ class LikedSongsManager @Inject constructor(
     fun start() {
         if (started) return
         started = true
-        likeSync.start()
         applicationScope.launch(Dispatchers.IO) {
             try {
+                // Capture the journal's original Liked Songs order BEFORE the
+                // like-sync loop can re-capture and overwrite it with a list
+                // that Hub sync had alphabetised.
+                val journalOrderSnapshot = runCatching { likeSync.localLikedOrderSnapshot() }.getOrDefault(emptyList())
+                likeSync.start()
                 // watchLocalSync() used to sit here: it collected the (now removed)
                 // "Save to Liked Songs" setting forever, so nothing below it ever
                 // ran — no startup refresh, no heals, no change listener.
                 migrateLocalOnlyLikes()
                 bootstrapForInstalledVersion()
+                runCatching { restoreLikedOrderIfCanonicalized(journalOrderSnapshot) }
+                    .onFailure { android.util.Log.w("LikedSongsManager", "Liked order repair failed", it) }
                 refresh()
                 // One-time heal for duplicates stacked by older builds (weak
                 // key dedup + unlocked YT-liked import). No-op when clean.
@@ -191,6 +199,31 @@ class LikedSongsManager @Inject constructor(
                 started = false
                 android.util.Log.e("LikedSongsManager", "Liked Songs unsupported on this ROM", error)
             }
+        }
+    }
+
+    /**
+     * Repairs Liked Songs rows that were overwritten with the Hub payload's
+     * alphabetical equality order. The YouTube like journal still carries the
+     * original order, so rows that are currently alphabetically sorted (and
+     * whose journal order is different) are restored to journal order, then
+     * uploaded to the Hub once with that order preserved.
+     */
+    private suspend fun restoreLikedOrderIfCanonicalized(journalSnapshot: List<StoredTrack>) {
+        if (journalSnapshot.size < 20) return
+        val playlist = playlistRepository.getLikedSongs() ?: return
+        val tracks = playlist.tracks
+        if (tracks.size < 20) return
+        val reordered = reorderedLikedTracksIfCanonicalized(
+            current = tracks,
+            journalTracks = journalSnapshot.map { it.toGenerated() },
+        ) ?: return
+        if (playlistRepository.replaceTracksForSync(playlist.id, reordered, expectedTracks = tracks) != null) {
+            android.util.Log.i(
+                "LikedSongsManager",
+                "Restored Liked Songs order from journal (${reordered.size} tracks)",
+            )
+            onyxSyncManager.requestLikedOrderUpload()
         }
     }
 
@@ -434,4 +467,42 @@ class LikedSongsManager @Inject constructor(
         const val BOOTSTRAPPED_VERSION_KEY = "bootstrapped_version_code"
         const val LIKE_WRITE_ATTEMPTS = 4
     }
+}
+
+/**
+ * Returns the Liked Songs list restored to the like-journal order when [current]
+ * was overwritten with the alphabetical equality order (the Hub sync artifact),
+ * or null when no repair is needed / safe.
+ */
+internal fun reorderedLikedTracksIfCanonicalized(
+    current: List<GeneratedTrack>,
+    journalTracks: List<GeneratedTrack>,
+): List<GeneratedTrack>? {
+    if (current.size < 20 || journalTracks.size < 20) return null
+    val alphabeticalOrder = compareBy<GeneratedTrack>(
+        { it.name.trim().lowercase() },
+        { it.artist.trim().lowercase() },
+    )
+    // Only touch a list whose stored order is exactly alphabetical; a
+    // user-chosen order is never overwritten.
+    if (current.sortedWith(alphabeticalOrder) != current) return null
+    if (journalTracks.sortedWith(alphabeticalOrder) == journalTracks) return null
+    val markerPositions = HashMap<String, ArrayDeque<Int>>()
+    journalTracks.forEachIndexed { index, track ->
+        track.likedMarkers().forEach { marker ->
+            markerPositions.getOrPut(marker) { ArrayDeque() }.addLast(index)
+        }
+    }
+    val matched = ArrayList<Pair<Int, GeneratedTrack>>(current.size)
+    val unmatched = ArrayList<Pair<Int, GeneratedTrack>>()
+    current.forEachIndexed { localIndex, track ->
+        val journalIndex = track.likedMarkers().firstNotNullOfOrNull { marker ->
+            markerPositions[marker]?.removeFirstOrNull()
+        }
+        if (journalIndex != null) matched += journalIndex to track else unmatched += localIndex to track
+    }
+    if (matched.size < current.size / 2) return null
+    val reordered = matched.sortedBy { it.first }.map { it.second } +
+        unmatched.sortedBy { it.first }.map { it.second }
+    return reordered.takeIf { it != current }
 }

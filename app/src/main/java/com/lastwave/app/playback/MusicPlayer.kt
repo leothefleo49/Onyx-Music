@@ -3453,6 +3453,12 @@ class MusicPlayer @Inject constructor(
         startPositionMs: Long = 0L,
         savedShuffleOrder: List<Int> = emptyList(),
         isQueueReplay: Boolean = false,
+        /**
+         * True when the user tapped a specific row. That exact song must start
+         * even if shuffle is enabled (shuffle only orders the songs after it);
+         * otherwise tapping an already-played row picks a random different song.
+         */
+        preserveStartIndex: Boolean = false,
     ) {
         playlistRecencyStore.onPlaybackContextChanged(sourceLabel)
         if (!enableRadioContinuation) disableRadioQueue()
@@ -3466,6 +3472,7 @@ class MusicPlayer @Inject constructor(
             startPositionMs = startPositionMs,
             savedShuffleOrder = savedShuffleOrder,
             isQueueReplay = isQueueReplay,
+            preserveStartIndex = preserveStartIndex,
         )
     }
 
@@ -3520,6 +3527,7 @@ class MusicPlayer @Inject constructor(
         savedShuffleOrder: List<Int> = emptyList(),
         captureUndo: Boolean = true,
         isQueueReplay: Boolean = false,
+        preserveStartIndex: Boolean = false,
     ) {
         if (tracks.isEmpty()) return
         // Snapshot the currently playing song & session play history BEFORE replacing the queue
@@ -3540,7 +3548,7 @@ class MusicPlayer @Inject constructor(
             keys to sigs
         }
         val requestedIndex = startIndex.coerceIn(tracks.indices)
-        val selectedIndex = if (startShuffled && !isQueueReplay && savedShuffleOrder.isEmpty() && tracks.size > 1) {
+        val selectedIndex = if (!preserveStartIndex && startShuffled && !isQueueReplay && savedShuffleOrder.isEmpty() && tracks.size > 1) {
             pickFreshShuffleStartIndex(
                 totalCount = tracks.size,
                 requestedIndex = requestedIndex,
@@ -9718,18 +9726,62 @@ class MusicPlayer @Inject constructor(
             ?: findKnownDuration(track)?.takeIf { it > 0L && it != 210_000L }
             ?: iTunesSearchClient.peekCachedMatch(track.title, track.artist)?.trackTimeMillis?.takeIf { it > 0L }
         if (logStartup) PlaybackStartupLog.videoIdLookupStart()
-        return try {
-            innerTube.findBestMatch(
-                title = track.title,
-                artist = track.artist,
-                prefetchStreams = false,
-                excludedVideoIds = allExcluded,
-                expectedDurationMs = expectedDurationMs,
-            ).videoId.takeIf { it.isNotBlank() }?.also { freshId ->
+        try {
+            val catalogMatch = try {
+                innerTube.findBestMatch(
+                    title = track.title,
+                    artist = track.artist,
+                    prefetchStreams = false,
+                    excludedVideoIds = allExcluded,
+                    expectedDurationMs = expectedDurationMs,
+                ).videoId.takeIf { it.isNotBlank() }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+            if (catalogMatch != null) {
                 // Fresh search already ran the full catalog gate — remember it scoped to this track
                 // so this id never pays an extra metadata round trip later, without trusting it for other songs.
-                com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberStoredIdIdentity(freshId, true, beatTrackKey)
+                com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberStoredIdIdentity(catalogMatch, true, beatTrackKey)
+                return catalogMatch
             }
+            // Some Liked Songs rows (Spotify imports, soundtracks, user uploads)
+            // exist on YouTube but not in the YTM Songs filter. Fall back to
+            // YouTube video search with the same strict take/artist/runtime gate
+            // so blank-videoId rows still play instead of failing and skipping.
+            val tm = com.lastwave.app.data.music.TextMatch
+            val expectedSec = expectedDurationMs?.takeIf { it > 0L }?.let { ((it + 500L) / 1_000L) }
+            val fallback = runCatching {
+                innerTube.searchVideos("${track.title} ${track.artist}".trim(), limit = 12)
+            }.getOrDefault(emptyList())
+                .asSequence()
+                .filter { it.videoId.isNotBlank() && it.videoId !in allExcluded }
+                .filter { candidate ->
+                    if (tm.isCatalogCandidate(
+                            candidate = candidate,
+                            title = track.title,
+                            artist = track.artist,
+                            expectedDurationMs = expectedDurationMs,
+                            allowLabelRuntimeOverride = true,
+                        )
+                    ) return@filter true
+                    val titleOk = tm.isSameTake(candidate.title, track.title, track.artist) &&
+                        tm.isSafeTitleMatch(candidate.title, track.title, track.artist)
+                    val artistOk = !tm.isCoverOrDerivativeArtist(candidate.artist, track.artist) &&
+                        tm.isVerifiedArtistMatch(candidate.artist, track.artist, candidate.title)
+                    val candSec = candidate.durationSeconds?.takeIf { it > 0 }
+                    val runtimeOk = expectedSec == null || candSec == null ||
+                        kotlin.math.abs(candSec - expectedSec) <= 4 ||
+                        (artistOk && candSec >= expectedSec && candSec - expectedSec <= 75)
+                    titleOk && artistOk && runtimeOk
+                }
+                .maxByOrNull { tm.matchScore(it, track.title, track.artist, expectedDurationMs) }
+            val fallbackId = fallback?.videoId?.takeIf { it.isNotBlank() }
+            if (fallbackId != null) {
+                com.lastwave.app.playback.resolve.BeatMatchVerifier.rememberStoredIdIdentity(fallbackId, true, beatTrackKey)
+            }
+            return fallbackId
         } finally {
             if (logStartup) PlaybackStartupLog.videoIdLookupEnd()
         }
@@ -12042,9 +12094,11 @@ class MusicPlayer @Inject constructor(
                 current = if (state.current?.mediaIdKey() == track.mediaIdKey()) learned else state.current,
             )
         }
-        // Only permanently pin onto stored playlists once audio-verified (or when healing a dead stored ID
-        // whose runtime matches catalog metadata) so unverified fallbacks never poison user playlists!
-        if (persistToPlaylists || rematchedFromVideoId != null) {
+        // Pin onto stored playlists once audio-verified, when healing a dead
+        // stored ID, or when the row had no videoId at all (Liked Songs imports):
+        // without persisting blank-id resolutions the same track had to be
+        // searched again on every play and could fail/skip next time.
+        if (persistToPlaylists || rematchedFromVideoId != null || previousVideoId == null) {
             applicationScope.launch(Dispatchers.IO) {
                 runCatching {
                     playlistRepository.pinVideoIdForSong(

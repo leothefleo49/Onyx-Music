@@ -746,19 +746,42 @@ class PlaylistViewModel @Inject constructor(
             if (cachedKey == cacheKey) return cachedPlaylist
         }
 
-        val seenKeys = HashSet<String>((playlist.tracks.size + spotifyLiked.size + localLikedTracks.size) * 2)
+        val indexByKey = HashMap<String, Int>((playlist.tracks.size + spotifyLiked.size + localLikedTracks.size) * 2)
         val merged = ArrayList<GeneratedTrack>(playlist.tracks.size + spotifyLiked.size + localLikedTracks.size)
-        fun appendUnique(track: GeneratedTrack) {
+        fun mergeUnique(track: GeneratedTrack) {
             val norm = com.lastwave.app.data.spotify.mirror.SpotifyTrackNormalizer
                 .canonicalTrackKey(track.name, track.artist)
             val dedupKey = norm.ifBlank { track.key }.ifBlank { track.url }
-            if (dedupKey.isNotBlank() && seenKeys.add(dedupKey)) {
+            if (dedupKey.isBlank()) {
                 merged += track
+                return
             }
+            val existingIndex = indexByKey[dedupKey]
+            if (existingIndex == null) {
+                indexByKey[dedupKey] = merged.size
+                merged += track
+                return
+            }
+            // Keep the first row's position (stored Liked Songs order) but fill
+            // metadata the other service knows: Spotify liked tracks carry
+            // previewUrl/spotifyId/duration/artwork that the older bare rows lack.
+            val existing = merged[existingIndex]
+            val enriched = existing.copy(
+                url = existing.url.ifBlank { track.url },
+                artworkUrl = existing.artworkUrl?.takeIf { it.isNotBlank() } ?: track.artworkUrl,
+                album = existing.album?.takeIf { it.isNotBlank() } ?: track.album,
+                durationMs = existing.durationMs?.takeIf { it > 0L } ?: track.durationMs,
+                trackNumber = existing.trackNumber ?: track.trackNumber,
+                isrc = existing.isrc?.takeIf { it.isNotBlank() } ?: track.isrc,
+                spotifyId = existing.spotifyId?.takeIf { it.isNotBlank() } ?: track.spotifyId,
+                previewUrl = existing.previewUrl?.takeIf { it.isNotBlank() } ?: track.previewUrl,
+                isExplicit = existing.isExplicit || track.isExplicit,
+            )
+            if (enriched != existing) merged[existingIndex] = enriched
         }
-        playlist.tracks.forEach(::appendUnique)
-        spotifyLiked.forEach(::appendUnique)
-        localLikedTracks.forEach(::appendUnique)
+        playlist.tracks.forEach(::mergeUnique)
+        spotifyLiked.forEach(::mergeUnique)
+        localLikedTracks.forEach(::mergeUnique)
         return playlist.copy(tracks = merged, remoteTrackCount = null).also {
             unifiedLikedCache = cacheKey to it
         }

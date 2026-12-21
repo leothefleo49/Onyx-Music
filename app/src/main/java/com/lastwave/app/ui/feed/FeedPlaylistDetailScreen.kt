@@ -212,7 +212,7 @@ fun FeedPlaylistDetailScreen(
                 }
                 PlaylistContent(
                     playlist = current.playlist,
-                    onPlay = { tracks, index, shuffled -> viewModel.playTracks(tracks, index, shuffled) },
+                    onPlay = { tracks, index, shuffled, preserveStart -> viewModel.playTracks(tracks, index, shuffled, preserveStartIndex = preserveStart) },
                     onSave = viewModel::saveToLibrary,
                     onUnsave = viewModel::unsaveFromLibrary,
                     onDownloadAll = viewModel::downloadAll,
@@ -262,7 +262,7 @@ private object OnlinePlaylistSortMemory {
 @Composable
 private fun PlaylistContent(
     playlist: YouTubePlaylistResult,
-    onPlay: (List<YouTubeMusicTrack>, Int, Boolean) -> Unit,
+    onPlay: (List<YouTubeMusicTrack>, Int, Boolean, Boolean) -> Unit,
     onSave: () -> Unit,
     onUnsave: () -> Unit,
     onDownloadAll: (List<YouTubeMusicTrack>) -> Int,
@@ -474,7 +474,7 @@ private fun PlaylistContent(
                     }
 
                     Surface(
-                        onClick = { onPlay(displayedTracks, 0, shuffleOn) },
+                        onClick = { onPlay(displayedTracks, 0, shuffleOn, false) },
                         enabled = displayedTracks.isNotEmpty(),
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary,
@@ -650,7 +650,7 @@ private fun PlaylistContent(
                 title = track.title,
                 subtitle = track.artistAndAlbum(),
                 position = groupPositionFor(index, displayedTracks.size),
-                onClick = { onPlay(displayedTracks, index, shuffleOn) },
+                onClick = { onPlay(displayedTracks, index, shuffleOn, true) },
                 onLongClick = { menuTrack = track },
                 onSwipeToQueue = {
                     musicPlayer.addToQueue(track.toPlayableTrack())
@@ -723,7 +723,7 @@ private fun PlaylistContent(
                     artworkUrl = track.artworkUrl,
                     videoId = track.videoId.takeIf(String::isNotBlank),
                     sourceLabel = playlist.title.ifBlank { "Mix" },
-                    onPlay = { onPlay(displayedTracks, trayIndex, shuffleOn) },
+                    onPlay = { onPlay(displayedTracks, trayIndex, shuffleOn, true) },
                 ),
                 onDismiss = { miniTrayIndex = null },
             )

@@ -252,6 +252,12 @@ internal object TextMatch {
     // deliberately excluded because it is often part of the real title
     // ("Stay With Me"), while ft/feat/featuring are always credit markers.
     private val BARE_FEATURING_CLAUSE = Regex("(?i)\\s+(?:feat(?:uring)?|ft)\\.?\\s+.*$")
+    // Streaming catalogs suffix soundtracks with " - From \"Movie\"" (Spotify)
+    // while YouTube Music often uses parentheses; strip the bare dash form too
+    // so "Merry-Go-Round of Life - from 'Howl's Moving Castle'" matches its YTM
+    // catalog entry instead of failing every search and being skipped.
+    private val BARE_SOUNDTRACK_CLAUSE =
+        Regex("(?i)\\s+-\\s+(?:from\\s+|the\\s+official\\s+(?:motion\\s+picture\\s+)?soundtrack\\b).*$")
     private val FEATURE_MARKER_WORDS = setOf("ft", "feat", "featuring")
     private val SOUNDTRACK_OR_OST_CLAUSE =
         Regex("(?i)[(\\[]\\s*(from\\s+[\"']?|ost\\b|original\\s+(?:motion\\s+picture\\s+)?soundtrack)[^)\\]]*[)\\]]")
@@ -429,6 +435,7 @@ internal object TextMatch {
         .replace(SOUNDTRACK_OR_OST_CLAUSE, " ")
         .replace(VERSION_OR_LABEL_CLAUSE, " ")
         .replace(BARE_FEATURING_CLAUSE, " ")
+        .replace(BARE_SOUNDTRACK_CLAUSE, " ")
 
     fun similarity(a: String, b: String): Int {
         val normA = normalize(a)
@@ -760,8 +767,25 @@ internal object TextMatch {
             !verifiedArtist &&
             isGenericOrLabelArtist(cleanArtist) &&
             isRuntimeConfirmedTitleMatch(candidate.title, title, expectedDurationMs, candidate.durationSeconds)
+        // A cover/remix album tag vetoes the candidate, except when the artist
+        // is strongly verified and the exact runtime confirms this is the same
+        // recording. Legitimate releases like Joe Hisaishi's "FREEDOM PIANO
+        // STORIES 4" carry the word PIANO in the album title and used to be
+        // rejected as if they were a piano-cover compilation.
+        val artistIgnore = normalize(cleanArtist).split(' ').filter { it.isNotBlank() }.toSet()
+        val forbiddenAlbumTakes = if (candidate.album.isNullOrBlank()) {
+            emptySet()
+        } else {
+            (takes(candidate.album, artistIgnore) - takes(title, artistIgnore)).filter {
+                it in COVER_CHANNEL_WORDS || it == "remix" || it == "remixes" || it == "live"
+            }.toSet()
+        }
+        val albumTakeOk = forbiddenAlbumTakes.isEmpty() ||
+            (verifiedArtist && strongArtistMatch &&
+                isRuntimeConfirmedTitleMatch(candidate.title, title, expectedDurationMs, candidate.durationSeconds))
         return notCoverChannel &&
-            isSameTake(candidate.title, title, cleanArtist, candidateAlbum = candidate.album) &&
+            albumTakeOk &&
+            isSameTake(candidate.title, title, cleanArtist) &&
             !isSevereDurationMismatch(
                 expectedMs = expectedDurationMs,
                 candidateSec = candidate.durationSeconds,

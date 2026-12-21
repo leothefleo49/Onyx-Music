@@ -530,6 +530,14 @@ class YtLikedSongsSync @Inject constructor(
         }
     }
 
+    /**
+     * The saved pre-canonicalisation Liked Songs order, oldest snapshot first.
+     * Used once to repair a library whose stored Liked Songs were written back
+     * in the Hub's alphabetical equality order.
+     */
+    suspend fun localLikedOrderSnapshot(): List<StoredTrack> =
+        runCatching { readJournal().localTracks.orEmpty() }.getOrDefault(emptyList())
+
     private suspend fun readJournal(): LikeSyncJournal {
         val raw = dataStore.data.recoverPreferences("YtLikedSongsSync").first().readSafely(JOURNAL_KEY)
         val cached = cachedJournal

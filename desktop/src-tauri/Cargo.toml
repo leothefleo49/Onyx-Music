@@ -1,6 +1,6 @@
 [package]
 name = "lastwave"
-version = "1.6.37"
+version = "1.6.38"
 description = "Onyx Music Desktop"
 authors = ["Onyx Music"]
 edition = "2021"
