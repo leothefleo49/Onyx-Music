@@ -159,6 +159,14 @@ class PlaylistViewModel @Inject constructor(
     val syncedPlaylistIds: StateFlow<Set<Long>?> = ytMusicPreferences.syncedPlaylistIds
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    /**
+     * Reactive downloaded-track identities. Playlist detail derives the "all
+     * downloaded" highlight from this, so it stays lit after closing/reopening
+     * the app until the playlist or its downloads change.
+     */
+    val downloadedIdentities: StateFlow<Set<String>> = trackDownloadManager.downloadedIdentities
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
     fun toggleYtSync(playlistId: Long) {
         viewModelScope.launch {
             // A failed read must abort the toggle: an empty fallback here

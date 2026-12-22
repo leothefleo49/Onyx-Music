@@ -65,7 +65,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -122,6 +124,8 @@ class TrackDownloadManager @Inject constructor(
     internal val losslessMusicApi: LosslessMusicApi,
     internal val audiusApi: com.lastwave.app.data.music.AudiusApi,
     internal val soundCloudApi: SoundCloudApi,
+    internal val jamendoApi: JamendoApi,
+    internal val internetArchiveApi: InternetArchiveApi,
 ) {
     companion object {
         const val CHANNEL_ID = "lastwave_downloads"
@@ -280,6 +284,23 @@ class TrackDownloadManager @Inject constructor(
 
     internal val _downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val downloads: StateFlow<Map<String, DownloadProgress>> = _downloads.asStateFlow()
+
+    /**
+     * Reactive identity set of every downloaded row (trackKey + normalized
+     * title|artist keys). Playlist screens derive their "all downloaded"
+     * highlight from this instead of a transient toggle, so it survives closing
+     * and reopening the app and turns off as soon as the playlist or downloads
+     * change.
+     */
+    val downloadedIdentities: kotlinx.coroutines.flow.Flow<Set<String>> = downloadedTrackDao.getAllIdentities()
+        .map { rows ->
+            val identities = HashSet<String>(rows.size * 3)
+            for (row in rows) {
+                identities.addAll(downloadedRowIdentities(row.trackKey, row.title, row.artist))
+            }
+            identities
+        }
+        .distinctUntilChanged()
 
     /**
      * A download worker is background work: an unexpected throwable must fail
@@ -1070,6 +1091,9 @@ class TrackDownloadManager @Inject constructor(
                         finalArtist = finalArtist,
                         lookupArtist = lookupArtist,
                         callerDurationMs = callerDurationMs,
+                        preferLossless = requestedDownloadQuality == LosslessMusicApi.QUALITY_MAX_HI_RES ||
+                            requestedDownloadQuality == LosslessMusicApi.QUALITY_HI_RES_96 ||
+                            requestedDownloadQuality == LosslessMusicApi.QUALITY_CD_LOSSLESS,
                         explicitVideoId = videoId,
                         preloadedBestMatch = preloadedBestMatch,
                         notifId = notifId,
@@ -1795,6 +1819,7 @@ class TrackDownloadManager @Inject constructor(
         finalArtist: String,
         lookupArtist: String,
         callerDurationMs: Long?,
+        preferLossless: Boolean,
         explicitVideoId: String?,
         preloadedBestMatch: YouTubeMusicTrack?,
         notifId: Int,
@@ -1860,6 +1885,52 @@ class TrackDownloadManager @Inject constructor(
                         // strict catalog search: the search can reject an upload
                         // playback accepted (e.g. an official video whose title
                         // carries a featured-artist clause).
+                        // "If it played, it can be downloaded": remember the exact
+                        // stream (YouTube id or direct provider URL) the last
+                        // successful playback resolved. Only reused on the first
+                        // attempt so a stale URL cannot block the normal search.
+                        val playedMemory = if (ytAttempt == 1) {
+                            PlaybackSourceMemory.recent(finalTitle, finalArtist)
+                        } else null
+                        val memoryStream = playedMemory
+                            ?.takeIf { it.youtubeVideoId == null && it.url.startsWith("http") }
+                            ?.let { memory ->
+                                val mime = memory.mimeType.ifBlank { "audio/mpeg" }
+                                val losslessMemory = memory.losslessFormatId == LosslessMusicApi.QUALITY_MAX_HI_RES ||
+                                    memory.losslessFormatId == LosslessMusicApi.QUALITY_HI_RES_96 ||
+                                    memory.losslessFormatId == LosslessMusicApi.QUALITY_CD_LOSSLESS ||
+                                    mime.contains("flac", ignoreCase = true)
+                                android.util.Log.i(
+                                    "TrackDownloadManager",
+                                    "Reusing playback source for $finalTitle by $finalArtist (mime=$mime lossless=$losslessMemory)",
+                                )
+                                com.lastwave.app.data.music.YouTubeAudioStream(
+                                    videoId = "memory:${finalTitle.hashCode()}",
+                                    url = memory.url,
+                                    itag = null,
+                                    mimeType = mime,
+                                    codec = memory.audioCodec,
+                                    bitrate = (memory.bitrateKbps ?: 0) * 1000,
+                                    sampleRateHz = 44_100,
+                                    durationMs = callerDurationMs,
+                                    contentLength = null,
+                                    isAdaptive = false,
+                                    clientProfile = if (memory.isHls) {
+                                        "SOUNDCLOUD_HLS"
+                                    } else if (losslessMemory) {
+                                        "LOSSLESS_MEMORY"
+                                    } else {
+                                        "PLAYBACK_MEMORY"
+                                    },
+                                    authScope = "memory",
+                                    requestHeaders = memory.requestHeaders.filterKeys {
+                                        !it.equals("User-Agent", ignoreCase = true)
+                                    },
+                                    userAgent = memory.requestHeaders.entries
+                                        .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                                        ?.value ?: DOWNLOAD_USER_AGENT,
+                                )
+                            }
                         val recentlyPlayedId = innerTube.recentPlaybackVideoId(finalTitle, finalArtist)
                             ?: runCatching {
                                 com.lastwave.app.playback.resolve.BeatMatchVerifier.confirmedVideoIdFor(
@@ -1867,6 +1938,7 @@ class TrackDownloadManager @Inject constructor(
                                     trackKey = com.lastwave.app.playback.resolve.BeatMatchVerifier.trackKey(finalTitle, finalArtist),
                                 )
                             }.getOrNull()
+                            ?: playedMemory?.youtubeVideoId
                         recentlyPlayedId?.takeIf { it.isNotBlank() }?.let { playedId ->
                             candidateTracks.putIfAbsent(
                                 playedId,
@@ -2005,7 +2077,13 @@ class TrackDownloadManager @Inject constructor(
                         // complete 320 kbps MP3, and unlike YouTube it does not
                         // need a video identity. Strict title + artist match
                         // keeps this from downloading a different recording.
-                        val audiusTrack = if (candidateTracks.isEmpty()) {
+                        // A stream that already played for this song (Audius,
+                        // SoundCloud, lossless add-on, Jamendo, Internet Archive,
+                        // manual URL...) downloads directly — no search needed.
+                        // A source that just played for this exact song always wins over
+                        // freshly searched candidates: it is proven to be the right recording.
+                        val directMemoryStream = memoryStream
+                        val audiusTrack = if (candidateTracks.isEmpty() && directMemoryStream == null) {
                             runCatching {
                                 kotlinx.coroutines.withTimeoutOrNull(4_000L) {
                                     audiusApi.findBest(finalTitle, lookupArtist, callerDurationMs)
@@ -2047,10 +2125,10 @@ class TrackDownloadManager @Inject constructor(
                                 durationMs = audiusTrack?.durationMs ?: 0L
                             }
                         }
-                        var pickedStream: com.lastwave.app.data.music.YouTubeAudioStream? = audiusStream
+                        var pickedStream: com.lastwave.app.data.music.YouTubeAudioStream? = directMemoryStream ?: audiusStream
                         var soundCloudTrack: SoundCloudApi.Track? = null
                         if (pickedStream == null && candidateTracks.isEmpty()) {
-                            // Last resort: SoundCloud carries many underground funk/phonk
+                            // SoundCloud carries many underground funk/phonk
                             // edits that never enter YouTube's strict search top results.
                             val scTrack = runCatching {
                                 kotlinx.coroutines.withTimeoutOrNull(6_000L) {
@@ -2068,10 +2146,45 @@ class TrackDownloadManager @Inject constructor(
                                 if (durationMs <= 0L) durationMs = scTrack.durationMs
                             }
                         }
+                        if (pickedStream == null && candidateTracks.isEmpty()) {
+                            // Jamendo public catalog: full MP3/OGG and often true FLAC.
+                            val jamendoTrack = runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                                    jamendoApi.findBest(finalTitle, lookupArtist, callerDurationMs, preferLossless)
+                                }
+                            }.getOrNull()
+                            if (jamendoTrack != null) {
+                                pickedStream = jamendoTrack.toDownloadStream()
+                                if (resolvedArtworkUrl == null) resolvedArtworkUrl = jamendoTrack.artworkUrl
+                                if (resolvedAlbum == null) resolvedAlbum = jamendoTrack.album?.takeIf { it.isNotBlank() }
+                                if (durationMs <= 0L) durationMs = jamendoTrack.durationMs
+                                android.util.Log.i(
+                                    "TrackDownloadManager",
+                                    "Using Jamendo fallback (${jamendoTrack.title} by ${jamendoTrack.artist}, " +
+                                        "${if (jamendoTrack.isLossless) "FLAC" else "${jamendoTrack.bitrateKbps ?: 0}kbps"}) for $finalTitle",
+                                )
+                            }
+                        }
+                        if (pickedStream == null && candidateTracks.isEmpty()) {
+                            // Internet Archive: live/classical/public-domain recordings, often FLAC.
+                            val archiveTrack = runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                                    internetArchiveApi.findBest(finalTitle, lookupArtist, callerDurationMs, preferLossless)
+                                }
+                            }.getOrNull()
+                            if (archiveTrack != null) {
+                                pickedStream = archiveTrack.toDownloadStream()
+                                if (durationMs <= 0L) archiveTrack.durationMs?.takeIf { it > 0L }?.let { durationMs = it }
+                                android.util.Log.i(
+                                    "TrackDownloadManager",
+                                    "Using Internet Archive fallback (${archiveTrack.identifier}/${archiveTrack.fileName}, ${archiveTrack.codec}) for $finalTitle",
+                                )
+                            }
+                        }
                         if (candidateTracks.isEmpty() && pickedStream == null) {
                             throw IOException(
                                 "No downloadable source found for $finalTitle by $finalArtist " +
-                                    "(tried lossless add-ons, YouTube Music, YouTube, Audius, SoundCloud)",
+                                    "(tried lossless add-ons, YouTube Music, YouTube, Audius, SoundCloud, Jamendo, Internet Archive)",
                             )
                         }
                         var chosenTrack: YouTubeMusicTrack? = null
@@ -2177,11 +2290,41 @@ class TrackDownloadManager @Inject constructor(
                                         "Using SoundCloud fallback (${scTrack.title} by ${scTrack.uploader}, ${scTrack.bitrateKbps}kbps) for $finalTitle",
                                     )
                                     scTrack.toDownloadStream()
-                                } else null
+                                } else run {
+                                    val jamendoTrack = runCatching {
+                                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                                            jamendoApi.findBest(finalTitle, lookupArtist, callerDurationMs, preferLossless)
+                                        }
+                                    }.getOrNull()
+                                    if (jamendoTrack != null) {
+                                        if (resolvedArtworkUrl == null) resolvedArtworkUrl = jamendoTrack.artworkUrl
+                                        if (resolvedAlbum == null) resolvedAlbum = jamendoTrack.album?.takeIf { it.isNotBlank() }
+                                        if (durationMs <= 0L) durationMs = jamendoTrack.durationMs
+                                        android.util.Log.i(
+                                            "TrackDownloadManager",
+                                            "Using Jamendo fallback (${jamendoTrack.title} by ${jamendoTrack.artist}) for $finalTitle",
+                                        )
+                                        jamendoTrack.toDownloadStream()
+                                    } else run {
+                                        val archiveTrack = runCatching {
+                                            kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                                                internetArchiveApi.findBest(finalTitle, lookupArtist, callerDurationMs, preferLossless)
+                                            }
+                                        }.getOrNull()
+                                        if (archiveTrack != null) {
+                                            if (durationMs <= 0L) archiveTrack.durationMs?.takeIf { it > 0L }?.let { durationMs = it }
+                                            android.util.Log.i(
+                                                "TrackDownloadManager",
+                                                "Using Internet Archive fallback (${archiveTrack.identifier}, ${archiveTrack.codec}) for $finalTitle",
+                                            )
+                                            archiveTrack.toDownloadStream()
+                                        } else null
+                                    }
+                                }
                             }
                         } ?: throw (lastResolveError ?: IOException(
                             "No downloadable source found for $finalTitle by $finalArtist " +
-                                "(tried lossless add-ons, YouTube Music, YouTube, Audius, SoundCloud)",
+                                "(tried lossless add-ons, YouTube Music, YouTube, Audius, SoundCloud, Jamendo, Internet Archive)",
                         ))
                         failedYtStream = resolvedStream
                         if (resolvedArtworkUrl == null) {
@@ -2227,7 +2370,13 @@ class TrackDownloadManager @Inject constructor(
                             ytStream.clientProfile != "SOUNDCLOUD_HLS" &&
                             ytStream.clientProfile != "SOUNDCLOUD"
                         val rawMime = ytStream.mimeType.orEmpty().lowercase()
-                        if (rawMime.contains("mp4") || rawMime.contains("m4a") || rawMime.contains("aac")) {
+                        if (rawMime.contains("flac")) {
+                            // True lossless from Jamendo, Internet Archive, a
+                            // lossless add-on or a played lossless source.
+                            extension = "flac"
+                            mimeType = "audio/flac"
+                            formatBadge = "FLAC"
+                        } else if (rawMime.contains("mp4") || rawMime.contains("m4a") || rawMime.contains("aac")) {
                             extension = "m4a"
                             mimeType = "audio/mp4"
                             formatBadge = "M4A AAC"
@@ -2248,7 +2397,7 @@ class TrackDownloadManager @Inject constructor(
                             mimeType = "audio/mp4"
                             formatBadge = "AUDIO"
                         }
-                        isLossless = false
+                        isLossless = rawMime.contains("flac")
 
                         val rawFile = File.createTempFile("dl_raw_", ".$extension", context.cacheDir)
                         tempDownloadFile = rawFile
@@ -2982,6 +3131,42 @@ private fun SoundCloudApi.Track.toDownloadStream(): com.lastwave.app.data.music.
         contentLength = null,
         isAdaptive = isHls,
         clientProfile = if (isHls) "SOUNDCLOUD_HLS" else "SOUNDCLOUD",
+        authScope = "anonymous",
+        requestHeaders = emptyMap(),
+        userAgent = TrackDownloadManager.DOWNLOAD_USER_AGENT,
+    )
+
+private fun JamendoApi.Track.toDownloadStream(): com.lastwave.app.data.music.YouTubeAudioStream =
+    com.lastwave.app.data.music.YouTubeAudioStream(
+        videoId = "jamendo:$id",
+        url = url,
+        itag = null,
+        mimeType = mimeType,
+        codec = codec.lowercase(),
+        bitrate = (bitrateKbps ?: 0) * 1000,
+        sampleRateHz = 44_100,
+        durationMs = durationMs,
+        contentLength = null,
+        isAdaptive = false,
+        clientProfile = "JAMENDO",
+        authScope = "anonymous",
+        requestHeaders = emptyMap(),
+        userAgent = TrackDownloadManager.DOWNLOAD_USER_AGENT,
+    )
+
+private fun InternetArchiveApi.Track.toDownloadStream(): com.lastwave.app.data.music.YouTubeAudioStream =
+    com.lastwave.app.data.music.YouTubeAudioStream(
+        videoId = "archive:$identifier:$fileName",
+        url = url,
+        itag = null,
+        mimeType = mimeType,
+        codec = codec.lowercase(),
+        bitrate = (bitrateKbps ?: 0) * 1000,
+        sampleRateHz = 44_100,
+        durationMs = durationMs,
+        contentLength = null,
+        isAdaptive = false,
+        clientProfile = "ARCHIVE",
         authScope = "anonymous",
         requestHeaders = emptyMap(),
         userAgent = TrackDownloadManager.DOWNLOAD_USER_AGENT,

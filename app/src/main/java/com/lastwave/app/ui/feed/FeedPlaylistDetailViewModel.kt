@@ -30,8 +30,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -72,6 +74,10 @@ class FeedPlaylistDetailViewModel @Inject constructor(
 ) : ViewModel() {
     private val _uiState = MutableStateFlow<FeedPlaylistDetailUiState>(FeedPlaylistDetailUiState.Loading)
     val uiState: StateFlow<FeedPlaylistDetailUiState> = _uiState.asStateFlow()
+
+    /** Downloaded-track identities for the persistent "all downloaded" highlight. */
+    val downloadedIdentities: StateFlow<Set<String>> = downloadManager.downloadedIdentities
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     private val _skipInsights = MutableStateFlow<com.lastwave.app.data.repository.PlaylistSkipInsights?>(null)
     val skipInsights: StateFlow<com.lastwave.app.data.repository.PlaylistSkipInsights?> = _skipInsights.asStateFlow()

@@ -305,7 +305,22 @@ fun PlaylistDetailScreen(
             )
         }
     }
-    var downloadToggleOn by remember(playlistId) { mutableStateOf(false) }
+    // Derived from the real downloads table (not a transient toggle): the
+    // highlight survives closing/reopening the app and turns off by itself when
+    // the playlist gains a song or a download is removed.
+    val downloadedIdentities by viewModel.downloadedIdentities.collectAsStateWithLifecycle()
+    val allTracksDownloaded = remember(playlist.tracks, downloadedIdentities) {
+        com.lastwave.app.data.download.areAllPlaylistTracksDownloaded(
+            playlist.tracks.map { track ->
+                com.lastwave.app.data.download.PlaylistDownloadCheck(
+                    title = track.name,
+                    artist = track.artist,
+                    isLocal = com.lastwave.app.data.generate.isLocalAudioPath(track.url),
+                )
+            },
+            downloadedIdentities,
+        )
+    }
     var showRemoveDownloadsConfirm by remember(playlistId) { mutableStateOf(false) }
     var coverSelection by remember(playlistId) { mutableStateOf<List<String>>(emptyList()) }
     var coverPickerPending by remember { mutableStateOf(false) }
@@ -607,21 +622,20 @@ fun PlaylistDetailScreen(
                         FilledTonalIconButton(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                                if (downloadToggleOn) {
+                                if (allTracksDownloaded) {
                                     showRemoveDownloadsConfirm = true
                                 } else {
                                     viewModel.downloadPlaylist(playlistId)
-                                    downloadToggleOn = true
                                 }
                             },
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = if (downloadToggleOn) {
+                                containerColor = if (allTracksDownloaded) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
                                     MaterialTheme.colorScheme.secondaryContainer
                                 },
-                                contentColor = if (downloadToggleOn) {
+                                contentColor = if (allTracksDownloaded) {
                                     MaterialTheme.colorScheme.onPrimary
                                 } else {
                                     MaterialTheme.colorScheme.onSecondaryContainer
@@ -1429,7 +1443,6 @@ fun PlaylistDetailScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showRemoveDownloadsConfirm = false
-                    downloadToggleOn = false
                     viewModel.removePlaylistDownloads(playlistId)
                 }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             },

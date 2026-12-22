@@ -210,6 +210,7 @@ fun FeedPlaylistDetailScreen(
                         Text(stringResource(if (current.playlist.isComplete) R.string.fpd_retry else R.string.fpd_incomplete))
                     }
                 }
+                val downloadedIdentities by viewModel.downloadedIdentities.collectAsStateWithLifecycle()
                 PlaylistContent(
                     playlist = current.playlist,
                     onPlay = { tracks, index, shuffled, preserveStart -> viewModel.playTracks(tracks, index, shuffled, preserveStartIndex = preserveStart) },
@@ -217,6 +218,7 @@ fun FeedPlaylistDetailScreen(
                     onUnsave = viewModel::unsaveFromLibrary,
                     onDownloadAll = viewModel::downloadAll,
                     onRemoveDownloads = viewModel::removeDownloads,
+                    downloadedIdentities = downloadedIdentities,
                     isSaving = current.isSaving,
                     savedToLibrary = current.savedToLibrary,
                     saveError = current.saveError,
@@ -267,6 +269,7 @@ private fun PlaylistContent(
     onUnsave: () -> Unit,
     onDownloadAll: (List<YouTubeMusicTrack>) -> Int,
     onRemoveDownloads: (List<YouTubeMusicTrack>) -> Int,
+    downloadedIdentities: Set<String> = emptySet(),
     isSaving: Boolean,
     savedToLibrary: Boolean,
     saveError: String?,
@@ -292,7 +295,6 @@ private fun PlaylistContent(
             )
         }
     }
-    var downloadTriggered by remember(playlist.id) { mutableStateOf(false) }
     var showRemoveDownloadsConfirm by remember(playlist.id) { mutableStateOf(false) }
     var showUnsaveConfirm by remember(playlist.id) { mutableStateOf(false) }
     val savedSort = remember(playlist.id) { OnlinePlaylistSortMemory.load(context, playlist.id) }
@@ -320,6 +322,22 @@ private fun PlaylistContent(
                 OnlinePlaylistSort.DEFAULT -> playlist.tracks
             }
         }
+    }
+
+    // Persistent "all downloaded" highlight derived from the real downloads
+    // table: survives closing/reopening the app and clears itself when tracks
+    // are added or downloads removed.
+    val allDownloadsComplete = remember(displayedTracks, downloadedIdentities) {
+        com.lastwave.app.data.download.areAllPlaylistTracksDownloaded(
+            displayedTracks.map { track ->
+                com.lastwave.app.data.download.PlaylistDownloadCheck(
+                    title = track.title,
+                    artist = track.artist,
+                    isLocal = false,
+                )
+            },
+            downloadedIdentities,
+        )
     }
 
     var menuTrack by remember { mutableStateOf<YouTubeMusicTrack?>(null) }
@@ -415,15 +433,20 @@ private fun PlaylistContent(
 
                         FilledTonalIconButton(
                             onClick = {
-                                if (downloadTriggered) {
+                                if (allDownloadsComplete) {
                                     showRemoveDownloadsConfirm = true
                                 } else {
                                     val count = onDownloadAll(displayedTracks)
                                     if (count > 0) {
-                                        downloadTriggered = true
                                         android.widget.Toast.makeText(
                                             context,
                                             "Downloading $count tracks",
+                                            android.widget.Toast.LENGTH_SHORT,
+                                        ).show()
+                                    } else {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "All tracks are already downloaded",
                                             android.widget.Toast.LENGTH_SHORT,
                                         ).show()
                                     }
@@ -432,14 +455,14 @@ private fun PlaylistContent(
                             enabled = displayedTracks.isNotEmpty(),
                             shape = CircleShape,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = if (downloadTriggered) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+                                containerColor = if (allDownloadsComplete) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
                             ),
                             modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
-                                if (downloadTriggered) Icons.Filled.DownloadDone else Icons.Filled.Download,
+                                if (allDownloadsComplete) Icons.Filled.DownloadDone else Icons.Filled.Download,
                                 contentDescription = "Download all tracks",
-                                tint = if (downloadTriggered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSecondaryContainer,
+                                tint = if (allDownloadsComplete) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(21.dp),
                             )
                         }
@@ -757,7 +780,6 @@ private fun PlaylistContent(
                 TextButton(onClick = {
                     showRemoveDownloadsConfirm = false
                     val removed = onRemoveDownloads(displayedTracks)
-                    downloadTriggered = false
                     Toast.makeText(context, "Removed $removed downloads", Toast.LENGTH_SHORT).show()
                 }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             },

@@ -177,6 +177,8 @@ class MusicPlayer @Inject constructor(
     internal val innerTube: InnerTubeMusicApi,
     internal val audiusApi: com.lastwave.app.data.music.AudiusApi,
     internal val soundCloudApi: com.lastwave.app.data.download.SoundCloudApi,
+    internal val jamendoApi: com.lastwave.app.data.download.JamendoApi,
+    internal val internetArchiveApi: com.lastwave.app.data.download.InternetArchiveApi,
     internal val recommendationRepository: RecommendationRepository,
     internal val losslessMusicApi: LosslessMusicApi,
     internal val moduleDrmFactory: ModuleDrmFactory,
@@ -5642,6 +5644,11 @@ class MusicPlayer @Inject constructor(
         player.shuffleModeEnabled = enabled
         preloadNextQueueItem(player.currentMediaItemIndex)
         _state.update { it.copy(shuffleEnabled = enabled, playOrderVersion = it.playOrderVersion + 1L) }
+        // Keep the per-playlist shuffle memory in step even when shuffle is
+        // toggled from the mini player, queue panel, notification or car.
+        _state.value.sourcePlaylistId?.takeIf { it.isNotBlank() }?.let { pid ->
+            runCatching { PlaylistShuffleMemory.setShuffled(appContext, pid, enabled) }
+        }
         persistPlaybackSession()
     }
 
@@ -8959,8 +8966,44 @@ class MusicPlayer @Inject constructor(
             }
         }
         try {
-            request.second.await().also {
-                if (it.isExpired()) throw java.io.IOException("Prepared stream expired")
+            request.second.await().also { stream ->
+                if (stream.isExpired()) throw java.io.IOException("Prepared stream expired")
+                // "If I can play it, I can download it": remember the exact
+                // source that just worked so a download can reuse the video id
+                // or direct provider URL instead of re-searching from scratch.
+                val current = _state.value.current
+                val forCurrentPlayback = claimPlayback || (current != null &&
+                    current.title.equals(track.title, ignoreCase = true) &&
+                    current.artist.equals(track.artist, ignoreCase = true))
+                // Segmented DASH/DRM manifests are not plain downloadable files.
+                val downloadableDirect = stream.segmentedDrm == null &&
+                    !stream.url.substringBefore('?').endsWith(".mpd", ignoreCase = true) &&
+                    !stream.mimeType.contains("dash", ignoreCase = true) &&
+                    !stream.cacheKey.contains("_mpd")
+                if (forCurrentPlayback && !stream.cacheKey.startsWith("local:") &&
+                    !stream.cacheKey.startsWith("offline:") &&
+                    (stream.youtubeCandidate != null || downloadableDirect)
+                ) {
+                    runCatching {
+                        com.lastwave.app.data.download.PlaybackSourceMemory.record(
+                            title = track.title,
+                            artist = track.artist,
+                            url = stream.url,
+                            mimeType = stream.mimeType,
+                            bitrateKbps = stream.bitrateKbps,
+                            audioCodec = stream.audioCodec,
+                            youtubeVideoId = stream.youtubeCandidate?.videoId,
+                            losslessFormatId = stream.qualityTier,
+                            isHls = stream.mimeType.contains("mpegurl", ignoreCase = true) ||
+                                stream.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true),
+                            requestHeaders = buildMap {
+                                putAll(stream.requestHeaders)
+                                stream.userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
+                            },
+                            expiresAtEpochMs = stream.expiresAtEpochMs,
+                        )
+                    }
+                }
             }
         } catch (error: Exception) {
             if (error !is CancellationException || request.second.isCancelled) {
@@ -9300,6 +9343,63 @@ class MusicPlayer @Inject constructor(
                             samplingRateKHz = 44.1,
                             durationMs = soundCloud.durationMs.takeIf { it > 0L } ?: track.durationMs,
                             expiresAtEpochMs = System.currentTimeMillis() + 2 * 60 * 60 * 1000L,
+                        ),
+                    )
+                }
+                val preferLossless = requestedQuality == LosslessMusicApi.QUALITY_MAX_HI_RES ||
+                    requestedQuality == LosslessMusicApi.QUALITY_HI_RES_96 ||
+                    requestedQuality == LosslessMusicApi.QUALITY_CD_LOSSLESS
+                // Open catalogs: Jamendo (full MP3/OGG + often true FLAC) and the
+                // Internet Archive (live/classical/public-domain, often FLAC).
+                val jamendo = try {
+                    withTimeoutOrNull(5_000L) {
+                        jamendoApi.findBest(track.title, track.artist, track.durationMs, preferLossless)
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                if (jamendo != null && jamendo.url.isNotBlank()) {
+                    return@async Result.success(
+                        ResolvedStream(
+                            url = jamendo.url,
+                            mimeType = jamendo.mimeType,
+                            bitrateKbps = jamendo.bitrateKbps,
+                            audioCodec = jamendo.codec,
+                            cacheKey = "jamendo:${jamendo.id}",
+                            qualityTier = if (jamendo.isLossless) LosslessMusicApi.QUALITY_CD_LOSSLESS else null,
+                            isLossless = jamendo.isLossless,
+                            bitDepth = if (jamendo.isLossless) 16 else null,
+                            samplingRateKHz = 44.1,
+                            durationMs = jamendo.durationMs.takeIf { it > 0L } ?: track.durationMs,
+                            expiresAtEpochMs = System.currentTimeMillis() + 6 * 60 * 60 * 1000L,
+                        ),
+                    )
+                }
+                val archive = try {
+                    withTimeoutOrNull(6_000L) {
+                        internetArchiveApi.findBest(track.title, track.artist, track.durationMs, preferLossless)
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                if (archive != null && archive.url.isNotBlank()) {
+                    return@async Result.success(
+                        ResolvedStream(
+                            url = archive.url,
+                            mimeType = archive.mimeType,
+                            bitrateKbps = archive.bitrateKbps,
+                            audioCodec = archive.codec,
+                            cacheKey = "archive:${archive.identifier}:${archive.fileName}",
+                            qualityTier = if (archive.isLossless) LosslessMusicApi.QUALITY_CD_LOSSLESS else null,
+                            isLossless = archive.isLossless,
+                            bitDepth = if (archive.isLossless) 16 else null,
+                            samplingRateKHz = 44.1,
+                            durationMs = archive.durationMs?.takeIf { it > 0L } ?: track.durationMs,
+                            expiresAtEpochMs = System.currentTimeMillis() + 6 * 60 * 60 * 1000L,
                         ),
                     )
                 }

@@ -37,6 +37,13 @@ data class SpotifyMirrorSettings(
     val pauseWhenExternalDeviceActive: Boolean = true,
     /** Minimum candidate confidence (0.60..0.90) required to treat a track as a catalog match. */
     val minMatchConfidence: Float = SpotifyTrackMatcher.DEFAULT_MIN_CONFIDENCE,
+    /**
+     * Automatically download every track that starts mirroring (i.e. anything
+     * played while Spotify Connect is mirroring through Onyx). Onyx fetches the
+     * file from its own DRM-free sources (YouTube / lossless / Audius /
+     * SoundCloud / Jamendo / Internet Archive) — never from Spotify's stream.
+     */
+    val autoDownloadMirroredTracks: Boolean = true,
 )
 
 data class SpotifyMirrorDiagnostics(
@@ -72,6 +79,7 @@ class SpotifyMirrorPreferences @Inject constructor(
                 minMatchConfidence = (prefs.readSafely(MIN_CONFIDENCE_KEY)
                     ?: SpotifyTrackMatcher.DEFAULT_MIN_CONFIDENCE)
                     .coerceIn(MIN_CONFIDENCE_LOWER_BOUND, MIN_CONFIDENCE_UPPER_BOUND),
+                autoDownloadMirroredTracks = prefs.readSafely(AUTO_DOWNLOAD_KEY) ?: true,
             )
         }
 
@@ -99,6 +107,12 @@ class SpotifyMirrorPreferences @Inject constructor(
         }
     }
 
+    suspend fun setAutoDownloadMirroredTracks(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[AUTO_DOWNLOAD_KEY] = enabled
+        }
+    }
+
     fun updateDiagnostics(transform: (SpotifyMirrorDiagnostics) -> SpotifyMirrorDiagnostics) {
         _diagnostics.value = transform(_diagnostics.value).copy(
             updatedAtMs = System.currentTimeMillis(),
@@ -113,5 +127,6 @@ class SpotifyMirrorPreferences @Inject constructor(
         private val RESPECT_EXTERNAL_DEVICE_KEY =
             booleanPreferencesKey("spotify_mirror_pause_external_device")
         private val MIN_CONFIDENCE_KEY = floatPreferencesKey("spotify_mirror_min_confidence")
+        private val AUTO_DOWNLOAD_KEY = booleanPreferencesKey("spotify_mirror_auto_download")
     }
 }

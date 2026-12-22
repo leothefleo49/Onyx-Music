@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
@@ -96,6 +97,7 @@ class SpotifyMirrorViewModel @Inject constructor(
     private val spotifyPreferences: SpotifyPreferences,
     private val mirrorPreferences: SpotifyMirrorPreferences,
     private val mirrorManager: SpotifySilentMirrorManager,
+    private val downloadManager: com.lastwave.app.data.download.TrackDownloadManager,
     mirrorLogDao: SpotifyMirrorLogDao,
 ) : ViewModel() {
 
@@ -146,6 +148,41 @@ class SpotifyMirrorViewModel @Inject constructor(
     fun setMinMatchConfidence(threshold: Float) {
         viewModelScope.launch {
             mirrorPreferences.setMinMatchConfidence(threshold)
+        }
+    }
+
+    fun setAutoDownloadMirroredTracks(enabled: Boolean) {
+        viewModelScope.launch {
+            mirrorPreferences.setAutoDownloadMirroredTracks(enabled)
+        }
+    }
+
+    /** Manual "download what's playing" for the current mirrored / matched track. */
+    fun downloadCurrentTrack() {
+        val mirrorState = mirrorManager.state.value
+        val track = mirrorState.currentSourceTrack
+        val match = mirrorState.lastMatch
+        val title = track?.title?.takeIf { it.isNotBlank() }
+            ?: match?.sourceTitle?.takeIf { it.isNotBlank() }
+            ?: return
+        val artist = track?.artist?.takeIf { it.isNotBlank() } ?: match?.sourceArtist.orEmpty()
+        viewModelScope.launch {
+            val already = runCatching {
+                downloadManager.isTrackDownloaded(title, artist, track?.durationMs)
+            }.getOrDefault(false)
+            if (already) {
+                _feedback.value = "\"$title\" is already downloaded"
+                return@launch
+            }
+            downloadManager.downloadTrack(
+                title = title,
+                artist = artist,
+                album = track?.album,
+                artworkUrl = track?.artworkUrl,
+                videoId = track?.videoId,
+                durationMs = track?.durationMs,
+            )
+            _feedback.value = "Downloading \"$title\"…"
         }
     }
 
@@ -434,6 +471,38 @@ fun SpotifyMirrorSettingsSheet(
                         )
                     }
 
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-download muted tracks",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "When Onyx is the Spotify Connect device, download every song it plays from Onyx's own sources",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = settings.autoDownloadMirroredTracks,
+                            onCheckedChange = viewModel::setAutoDownloadMirroredTracks,
+                        )
+                    }
+
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 16.dp),
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
@@ -605,6 +674,23 @@ fun SpotifyMirrorSettingsSheet(
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
+                                }
+                            }
+
+                            if (sourceTrack != null || lastMatch != null) {
+                                OutlinedButton(
+                                    onClick = viewModel::downloadCurrentTrack,
+                                    enabled = !busy,
+                                    shape = ExpressivePillShape,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Download current track")
                                 }
                             }
 

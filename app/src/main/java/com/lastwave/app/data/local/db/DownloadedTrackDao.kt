@@ -7,11 +7,21 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
+/** Lightweight projection used to derive "all songs downloaded" highlights without loading lyrics blobs. */
+data class DownloadedTrackIdentity(
+    val trackKey: String,
+    val title: String,
+    val artist: String,
+)
+
 @Dao
 interface DownloadedTrackDao {
 
     @Query("SELECT * FROM downloaded_tracks ORDER BY downloadedAtMillis DESC")
     fun getAll(): Flow<List<DownloadedTrackEntity>>
+
+    @Query("SELECT trackKey, title, artist FROM downloaded_tracks")
+    fun getAllIdentities(): Flow<List<DownloadedTrackIdentity>>
 
     @Query("SELECT * FROM downloaded_tracks ORDER BY downloadedAtMillis DESC")
     suspend fun getAllList(): List<DownloadedTrackEntity>

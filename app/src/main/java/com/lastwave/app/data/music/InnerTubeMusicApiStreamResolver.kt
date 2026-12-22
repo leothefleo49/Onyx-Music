@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Base64
+import com.lastwave.app.data.download.findDownloadCandidatesResilient
 import com.lastwave.app.data.local.AppLanguage
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.data.local.appLocale
@@ -1370,51 +1371,21 @@ internal suspend fun InnerTubeMusicApi.findDownloadCandidatesImpl(
         limit: Int = 6,
         expectedDurationMs: Long? = null,
     ): List<YouTubeMusicTrack> = withContext(Dispatchers.IO) {
-        if (title.isBlank()) return@withContext emptyList()
-        val cleanArtist = artist.takeUnless {
-            it.isBlank() || it.equals("Unknown artist", ignoreCase = true)
-        }.orEmpty()
-        val cleanTitle = baseTitle(title).trim().ifBlank { title.trim() }
-        val queries = linkedSetOf(
-            listOf(title.trim(), cleanArtist).filter { it.isNotBlank() }.joinToString(" "),
-            listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" "),
-            title.trim(),
-            cleanTitle,
-        ).filter { it.isNotBlank() }.take(4)
-        val merged = linkedMapOf<String, YouTubeMusicTrack>()
-        fun isVerifiedCandidate(candidate: YouTubeMusicTrack): Boolean =
-            TextMatch.isCatalogCandidate(
-                candidate,
-                title,
-                cleanArtist,
-                expectedDurationMs,
-                // Downloads never take the generic-label runtime override.
-                allowLabelRuntimeOverride = false,
-            )
-        for (query in queries) {
-            try {
-                val results = searchSongs(query = query, limit = 15, prefetchStreams = false)
-                for (track in results) {
-                    if (track.videoId.isBlank() || track.videoId in excludedVideoIds) continue
-                    merged.putIfAbsent(track.videoId, track)
-                }
-            } catch (cancellation: kotlinx.coroutines.CancellationException) {
-                throw cancellation
-            } catch (_: Exception) {
-            }
-            val verifiedCount = merged.values.count(::isVerifiedCandidate)
-            if (verifiedCount >= limit.coerceIn(1, 10)) break
-        }
-        if (merged.isEmpty()) return@withContext emptyList()
-        val ranked = merged.values.sortedByDescending { TextMatch.matchScore(it, title, cleanArtist, expectedDurationMs) }
-        val plausible = ranked.filter { candidate ->
-            isVerifiedCandidate(candidate) &&
-                TextMatch.matchScore(candidate, title, cleanArtist, expectedDurationMs) >= TextMatch.MIN_RELIABLE_MATCH_SCORE
-        }
-        plausible.take(limit.coerceIn(1, 10))
+        // Paced, cached, primary-artist-first discovery with a YouTube video
+        // search fallback - see DownloadCandidateFinder.kt. The old loop ran
+        // four heavy fallback-enabled catalog queries per song for every
+        // concurrent download, which triggered soft-blocks (HTTP 200 with no
+        // songs) and "No downloadable source found" on playable tracks.
+        findDownloadCandidatesResilient(
+            title = title,
+            artist = artist,
+            expectedDurationMs = expectedDurationMs,
+            limit = limit,
+            excludedVideoIds = excludedVideoIds,
+        )
     }
 
-internal suspend fun InnerTubeMusicApi.isPlayableImpl(title: String, artist: String): Boolean =
+    internal suspend fun InnerTubeMusicApi.isPlayableImpl(title: String, artist: String): Boolean =
         findBestMatchOrNullImpl(title, artist) != null
 
     /** Warms the cached web config (api key/version/visitor data) so the

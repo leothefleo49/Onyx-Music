@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.6.40] - 2026-12-21
+
+### Downloads: fixed "No downloadable source found" for playable songs (from the 16:48 phone log)
+* **Search-burst soft blocks**: Downloads used to run 4 heavy fallback-enabled catalog queries per song across 5 concurrent downloads (the phone logged 138 YouTube Music searches in 38 s, many returning HTTP 200 with empty results and triggering visitor-refresh storms). New `DownloadSearchCache` (`DownloadCandidateFinder.kt`) caches non-empty results for 10 minutes, coalesces identical in-flight searches, spaces network queries (~140 ms) and never caches empty soft-blocked responses. Catalog queries run lean (`allowFallbacks = false`); if every query returns zero raw results one 700 ms-backed-off retry runs the full fallback chain.
+* **Primary artist first**: `buildDownloadSearchQueries` queries `"<base title> <primary artist>"` first, then the full credit list, then title variants. Queries with the whole comma-separated credit list ("Alex Jean, De La Cruz") pushed the wanted row out of the YouTube Music song shelf. `downloadPrimaryArtist` handles commas, `&`, `/`, `feat.`/`ft.`/`with`, `x`.
+* **YouTube video fallback with primary artist**: when the YT Music songs shelf has no verified candidate, `findDownloadCandidatesResilient` searches regular YouTube videos (Topic/official uploads) with the same title/artist/runtime gate (`isPlausibleDownloadCandidate`). Live-verified #1 hits for previously failing tracks: `Matthew 18:20` (`kKiYNFdY7eA`), `More Than Gold: THEME` (`ZddtcYyXvJ0`), `HEAVEN ON THIS EARTH` (`vZ1u1HamLTc`), `I Need Help` (`5NA0CY03pAw`).
+* `InnerTubeMusicApi.findDownloadCandidatesImpl` now delegates to `findDownloadCandidatesResilient` (also used by the manual audio-source picker).
+
+### "If I can play it, I can download it": PlaybackSourceMemory
+* New `PlaybackSourceMemory` records the stream MusicPlayer actually resolves for the current song (normalized title|artist key): YouTube video id, or direct provider URL/MIME/bitrate/headers (Audius, SoundCloud progressive/HLS, Jamendo, Internet Archive, lossless add-ons, manual URLs), lossless quality tier, HLS flag and expiry. Local files and segmented DASH/DRM manifests are excluded. Wired in `MusicPlayer.resolveTrackAudioStream`.
+* `TrackDownloadManager.runFallbackStage` consults the memory before searching: a remembered direct/HLS/lossless URL becomes the download source on attempt 1 (HLS via `downloadHls`, FLAC detected for lossless output); a remembered YouTube id joins the trusted candidate set. Stale URLs only expire attempt 1 and the normal search runs on attempt 2.
+
+### Spotify Connect mirror: auto-download + manual download
+* `SpotifyMirrorSettings.autoDownloadMirroredTracks` (default **true**, persisted as `spotify_mirror_auto_download`). `SpotifySilentMirrorManager` observes `state` and queues `downloadTrack` whenever a new track starts `MIRRORING`; `SpotifyMirrorSettingsSheet` adds the "Auto-download muted tracks" switch and a "Download current track" button backed by `SpotifyMirrorViewModel.downloadCurrentTrack()`. Downloads are fetched from Onyx's own DRM-free sources — Spotify's encrypted stream is never captured.
+
+### New sources + real lossless: Jamendo and Internet Archive
+* **`JamendoApi`** (`OpenMusicSources.kt`): public Jamendo catalog, full-length MP3/OGG and real **FLAC** (`https://prod-1.storage.jamendo.com/?trackid=<id>&format=flac`, probed with a ranged request for `audio/flac` before use) when `audiodownload_allowed`; strict title/artist/runtime gate `isPlausibleJamendoTrack`.
+* **`InternetArchiveApi`**: advancedsearch + metadata inspection; classifies files (`internetArchiveAudioKind`: FLAC, VBR/320/128 MP3, AAC, Ogg), parses durations (`parseArchiveLengthMs`), derives titles (`internetArchiveCandidateTitle`), gates matches (`isPlausibleArchiveFile`) and prefers FLAC when lossless quality is requested.
+* Both are injected into `TrackDownloadManager` and `MusicPlayer`. Download fallback order is now lossless add-ons → YouTube Music → YouTube video search → Audius → SoundCloud → Jamendo → Internet Archive; error messages list all seven. Streaming fallback adds Jamendo and Internet Archive after SoundCloud.
+
+### Persistent highlights for "all downloaded" and "shuffled"
+* `DownloadedTrackDao.getAllIdentities()` projection (`DownloadedTrackIdentity`) + `TrackDownloadManager.downloadedIdentities` flow + pure helpers in `DownloadedState.kt` (`downloadedRowIdentities`, `isTrackDownloadedIn`, `areAllPlaylistTracksDownloaded`) replace the transient `downloadToggleOn` / `downloadTriggered` booleans in `PlaylistDetailScreen` and `FeedPlaylistDetailScreen`. The highlight is derived from the actual downloads table, survives closing/reopening the app, and clears automatically when a song is added or a download is removed; local/imported files count as downloaded.
+* `PlaylistShuffleMemory` is now also written from `MusicPlayer.setShuffleEnabled`, so shuffle toggled from the mini-player, queue panel, notification or car keeps the playlist shuffle highlight consistent.
+* `AudioRestoreScanTest` / `ClearAllDownloadsTest` updated for the new constructor dependencies; new `V1640RegressionTest` (10 tests) added.
+
 ## [1.6.39] - 2026-12-21
 
 ### Clean versions play on every path (fixes "Loser" playing explicit with Prefer clean)

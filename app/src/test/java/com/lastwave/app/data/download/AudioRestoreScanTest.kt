@@ -111,6 +111,8 @@ class AudioRestoreScanTest {
             losslessMusicApi = mockk(relaxed = true),
             audiusApi = mockk(relaxed = true),
             soundCloudApi = mockk(relaxed = true),
+            jamendoApi = mockk(relaxed = true),
+            internetArchiveApi = mockk(relaxed = true),
         )
     }
 

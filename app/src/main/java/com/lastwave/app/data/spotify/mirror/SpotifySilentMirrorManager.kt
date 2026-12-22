@@ -7,6 +7,7 @@ import com.lastwave.app.diagnostics.AppLog
 import com.lastwave.app.playback.MusicPlayer
 import com.lastwave.app.playback.MusicPlayerState
 import com.lastwave.app.playback.PlayableTrack
+import com.lastwave.app.playback.isLocalTrack
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -778,6 +779,7 @@ class SpotifySilentMirrorManager @Inject constructor(
     private val trackMatcher: SpotifyTrackMatcher,
     private val transport: SilentSpotifyTransport,
     private val mirrorLogDao: SpotifyMirrorLogDao,
+    private val downloadManager: dagger.Lazy<com.lastwave.app.data.download.TrackDownloadManager>,
 ) {
     private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -822,6 +824,47 @@ class SpotifySilentMirrorManager @Inject constructor(
 
     init {
         transport.bindTokenInvalidator { authRepository.invalidatePersonalToken() }
+        // "If I play it with Onyx as the Spotify Connect device, download it":
+        // whenever a new track starts mirroring, queue it for download from
+        // Onyx's own sources (toggleable in the mirror settings sheet).
+        fallbackScope.launch {
+            var lastQueuedKey: String? = null
+            state.collect { mirrorState ->
+                val track = mirrorState.currentSourceTrack
+                if (mirrorState.phase != MirrorPhase.MIRRORING || track == null || track.title.isBlank()) {
+                    if (mirrorState.phase != MirrorPhase.MIRRORING) lastQueuedKey = null
+                    return@collect
+                }
+                val key = mirrorState.lastMatch?.spotifyUri?.takeIf { it.isNotBlank() }
+                    ?: "${track.title.trim().lowercase()}|${track.artist.trim().lowercase()}"
+                if (key == lastQueuedKey) return@collect
+                lastQueuedKey = key
+                runCatching { autoDownloadMirroredTrack(track) }
+                    .onFailure { AppLog.w(TAG, "Auto-download of mirrored track failed to queue", it) }
+            }
+        }
+    }
+
+    /** Queues a download of [track] using Onyx's own resolvers (never Spotify's DRM stream). */
+    private suspend fun autoDownloadMirroredTrack(track: PlayableTrack) {
+        val enabled = runCatching { mirrorPreferences.currentSettings().autoDownloadMirroredTracks }.getOrDefault(true)
+        if (!enabled) return
+        if (track.isLocalTrack() || track.title.isBlank()) return
+        val manager = downloadManager.get()
+        if (manager.isDownloading(track.title, track.artist)) return
+        val alreadyDownloaded = runCatching {
+            manager.isTrackDownloaded(track.title, track.artist, track.durationMs)
+        }.getOrDefault(false)
+        if (alreadyDownloaded) return
+        AppLog.i(TAG, "Auto-downloading mirrored track '${track.title}' by '${track.artist}'")
+        manager.downloadTrack(
+            title = track.title,
+            artist = track.artist,
+            album = track.album,
+            artworkUrl = track.artworkUrl,
+            videoId = track.videoId,
+            durationMs = track.durationMs,
+        )
     }
 
     fun attach(serviceContext: Context, serviceScope: CoroutineScope) {

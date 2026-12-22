@@ -17,7 +17,8 @@ All release assets are attached to one GitHub Release per version in `leothefleo
 - Desktop: Windows x64 setup EXE, MSI, portable ZIP
 - Hub: `Onyx-Hub-0.2.8-windows-x64.exe`
 - `latest.json` (Desktop updater), `SHA256SUMS-<version>.txt`, and the full source archive
-- `v1.6.39` (current): clean-version fix for every playback path, per-playlist overrides with selectable priority + playlist-only song overrides, manual audio-source and lyrics-file pickers, one-click Like all songs, Audius + SoundCloud streaming fallbacks, car/Android Auto zero-volume guard fix, trustworthy per-playlist shuffle
+- `v1.6.40` (current): download search-burst fix (paced/cached candidate discovery, primary-artist queries, YouTube video fallback), PlaybackSourceMemory ("if it plays, it downloads"), Spotify mirror auto-download + manual download, Jamendo (FLAC) + Internet Archive (FLAC/MP3) sources, persistent "all downloaded" and shuffle highlights
+- `v1.6.39`: clean-version fix for every playback path, per-playlist overrides with selectable priority + playlist-only song overrides, manual audio-source and lyrics-file pickers, one-click Like all songs, Audius + SoundCloud streaming fallbacks, car/Android Auto zero-volume guard fix, trustworthy per-playlist shuffle
 
 ## Two GitHub Pages
 
