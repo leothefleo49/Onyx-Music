@@ -334,10 +334,22 @@ data class QueueSwitchUndoSnapshot(
     val activeTrack: PlayableTrack?
         get() = tracks.getOrNull(currentIndex.coerceIn(0, tracks.lastIndex.coerceAtLeast(0)))
 
+    /**
+     * Name of the queue to restore. Never a song title: when the outgoing queue
+     * had no real source name (Home quick picks, endless radio, single-track
+     * play), the undo chip used to read "Back to <song>" and sat right above
+     * the mini player looking like a second play bar showing a different song.
+     */
     val displayLabel: String
-        get() = sourceLabel.takeIf { it.isNotBlank() && it != "Onyx" && it != "Home" }
-            ?: activeTrack?.title?.takeIf { it.isNotBlank() }
-            ?: "Previous queue"
+        get() = sourceLabel.trim().takeIf { label ->
+            label.isNotBlank() && label.lowercase() !in GENERIC_QUEUE_LABELS && label != activeTrack?.title
+        } ?: "previous queue"
+
+    companion object {
+        private val GENERIC_QUEUE_LABELS = setOf(
+            "onyx", "home", "feed", "discover", "radio", "search", "downloads", "recent", "previous queue",
+        )
+    }
 }
 
 internal const val EXCLUSIVE_DRIFT_ABORT_PPM = 20_000.0

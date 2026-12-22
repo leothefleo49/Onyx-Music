@@ -234,6 +234,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -537,6 +538,17 @@ class PlayerViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, player.state.value.withoutProgress())
     val settings: StateFlow<com.lastwave.app.data.local.MiscSettings> = settingsPreferences.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.lastwave.app.data.local.MiscSettings())
+
+    /**
+     * False until the first real settings snapshot arrives from DataStore.
+     * [settings] starts at [com.lastwave.app.data.local.MiscSettings] defaults
+     * (classic mini player) for a frame or two, which made button-now-playing
+     * users see the classic bar flash - or both chrome modes swap visibly.
+     */
+    val settingsReady: StateFlow<Boolean> = settingsPreferences.settings
+        .map { true }
+        .onStart { emit(false) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
     val activeDownloads = downloadManager.downloads
         .map { map -> map.values.filter { !it.isFinished && it.error == null } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

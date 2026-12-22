@@ -330,9 +330,18 @@ class LocalMusicHubViewModel @Inject constructor(
         startIndex: Int,
         sourceLabel: String,
         shuffled: Boolean = false,
+        forceNewQueue: Boolean = false,
     ) {
         if (tracks.isEmpty()) return
         val clamped = startIndex.coerceIn(0, tracks.lastIndex)
+        // Tapping a row while this exact local list is already the active queue
+        // jumps inside the live queue instead of rebuilding it from scratch.
+        if (!forceNewQueue) {
+            val selected = tracks.getOrNull(clamped)?.toPlayableTrack()
+            if (selected != null && musicPlayer.jumpToTrackInActiveQueue(sourceLabel = sourceLabel, track = selected)) {
+                return
+            }
+        }
         musicPlayer.playQueue(
             tracks = tracks.map(GeneratedTrack::toPlayableTrack),
             startIndex = clamped,
@@ -666,11 +675,26 @@ fun LocalMusicHub(
                     storageBytes = storageBytes,
                     playbackIsActiveFromSource = playbackState.isPlaying && playbackState.sourceLabel == sourceLabel,
                     onPlayAll = {
-                        viewModel.playTracks(displayedSongs, startIndex = 0, sourceLabel = sourceLabel, shuffled = false)
+                        // This hero button shows Pause while the list is playing:
+                        // it must toggle the active queue, never rebuild it from
+                        // track 0 (which threw away the user's place and edits).
+                        val player = viewModel.musicPlayer
+                        val snap = player.state.value
+                        if (snap.current != null && snap.queue.isNotEmpty() && snap.sourceLabel == sourceLabel) {
+                            if (snap.isPlaying) player.pause() else player.resume()
+                        } else {
+                            viewModel.playTracks(displayedSongs, startIndex = 0, sourceLabel = sourceLabel, shuffled = false)
+                        }
                     },
                     onShuffleAll = {
                         val idx = displayedSongs.indices.randomOrNull() ?: 0
-                        viewModel.playTracks(displayedSongs, startIndex = idx, sourceLabel = sourceLabel, shuffled = true)
+                        viewModel.playTracks(
+                            displayedSongs,
+                            startIndex = idx,
+                            sourceLabel = sourceLabel,
+                            shuffled = true,
+                            forceNewQueue = true,
+                        )
                     },
                     onRenameOfflinePlaylist = activeDetailOfflinePlaylist?.let { pl ->
                         { renamingPlaylist = pl }

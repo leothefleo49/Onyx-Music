@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -515,7 +516,16 @@ private fun PlaylistContent(
                     }
 
                     Surface(
-                        onClick = { onPlay(displayedTracks, 0, shuffleOn, true) },
+                        // When this playlist is already the active queue, the
+                        // hero button must resume/pause, not rebuild the queue
+                        // from track 0 (which wiped the user's place and edits).
+                        onClick = {
+                            if (isThisPlaylistActive) {
+                                musicPlayer.togglePlayPause()
+                            } else {
+                                onPlay(displayedTracks, 0, shuffleOn, true)
+                            }
+                        },
                         enabled = displayedTracks.isNotEmpty(),
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primary,
@@ -525,8 +535,8 @@ private fun PlaylistContent(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                Icons.Filled.PlayArrow,
-                                contentDescription = stringResource(R.string.home_play),
+                                if (isThisPlaylistActive && playbackState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isThisPlaylistActive && playbackState.isPlaying) "Pause" else stringResource(R.string.home_play),
                                 tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.size(30.dp),
                             )

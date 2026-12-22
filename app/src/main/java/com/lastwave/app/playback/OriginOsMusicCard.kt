@@ -151,6 +151,37 @@ internal object OriginOsMusicCard {
         if (mediaId.startsWith(QUEUE_PREFIX)) mediaId.substringBeforeLast(':').takeIf { it != "queue" } ?: mediaId
         else mediaId
 
+    fun isQueueMediaId(mediaId: String): Boolean = mediaId.startsWith(QUEUE_PREFIX)
+
+    /**
+     * Resolves a card / Android Auto media id for a queue entry against the
+     * live [queue]. Returns null when [mediaId] is not a queue id.
+     *
+     * - `queue:N` (Android Auto's own browse ids): N when still in range.
+     * - `queue:N:hash` (the vivo card's ids, which carry the track identity):
+     *   N when the entry at N still has that identity; otherwise relocated to
+     *   the entry that now carries the identity; -1 when it left the queue.
+     *   A stale card list therefore plays the intended song (or nothing) and
+     *   never some other track that shifted into slot N.
+     */
+    fun resolveQueueMediaIndex(mediaId: String, queue: List<PlayableTrack>): Int? {
+        if (!isQueueMediaId(mediaId)) return null
+        val rest = mediaId.removePrefix(QUEUE_PREFIX)
+        val indexPart = rest.substringBefore(':')
+        val index = indexPart.toIntOrNull() ?: return -1
+        if (!rest.contains(':')) return if (index in queue.indices) index else -1
+        val hashPart = rest.substringAfter(':', "")
+        if (hashPart.isBlank()) return if (index in queue.indices) index else -1
+        if (index in queue.indices &&
+            Integer.toHexString(trackKeyOf(queue[index]).hashCode()).equals(hashPart, ignoreCase = true)
+        ) {
+            return index
+        }
+        return queue.indexOfFirst {
+            Integer.toHexString(trackKeyOf(it).hashCode()).equals(hashPart, ignoreCase = true)
+        }
+    }
+
     fun loopModeOf(shuffleEnabled: Boolean, repeatMode: Int): Int = when {
         shuffleEnabled -> LOOP_MODE_RANDOM
         repeatMode == Player.REPEAT_MODE_ONE -> LOOP_MODE_SINGLE

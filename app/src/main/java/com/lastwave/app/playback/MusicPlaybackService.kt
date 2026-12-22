@@ -528,6 +528,24 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                     override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
                         if (mediaId == OriginOsMusicCard.EMPTY_LIST_MEDIA_ID) return
                         cancelDeferredExternalPause()
+                        if (mediaId != null && OriginOsMusicCard.isQueueMediaId(mediaId)) {
+                            // Resolve queue ids (including the vivo card's
+                            // index+identity ids) against the LIVE queue, so a
+                            // stale car/card list can never jump to whatever
+                            // song shifted into that slot.
+                            val index = OriginOsMusicCard.resolveQueueMediaIndex(mediaId, musicPlayer.state.value.queue)
+                            if (index == null || index < 0) {
+                                logExternalControl(
+                                    "external_play_media_id",
+                                    "mediaId=${mediaId.take(60)}",
+                                    "stale_ignored",
+                                )
+                                return
+                            }
+                            logExternalControl("external_play_media_id", "mediaId=queue:$index")
+                            playCarMediaId("queue:$index")
+                            return
+                        }
                         logExternalControl("external_play_media_id", "mediaId=${mediaId.orEmpty().take(60)}")
                         mediaId?.let { playCarMediaId(OriginOsMusicCard.queueMediaIdOf(it)) }
                     }

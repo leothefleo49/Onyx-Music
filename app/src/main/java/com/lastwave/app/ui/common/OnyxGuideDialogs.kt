@@ -418,7 +418,7 @@ private val HELP_GUIDE_ENTRIES = listOf(
         tier = HelpTier.GETTING_STARTED,
         category = "Player & Queue",
         question = "How do I collapse the Mini Player or undo a queue switch?",
-        answer = "Swipe DOWN on the Mini Player to shrink it into a compact floating button while music keeps playing. If you accidentally replace your queue, tap the floating 'Back to previous queue' pill to restore your old queue and exact timestamp.",
+        answer = "Swipe DOWN on the Mini Player to shrink it into a compact floating button while music keeps playing (hold the button 10s to pause and tuck it away - your queue is kept). If a song starts a new queue, tap Undo on the 'Queue switched' notice to restore your old queue and exact timestamp. In playlists that are already playing, the big Play button pauses/resumes and tapping another row jumps inside the queue instead of rebuilding it.",
     ),
     HelpGuideEntry(
         tier = HelpTier.GETTING_STARTED,

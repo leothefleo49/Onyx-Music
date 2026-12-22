@@ -544,6 +544,18 @@ class FeedPlaylistDetailViewModel @Inject constructor(
         val playlist = (_uiState.value as? FeedPlaylistDetailUiState.Success)?.playlist ?: return
         if (tracks.isEmpty()) return
         markPlaylistPlayed(playlist)
+        val selected = tracks.getOrNull(startIndex.coerceIn(0, tracks.lastIndex))
+        // Tapping a row in the playlist that is ALREADY playing must not rebuild
+        // the queue (which reset the order, manual edits and shuffle position).
+        // Jump to that row inside the live queue instead.
+        if (selected != null && musicPlayer.jumpToTrackInActiveQueue(
+                sourceLabel = playlist.title.ifBlank { "Feed mix" },
+                sourcePlaylistId = playlist.id,
+                track = selected.toPlayableTrack(),
+            )
+        ) {
+            return
+        }
         musicPlayer.playQueue(
             tracks = tracks.map { it.toPlayableTrack() },
             startIndex = startIndex.coerceIn(0, tracks.lastIndex),

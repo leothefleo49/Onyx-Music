@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.6.41] - 2026-12-22
+
+### Queue protection: stop losing / ruining the queue
+* **Floating now-playing button hold no longer destroys the queue** (`PlayerHost`, `DraggableNowPlayingButton`): the 10-second hold called `stopAndClear()`, wiping the queue, persisted session and notification. It now pauses and tucks the button away (`nowPlayingButtonTucked`); the queue, position, shuffle order and session are kept, and resuming playback / opening the player / changing track brings the button back.
+* **Local hub hero Play button toggles instead of restarting** (`LocalMusicHub`): clicking the big button while the list was already playing rebuilt the queue from track 0 despite showing a Pause icon. It now pauses/resumes the active queue when `sourceLabel` matches; Shuffle still forces a fresh shuffled queue (`forceNewQueue = true`).
+* **Feed / Spotify / YouTube playlist hero Play button toggles** (`FeedPlaylistDetailScreen`): pauses/resumes when the playlist is the active queue (icon swaps to Pause while playing) instead of rebuilding the queue from track 0.
+* **Row taps in an already-playing playlist jump inside the live queue** (`MusicPlayer.jumpToTrackInActiveQueue`, `findQueueIndexForTrack` in `MusicPlayerQueue.kt`): applied to local playlists (`PlaylistDetailScreen`), feed playlists (`FeedPlaylistDetailViewModel.playTracks`) and the local-music hub (`LocalMusicHub`). No rebuild, no reshuffle, no lost manual edits or position. Matching prefers video id, then direct/local URL, then normalized full title+artist, then title + primary artist credit.
+* **Track menu "Play" keeps the queue context** (`MusicPlayer.playOrJumpInQueue`, `TrackContextMenuSheet`): Quick Play / Play / Track details on a song already in the current queue jumps to its queue slot; only songs outside the queue start a fresh single-track radio session.
+* **Stale vivo / OriginOS card queue ids are validated against the live queue** (`OriginOsMusicCard.resolveQueueMediaIndex`, `MusicPlaybackService.onPlayFromMediaId`): `queue:<index>:<identity>` ids relocate to the track's current slot or are ignored when the track was removed, so a stale card list can't play whatever song shifted into that slot. Plain Android Auto `queue:<index>` ids keep working while in range.
+
+### One now-playing bar, never two "play bars" with different songs
+* **Queue-switch undo pill redesigned as a notice chip** (`PlayerHost`, `QueueSwitchUndoSnapshot.displayLabel`): for unnamed queues (Home/radio/single-track play) it used to read "Back to <song title>" with a back-arrow icon and "Go back" button, sitting above the mini player / floating button and looking like a second play bar showing another song. `displayLabel` no longer falls back to the track title — generic labels (`Onyx`, `Home`, `Feed`, `Discover`, `Radio`, `Search`, `Downloads`, `Recent`, blank) become "previous queue"; the chip shows a History icon, "Queue switched · Undo restores your previous queue" (or "…goes back to <queue name>"), Undo and dismiss. It lifts clear of the mini player / floating button in button mode.
+* **Mini player vs floating button are mutually exclusive by construction** (`PlayerHost.floatingNowPlayingMode`): one boolean chooses the chrome; the mini player condition is `!floatingNowPlayingMode`. Both wait for `PlayerViewModel.settingsReady` (first real DataStore snapshot) so button-now-playing users no longer see the classic mini-player bar flash on cold start / activity recreation. `LocalMiniPlayerScrollClearance` and `miniPlayerVisible` follow the same flag.
+* Updated `OnyxGuideDialogs` help text for the new collapse/hold/undo behaviour.
+
+### From the 22 Dec phone logs (1.6.40 diagnostics)
+* **Auto-bug detector: cancelled resolves are not playback faults** (`AutoBugDetector.isBenignPlaybackCancellation`): the 21:55:02 bundle's only HIGH bug was `Stream … error=InterruptedException` on the abandoned resolve of a track skipped 0.7 s after an external Play. `InterruptedException` / `CancellationException` / `StaleResolveException` playback telemetry is now ignored as normal cancellation; real errors (HTTP, decode, timeouts) still report.
+* **Zero-volume blocked Play now shows feedback** (`PlayerHost`): the log had 4–6 dead taps blocked by "Pause on zero volume" at volume 0 with no visible message. `zeroVolumePlaybackObserver.snackbarEvent` is now collected and shown as a toast.
+* Confirmed in the log: the 1.6.40 batch of 11 downloads (including `Matthew 18:20`, `More Than Gold: THEME`, `HEAVEN ON THIS EARTH`, `Blossom`, `I Need Help`) completed, several as FLAC.
+
+### Tests
+* New `V1641RegressionTest` (8 tests): queue index matching (video id / primary artist / credits / local URL / wrong-artist rejection), undo label never a song title, vivo card stale queue-id resolution, benign playback-cancellation classification. `V1.6.38–1.6.40` suites, `com.lastwave.app.playback.*`, `QueueFeaturesTest` and `data.spotify.*` (377 tests) pass.
+
 ## [1.6.40] - 2026-12-21
 
 ### Downloads: fixed "No downloadable source found" for playable songs (from the 16:48 phone log)

@@ -63,7 +63,8 @@ import kotlin.math.roundToInt
  * Experimental "Button Now Playing": a draggable floating button that replaces
  * the bottom mini player card when enabled. Shows the song's album art in a circle
  * with an interactive progress ring around it. Clicking opens the full player screen.
- * Holding for 10 seconds closes/stops Now Playing.
+ * Holding for 10 seconds tucks the button away and pauses playback — the queue and
+ * playback session stay intact (resuming playback brings the button back).
  */
 @Composable
 fun DraggableNowPlayingButton(

@@ -69,6 +69,27 @@ object AutoBugDetector {
     }
 
     /**
+     * Playback telemetry "errors" that are just a cancelled resolve: skipping a
+     * track (or switching source/quality) cancels the in-flight coroutine, which
+     * surfaces as `error=InterruptedException` / CancellationException on the
+     * abandoned Stream event (seen in the 22:55 phone log as a phantom HIGH
+     * PLAYBACK_FAULT right after an external Play + skip). Normal control flow,
+     * never a fault.
+     */
+    internal fun isBenignPlaybackCancellation(event: FlightEvent): Boolean {
+        if (event.category != FlightRecorder.CAT_PLAYBACK) return false
+        val detail = "${event.detail} ${event.result}".lowercase(Locale.US)
+        if (detail.contains("error=interruptedexception") ||
+            detail.contains("error=cancellationexception") ||
+            detail.contains("error=staleresolveexception") ||
+            detail.contains("error=stale_resolve") ||
+            detail.contains("jobcancellationexception")
+        ) return true
+        return event.result.equals("cancelled", ignoreCase = true) ||
+            event.result.equals("canceled", ignoreCase = true)
+    }
+
+    /**
      * Third-party APIs that routinely answer 401/402/403/404/429/5xx (Spotify
      * rate limits, keyless lyrics mirrors, Last.fm key scopes, Apple lookup
      * misses). Those are expected upstream conditions, not app network storms.
@@ -186,7 +207,8 @@ object AutoBugDetector {
                         sanitized.contains("unable to resolve") ||
                         sanitized.contains("timeout") ||
                         Regex("""\berror=(?!false\b|0\b|none\b|null\b)\S+""").containsMatchIn(lower)
-                    val shouldReport = if (benignAction) explicitFailure else (sanitized.contains("error") || explicitFailure)
+                    val shouldReport = !isBenignPlaybackCancellation(event) &&
+                        (if (benignAction) explicitFailure else (sanitized.contains("error") || explicitFailure))
                     if (shouldReport) {
                         reportLocked(
                             severity = "HIGH",

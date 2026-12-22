@@ -147,6 +147,52 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 
+/**
+ * Finds [track] in [queue] so "Play" on a row / menu entry that is already in
+ * the active queue can jump to it instead of replacing the queue with a new
+ * single-track radio session. Matches by video id, local/direct URL, full
+ * title+artist credits, or title + primary artist (rows often carry only the
+ * primary credit while queue entries list every featured artist).
+ *
+ * Pure and side-effect free so it can be unit tested without a player.
+ */
+internal fun findQueueIndexForTrack(queue: List<PlayableTrack>, track: PlayableTrack): Int {
+    if (queue.isEmpty()) return -1
+    val wantedVideoId = track.videoId?.takeIf { it.isNotBlank() }
+    if (wantedVideoId != null) {
+        val byVideo = queue.indexOfFirst { it.videoId == wantedVideoId }
+        if (byVideo >= 0) return byVideo
+    }
+    val wantedUrl = track.playbackUrl?.takeIf { it.isNotBlank() }
+    if (wantedUrl != null) {
+        val byUrl = queue.indexOfFirst { it.playbackUrl == wantedUrl }
+        if (byUrl >= 0) return byUrl
+    }
+    val wantedTitle = com.lastwave.app.data.music.TextMatch.normalize(track.title)
+    if (wantedTitle.isBlank()) return -1
+    val wantedArtist = com.lastwave.app.data.music.TextMatch.normalize(track.artist)
+    val wantedPrimary = com.lastwave.app.data.music.TextMatch.normalize(
+        com.lastwave.app.data.download.downloadPrimaryArtist(track.artist),
+    )
+    val exact = queue.indexOfFirst { candidate ->
+        wantedArtist.isNotBlank() &&
+            com.lastwave.app.data.music.TextMatch.normalize(candidate.title) == wantedTitle &&
+            com.lastwave.app.data.music.TextMatch.normalize(candidate.artist) == wantedArtist
+    }
+    if (exact >= 0) return exact
+    if (wantedArtist.isBlank() && wantedPrimary.isBlank()) return -1
+    return queue.indexOfFirst { candidate ->
+        if (com.lastwave.app.data.music.TextMatch.normalize(candidate.title) != wantedTitle) return@indexOfFirst false
+        val candidateFull = com.lastwave.app.data.music.TextMatch.normalize(candidate.artist)
+        val candidatePrimary = com.lastwave.app.data.music.TextMatch.normalize(
+            com.lastwave.app.data.download.downloadPrimaryArtist(candidate.artist),
+        )
+        (wantedPrimary.isNotBlank() && candidatePrimary == wantedPrimary) ||
+            (wantedArtist.isNotBlank() && candidateFull == wantedArtist) ||
+            (wantedPrimary.isNotBlank() && candidateFull == wantedPrimary)
+    }
+}
+
     @MainThread
 internal fun MusicPlayer.currentPlayOrder(target: Player = player): List<Int> {
         val timeline = target.currentTimeline

@@ -499,7 +499,7 @@ fun TrackContextMenuSheet(
                 onDismiss()
             },
             onPlayTrack = {
-                onPlayInLastWave?.invoke() ?: musicPlayer.play(playable, sourceLabel = playbackSourceLabel)
+                onPlayInLastWave?.invoke() ?: musicPlayer.playOrJumpInQueue(playable, sourceLabel = playbackSourceLabel)
             },
         )
         return
@@ -732,7 +732,7 @@ private fun ColumnScope.RedesignedTrackMenuContent(
                 QuickActionsRow(
                     enabled = !dismissing,
                     onPlay = {
-                        onPlayInLastWave?.invoke() ?: musicPlayer.play(playable, sourceLabel = playbackSourceLabel)
+                        onPlayInLastWave?.invoke() ?: musicPlayer.playOrJumpInQueue(playable, sourceLabel = playbackSourceLabel)
                         dismissMenu()
                     },
                     onPlayNext = { musicPlayer.playNext(playable); dismissMenu() },
@@ -1133,7 +1133,7 @@ private fun ColumnScope.ModernTrackMenuContent(
                 }
                 if (capabilities.showPlayAction) add {
                     ModernMenuActionRow(Icons.Outlined.PlayCircle, stringResource(R.string.menu_quick_play), enabled = !dismissing) {
-                        onPlayInLastWave?.invoke() ?: musicPlayer.play(playable, sourceLabel = playbackSourceLabel)
+                        onPlayInLastWave?.invoke() ?: musicPlayer.playOrJumpInQueue(playable, sourceLabel = playbackSourceLabel)
                         dismissMenu()
                     }
                 }

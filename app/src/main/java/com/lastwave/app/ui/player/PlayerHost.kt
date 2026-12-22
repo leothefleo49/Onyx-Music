@@ -102,6 +102,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.windowInsetsPadding
 import com.lastwave.app.ui.common.adaptiveContentWidth
 import com.lastwave.app.ui.common.isTabletOrWideScreen
@@ -131,6 +132,7 @@ import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -388,6 +390,10 @@ fun PlayerHost(
         // Reopening the player restores the normal tray for the next collapse.
         if (expanded) miniCollapsed = false
     }
+    // Long-holding the floating button tucks it away and pauses. The queue and
+    // session are never touched; resuming playback, opening the full player or
+    // moving to another track brings the button back.
+    var nowPlayingButtonTucked by rememberSaveable { mutableStateOf(false) }
     var currentTab by rememberSaveable { mutableStateOf(FullPlayerTab.NOW_PLAYING) }
     // Lyrics shown inline on Now Playing. Kept beside currentTab, not as a tab,
     // so the regular lyrics tab returns to it on back.
@@ -430,6 +436,11 @@ fun PlayerHost(
         )
     }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val settingsReady by viewModel.settingsReady.collectAsStateWithLifecycle()
+    // Single source of truth for which now-playing chrome is shown. The mini
+    // player card and the draggable floating button are mutually exclusive:
+    // exactly one of them can ever be on screen.
+    val floatingNowPlayingMode = settingsReady && (settings.buttonNowPlayingEnabled || miniCollapsed)
     val keepLyricsAwake = lyricsOpen && settings.keepLyricsScreenAwake
     // Single centralized keepScreenOn + immersive full-screen lock guard while AOD is active.
     val keepScreenAwake = aodActive || keepLyricsAwake
@@ -489,6 +500,9 @@ fun PlayerHost(
             currentTab = FullPlayerTab.NOW_PLAYING
         }
     }
+    LaunchedEffect(expanded, state.isPlaying, trackKey) {
+        if (expanded || state.isPlaying) nowPlayingButtonTucked = false
+    }
     LaunchedEffect(expanded) {
         if (!expanded) {
             currentTab = FullPlayerTab.NOW_PLAYING
@@ -529,8 +543,7 @@ fun PlayerHost(
             }
         }
     }
-    val miniPlayerVisible = state.current != null && !expanded && !settings.buttonNowPlayingEnabled &&
-        !hideMiniPlayer && !miniCollapsed
+    val miniPlayerVisible = state.current != null && !expanded && !floatingNowPlayingMode && !hideMiniPlayer
 
     // Sibling pattern: ONE backdrop capturing feed content,
     // consumed by the sibling MiniPlayer. Unconditional remember keeps composition stable.
@@ -608,6 +621,14 @@ fun PlayerHost(
             }
         }
     }
+    // "Pause on zero volume" blocks Play while the media stream is at 0 — the
+    // 16:48 phone log showed four dead taps in a row with no visible feedback.
+    // Surface the observer's message so the tap never looks ignored.
+    LaunchedEffect(viewModel) {
+        viewModel.player.zeroVolumePlaybackObserver.snackbarEvent.collect { msg ->
+            android.widget.Toast.makeText(context.applicationContext, msg, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
     LaunchedEffect(playbackState.playlistEnded, playbackState.current?.videoId, playbackState.current?.title) {
         if (playbackState.playlistEnded && !playbackState.isPlaying) {
             android.widget.Toast.makeText(
@@ -629,7 +650,7 @@ fun PlayerHost(
         LocalMusicPlayer provides viewModel.player,
         LocalFullPlayerVisible provides (expanded && state.current != null),
         LocalAddToPlaylist provides requestAddToPlaylist,
-        LocalMiniPlayerScrollClearance provides if (state.current != null && !settings.buttonNowPlayingEnabled && !hideMiniPlayer && !miniCollapsed) 98.dp else 0.dp,
+        LocalMiniPlayerScrollClearance provides if (state.current != null && !floatingNowPlayingMode && !hideMiniPlayer) 98.dp else 0.dp,
         LocalMiniPlayerSnackbarClearance provides if (miniPlayerVisible) {
             // Keep snackbars clear of the tray: its bottom lift plus its ~80dp card.
             (if (hasBottomNavigation) {
@@ -709,8 +730,10 @@ fun PlayerHost(
                         },
                 )
             }
-            // Prominent "Return to previous queue" floating pill right above the mini player
-            // for the first 1-2 songs after a sudden switch (accidental click protection).
+            // Small "Queue switched · Undo" notice for the first couple of songs after
+            // a sudden switch (e.g. Play on a song outside the current queue). It is
+            // deliberately a notice chip — NOT a song-title bar — so it can never be
+            // mistaken for a second now-playing bar showing a different song.
             AnimatedVisibility(
                 visible = !expanded && undoQueueSwitch != null && !hideMiniPlayer,
                 enter = slideInVertically { it / 2 } + fadeIn(),
@@ -721,74 +744,70 @@ fun PlayerHost(
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                     .padding(
                         bottom = (if (hasBottomNavigation) 84.dp else 14.dp) +
-                            if (miniPlayerVisible) 80.dp else 10.dp,
+                            if (miniPlayerVisible || floatingNowPlayingMode) 82.dp else 10.dp,
                         start = 16.dp,
                         end = 16.dp,
                     ),
             ) {
                 val snap = undoQueueSwitch
                 if (snap != null) {
+                    val noticeText = if (snap.displayLabel == "previous queue") {
+                        "Queue switched \u00b7 Undo restores your previous queue"
+                    } else {
+                        "Queue switched \u00b7 Undo goes back to ${snap.displayLabel}"
+                    }
                     Surface(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.96f),
                         contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                        shadowElevation = 10.dp,
-                        tonalElevation = 6.dp,
-                        modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+                        shadowElevation = 8.dp,
+                        tonalElevation = 4.dp,
+                        modifier = Modifier.widthIn(max = 520.dp).wrapContentWidth(),
                     ) {
                         Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { viewModel.undoQueueSwitch() }
-                                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = androidx.compose.material.icons.Icons.Filled.ArrowBack,
+                                imageVector = Icons.Filled.History,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.inversePrimary,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(16.dp),
                             )
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = "Back to ${snap.displayLabel}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "Tap to resume where you left off",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.72f),
-                                    maxLines = 1,
-                                )
-                            }
+                            Text(
+                                text = noticeText,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
                             TextButton(
                                 onClick = viewModel::undoQueueSwitch,
                                 colors = ButtonDefaults.textButtonColors(
                                     contentColor = MaterialTheme.colorScheme.inversePrimary,
                                 ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             ) {
-                                Text("Go back", fontWeight = FontWeight.Bold)
+                                Text("Undo", fontWeight = FontWeight.Bold)
                             }
                             IconButton(
                                 onClick = viewModel::dismissQueueSwitchUndo,
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(30.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
                                     contentDescription = "Dismiss",
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                             }
                         }
                     }
                 }
             }
-            if (state.current != null && !settings.buttonNowPlayingEnabled && !hideMiniPlayer && !miniCollapsed && showMiniPlayer) {
+            if (state.current != null && !floatingNowPlayingMode && !hideMiniPlayer && showMiniPlayer) {
                 val miniBottomPadding = if (hasBottomNavigation) {
                     if (material3NavigationEnabled) 84.dp else 80.dp
                 } else {
@@ -841,13 +860,19 @@ fun PlayerHost(
                 )
             }
             val currentTrack = state.current
-            if (currentTrack != null && !expanded && (settings.buttonNowPlayingEnabled || miniCollapsed)) {
+            if (currentTrack != null && !expanded && floatingNowPlayingMode && !nowPlayingButtonTucked) {
                 DraggableNowPlayingButton(
                     track = currentTrack,
                     progressState = viewModel.miniProgressState,
                     isPlaying = state.isPlaying,
                     onExpand = { expanded = true },
-                    onClose = viewModel.player::stopAndClear,
+                    onClose = {
+                        // Long-hold tucks the floating button away and pauses.
+                        // It must never wipe the queue/session (it used to call
+                        // stopAndClear(), which destroyed the whole queue).
+                        viewModel.player.pause()
+                        nowPlayingButtonTucked = true
+                    },
                 )
             }
             var downloadOverlayHidden by rememberSaveable { mutableStateOf(false) }

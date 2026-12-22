@@ -65,6 +65,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
@@ -643,7 +644,11 @@ fun PlaylistDetailScreen(
                             ),
                             modifier = Modifier.size(46.dp),
                         ) {
-                            Icon(Icons.Filled.Download, contentDescription = stringResource(com.lastwave.app.R.string.pl_download_all), modifier = Modifier.size(20.dp))
+                            Icon(
+                                if (allTracksDownloaded) Icons.Filled.DownloadDone else Icons.Filled.Download,
+                                contentDescription = stringResource(com.lastwave.app.R.string.pl_download_all),
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
                         // Library bookmark: add a connected playlist, or remove a
                         // local one (the existing confirm dialog asks first).
@@ -908,14 +913,25 @@ fun PlaylistDetailScreen(
                                 val safeIndex = index.coerceIn(displayTracks.indices)
                                 runCatching {
                                     viewModel.markPlaylistPlayed(playlist)
-                                    musicPlayer.playQueue(
-                                        displayTracks.map(GeneratedTrack::toPlayableTrack),
-                                        startIndex = safeIndex,
+                                    // Tapping a row of the playlist that is already
+                                    // the active queue jumps inside that queue: no
+                                    // rebuild, no lost order/edits/shuffle position.
+                                    val target = displayTracks.getOrNull(safeIndex)?.toPlayableTrack()
+                                    val jumped = target != null && musicPlayer.jumpToTrackInActiveQueue(
                                         sourceLabel = playlist.title,
-                                        startShuffled = shuffleOn,
-                                        preserveStartIndex = true,
                                         sourcePlaylistId = shuffleMemoryKey,
+                                        track = target,
                                     )
+                                    if (!jumped) {
+                                        musicPlayer.playQueue(
+                                            displayTracks.map(GeneratedTrack::toPlayableTrack),
+                                            startIndex = safeIndex,
+                                            sourceLabel = playlist.title,
+                                            startShuffled = shuffleOn,
+                                            preserveStartIndex = true,
+                                            sourcePlaylistId = shuffleMemoryKey,
+                                        )
+                                    }
                                 }
                             },
                             onMenu = {

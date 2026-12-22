@@ -3494,6 +3494,54 @@ class MusicPlayer @Inject constructor(
         )
     }
 
+    /**
+     * "Play" from a track menu: when [track] is already part of the active
+     * queue, jump to that exact queue slot (keeping the queue, its order and
+     * any songs added/removed) instead of replacing the queue with a
+     * single-track radio session. Falls back to [play] when the song isn't
+     * queued.
+     */
+    fun playOrJumpInQueue(
+        track: PlayableTrack,
+        sourceLabel: String = "Onyx",
+        startRadio: Boolean = true,
+    ) {
+        val snapshot = _state.value
+        val index = findQueueIndexForTrack(snapshot.queue, track)
+        if (index >= 0) {
+            seekToQueueItem(index)
+        } else {
+            play(track, sourceLabel = sourceLabel, startRadio = startRadio)
+        }
+    }
+
+    /**
+     * Tap on a row inside a list that is currently playing as the app's queue
+     * (playlist detail, local hub, feed playlist, ...): make that row the
+     * current song inside the existing queue so the rest of the queue, its
+     * order, shuffle position and manual edits survive. Returns false when
+     * this source isn't the active queue or the track is no longer in it.
+     */
+    fun jumpToTrackInActiveQueue(
+        sourceLabel: String,
+        sourcePlaylistId: String? = null,
+        track: PlayableTrack,
+    ): Boolean {
+        val snapshot = _state.value
+        if (snapshot.queue.isEmpty() || snapshot.current == null) return false
+        val activePlaylistId = snapshot.sourcePlaylistId?.takeIf { it.isNotBlank() }
+        val sourceMatches = if (!sourcePlaylistId.isNullOrBlank() && activePlaylistId != null) {
+            activePlaylistId == sourcePlaylistId
+        } else {
+            snapshot.sourceLabel == sourceLabel
+        }
+        if (!sourceMatches) return false
+        val index = findQueueIndexForTrack(snapshot.queue, track)
+        if (index < 0) return false
+        seekToQueueItem(index)
+        return true
+    }
+
     fun playQueue(
         tracks: List<PlayableTrack>,
         startIndex: Int = 0,
