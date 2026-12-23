@@ -16,9 +16,16 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resumeWithException
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -58,6 +65,11 @@ class SpotifyPlaylistImporter @Inject constructor(
     // Short live cache (60s) so reopening Library stays instant while staying genuinely live;
     // callers can pass forceRefresh = true or call invalidateCache() for immediate refresh.
     @Volatile private var userPlaylistsCache: Pair<Long, List<SpotifyUserPlaylist>>? = null
+    // Single-flight guards: Library refresh, live sync and foreground resume all
+    // ask for the playlist list at once; they must share one fetch, not stack
+    // three identical libraryV3 + home-feed paginations and blow past timeouts.
+    private val userPlaylistsMutex = Mutex()
+    private val countHydrateMutex = Mutex()
     private val playlistCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ExternalPlaylistResult>>()
     private val playlistCountCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
     // Pathfinder GraphQL and the REST Web API (api.spotify.com) have separate
@@ -431,42 +443,38 @@ class SpotifyPlaylistImporter @Inject constructor(
             if (!clientToken.isNullOrBlank()) builder.header("Client-Token", clientToken)
             var retry = false
             try {
-                client.newCall(builder.build()).execute().use { response ->
-                    val code = response.code
-                    if (response.isSuccessful) {
-                        val body = response.body?.string().orEmpty()
-                        if (body.contains("PersistedQueryNotFound")) {
-                            Log.w(TAG, "$operation hit PersistedQueryNotFound — refreshing live hash")
-                            if (!hashRefreshed) {
-                                hashRefreshed = true
-                                val refreshed = resolveOperationHash(operation, hash, forceRefresh = true)
-                                if (refreshed != activeHash) {
-                                    activeHash = refreshed
-                                    retry = true
-                                } else {
-                                    return null
-                                }
+                val (code, body, retryAfter) = client.newCall(builder.build()).awaitHttp()
+                if (code in 200..299) {
+                    if (body.contains("PersistedQueryNotFound")) {
+                        Log.w(TAG, "$operation hit PersistedQueryNotFound — refreshing live hash")
+                        if (!hashRefreshed) {
+                            hashRefreshed = true
+                            val refreshed = resolveOperationHash(operation, hash, forceRefresh = true)
+                            if (refreshed != activeHash) {
+                                activeHash = refreshed
+                                retry = true
                             } else {
                                 return null
                             }
                         } else {
-                            if (body.contains("\"errors\"")) {
-                                Log.w(TAG, "$operation returned GraphQL errors: ${body.take(200)}")
-                                if (!body.contains("\"data\"")) return null
-                            }
-                            return body
+                            return null
                         }
-                    } else if (code == 429) {
-                        val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
-                            ?.coerceIn(30L, 300L) ?: 90L
-                        val until = System.currentTimeMillis() + retryAfterSec * 1000L
-                        rateLimitedUntilMs.set(until)
-                        Log.w(TAG, "$operation rate-limited (HTTP 429) — backing off for ${retryAfterSec}s")
-                        return null
                     } else {
-                        Log.w(TAG, "$operation failed HTTP $code (attempt ${attempt + 1})")
-                        retry = code >= 500
+                        if (body.contains("\"errors\"")) {
+                            Log.w(TAG, "$operation returned GraphQL errors: ${body.take(200)}")
+                            if (!body.contains("\"data\"")) return null
+                        }
+                        return body
                     }
+                } else if (code == 429) {
+                    val retryAfterSec = retryAfter?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 90L
+                    val until = System.currentTimeMillis() + retryAfterSec * 1000L
+                    rateLimitedUntilMs.set(until)
+                    Log.w(TAG, "$operation rate-limited (HTTP 429) — backing off for ${retryAfterSec}s")
+                    return null
+                } else {
+                    Log.w(TAG, "$operation failed HTTP $code (attempt ${attempt + 1})")
+                    retry = code >= 500
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -494,107 +502,180 @@ class SpotifyPlaylistImporter @Inject constructor(
         resolveMissingCounts: Boolean = true,
     ): List<SpotifyUserPlaylist> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        if (!forceRefresh) {
-            userPlaylistsCache?.takeIf { now - it.first < cacheTtlMs }
-                ?.let { return@withContext it.second }
-        }
-        if (isRateLimited(now)) {
-            return@withContext userPlaylistsCache?.second ?: emptyList()
-        }
-        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext emptyList()
-        val clientToken = spotifyAuthRepository.getClientToken()
-        try {
-            // Paginate Pathfinder libraryV3 beyond 50 playlists, with REST Web API fallback if Pathfinder fails
-            val collected = mutableListOf<SpotifyUserPlaylist>()
-            var offset = 0
-            var pages = 0
-            var pathfinderOk = false
-            while (pages < 10) {
-                pages++
-                val variables = """{"filters":["Playlists"],"order":null,"textFilter":null,"features":[],"limit":50,"offset":$offset,"flatten":false,"expandedFolders":[],"folderUri":null,"includeFoldersWhenFlattening":true}"""
-                val body = pathfinderGet("libraryV3", variables, HASH_LIBRARY_V3, token, clientToken) ?: break
-                val pageList = parseUserPlaylists(body)
-                if (pageList.isEmpty()) break
-                pathfinderOk = true
-                collected += pageList
-                if (pageList.size < 50) break
-                offset += pageList.size
+        // A forced refresh racing another forced refresh (Library pull-to-refresh,
+        // live sync and foreground resume all firing at once) must not paginate the
+        // whole library three times over. Reuse the result fetched moments ago.
+        val maxAge = if (forceRefresh) FORCE_REFRESH_MIN_INTERVAL_MS else cacheTtlMs
+        userPlaylistsCache?.takeIf { now - it.first < maxAge }?.let { return@withContext it.second }
+        userPlaylistsMutex.withLock {
+            val lockedNow = System.currentTimeMillis()
+            userPlaylistsCache?.takeIf { lockedNow - it.first < maxAge }?.let { return@withContext it.second }
+            if (isRateLimited(lockedNow)) {
+                return@withContext userPlaylistsCache?.second ?: emptyList()
             }
-
-            val libraryPlaylists = if (pathfinderOk && collected.isNotEmpty()) {
-                val deduped = collected.distinctBy { it.id }
-                // Enrich missing counts / snapshot_id / owner from Web API in 1-2 fast calls
-                // when any playlist omitted trackCount or snapshotId (common on libraryV3).
-                if (!isRateLimited() && !isWebApiRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
-                    val webMeta = runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
-                        .associateBy { it.id }
-                    if (webMeta.isNotEmpty()) {
-                        deduped.map { pl ->
-                            val w = webMeta[pl.id]
-                            if (w != null) {
-                                pl.copy(
-                                    name = pl.name.ifBlank { w.name },
-                                    description = pl.description ?: w.description,
-                                    artworkUrl = pl.artworkUrl ?: w.artworkUrl,
-                                    trackCount = w.trackCount ?: pl.trackCount,
-                                    snapshotId = w.snapshotId ?: pl.snapshotId,
-                                    ownerName = w.ownerName ?: pl.ownerName,
-                                )
-                            } else pl
+            val token = spotifyAuthRepository.getPersonalToken()
+                ?: return@withContext userPlaylistsCache?.second ?: emptyList()
+            val clientToken = spotifyAuthRepository.getClientToken()
+            try {
+                coroutineScope {
+                    // Spotify's generated playlists (Made For You, Daily Mixes, AI/Prompted
+                    // playlists surfaced on Home) do not all appear in libraryV3. Pull the
+                    // Home feed CONCURRENTLY with the library pages so its web-player hash
+                    // lookup never adds to the critical path. Pathfinder-only guard: a REST
+                    // Web API 429 must never skip this.
+                    val homeDeferred = async {
+                        try {
+                            fetchHomeGeneratedPlaylists(token, clientToken)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Home generated playlists failed: ${e.message}")
+                            emptyList()
                         }
-                    } else deduped
-                } else {
-                    deduped
+                    }
+
+                    // Paginate Pathfinder libraryV3 beyond 50 playlists, with REST Web API
+                    // fallback if Pathfinder fails. Track whether the last page was reached:
+                    // a mid-pagination 429/error keeps the cached tail instead of silently
+                    // dropping every playlist after the page that failed.
+                    val collected = mutableListOf<SpotifyUserPlaylist>()
+                    var offset = 0
+                    var pages = 0
+                    var pathfinderOk = false
+                    var reachedEnd = false
+                    while (pages < 10) {
+                        pages++
+                        val variables = """{"filters":["Playlists"],"order":null,"textFilter":null,"features":[],"limit":50,"offset":$offset,"flatten":false,"expandedFolders":[],"folderUri":null,"includeFoldersWhenFlattening":true}"""
+                        val body = pathfinderGet("libraryV3", variables, HASH_LIBRARY_V3, token, clientToken) ?: break
+                        val pageList = parseUserPlaylists(body)
+                        if (pageList.isEmpty()) {
+                            reachedEnd = true
+                            break
+                        }
+                        pathfinderOk = true
+                        collected += pageList
+                        if (pageList.size < 50) {
+                            reachedEnd = true
+                            break
+                        }
+                        offset += pageList.size
+                    }
+                    if (pages >= 10 && collected.isNotEmpty()) reachedEnd = true
+
+                    val libraryPlaylists = if (pathfinderOk && collected.isNotEmpty()) {
+                        val deduped = collected.distinctBy { it.id }
+                        // Enrich missing counts / snapshot_id / owner from Web API in 1-2 fast calls
+                        // when any playlist omitted trackCount or snapshotId (common on libraryV3).
+                        val enriched = if (!isRateLimited() && !isWebApiRateLimited() && deduped.any { it.trackCount == null || it.snapshotId == null }) {
+                            val webMeta = runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
+                                .associateBy { it.id }
+                            if (webMeta.isNotEmpty()) {
+                                deduped.map { pl ->
+                                    val w = webMeta[pl.id]
+                                    if (w != null) {
+                                        pl.copy(
+                                            name = pl.name.ifBlank { w.name },
+                                            description = pl.description ?: w.description,
+                                            artworkUrl = pl.artworkUrl ?: w.artworkUrl,
+                                            trackCount = w.trackCount ?: pl.trackCount,
+                                            snapshotId = w.snapshotId ?: pl.snapshotId,
+                                            ownerName = w.ownerName ?: pl.ownerName,
+                                        )
+                                    } else pl
+                                }
+                            } else deduped
+                        } else {
+                            deduped
+                        }
+                        if (reachedEnd) {
+                            enriched
+                        } else {
+                            // Partial pagination: append cached playlists that were not reached yet.
+                            val seen = enriched.mapTo(HashSet()) { it.id }
+                            val cachedTail = (userPlaylistsCache?.second ?: emptyList())
+                                .filter { it.id !in seen && !it.isFromSpotifyHome }
+                            enriched + cachedTail
+                        }
+                    } else if (!isRateLimited() && !isWebApiRateLimited()) {
+                        fetchUserPlaylistsViaWebApi(token)
+                    } else {
+                        userPlaylistsCache?.second ?: emptyList()
+                    }
+
+                    val homePlaylists = homeDeferred.await()
+                    Log.i(
+                        TAG,
+                        "Spotify playlists refreshed: library=${libraryPlaylists.size} home=${homePlaylists.size} " +
+                            "pathfinderLimited=${isRateLimited()} webLimited=${isWebApiRateLimited()} " +
+                            "homeNames=${homePlaylists.take(8).joinToString(" | ") { it.name }}",
+                    )
+                    val rawPlaylists = if (homePlaylists.isEmpty()) {
+                        libraryPlaylists
+                    } else {
+                        (libraryPlaylists + homePlaylists).distinctBy { it.id }
+                    }
+
+                    val withKnownCounts = applyKnownCounts(rawPlaylists)
+                    val playlists = if (resolveMissingCounts) {
+                        hydrateMissingTrackCounts(withKnownCounts, HYDRATION_BUDGET_MS)
+                    } else {
+                        withKnownCounts
+                    }
+                    if (playlists.isNotEmpty()) {
+                        userPlaylistsCache = System.currentTimeMillis() to playlists
+                    }
+                    playlists
                 }
-            } else if (!isRateLimited() && !isWebApiRateLimited()) {
-                fetchUserPlaylistsViaWebApi(token)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Failed to fetch user Spotify playlists: ${e.message}")
+                userPlaylistsCache?.second ?: if (!isWebApiRateLimited()) {
+                    runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
+                } else emptyList()
+            }
+        }
+    }
+
+    private fun applyKnownCounts(playlists: List<SpotifyUserPlaylist>): List<SpotifyUserPlaylist> {
+        val now = System.currentTimeMillis()
+        return playlists.map { pl ->
+            if (pl.trackCount != null) {
+                playlistCountCache[pl.id] = now to pl.trackCount
+                pl
             } else {
-                userPlaylistsCache?.second ?: emptyList()
+                val cached = playlistCountCache[pl.id]?.takeIf { now - it.first < playlistCountTtlMs }?.second
+                if (cached != null) pl.copy(trackCount = cached) else pl
             }
-            // Spotify's generated playlists (Made For You, Daily Mixes, AI/Prompted
-            // playlists surfaced on Home) do not all appear in libraryV3. Pull
-            // playlist cards from the Home feed too and append any not already in
-            // the library list."
-            // Pathfinder-only guard: a REST Web API 429 must never skip this.
-            val homePlaylists = runCatching { fetchHomeGeneratedPlaylists(token, clientToken) }.getOrDefault(emptyList())
-            Log.i(
-                TAG,
-                "Spotify playlists refreshed: library=${libraryPlaylists.size} home=${homePlaylists.size} " +
-                    "pathfinderLimited=${isRateLimited()} webLimited=${isWebApiRateLimited()} " +
-                    "homeNames=${homePlaylists.take(8).joinToString(" | ") { it.name }}",
-            )
-            val rawPlaylists = if (homePlaylists.isEmpty()) {
-                libraryPlaylists
-            } else {
-                (libraryPlaylists + homePlaylists).distinctBy { it.id }
-            }
+        }
+    }
 
-            val nowHydrate = System.currentTimeMillis()
-            val playlists = rawPlaylists.map { pl ->
-                if (pl.trackCount != null) {
-                    playlistCountCache[pl.id] = nowHydrate to pl.trackCount
-                    pl
-                } else {
-                    val cached = playlistCountCache[pl.id]?.takeIf { nowHydrate - it.first < playlistCountTtlMs }?.second
-                    if (cached != null) pl.copy(trackCount = cached) else pl
-                }
+    /**
+     * Resolves missing track counts for library playlists (libraryV3 omits them) in a
+     * bounded, single-flight pass. Cached counts (30 min) are applied first; at most
+     * [MAX_COUNT_HYDRATIONS] playlists are queried and the whole pass stops after
+     * [budgetMs] so it can never hold the visible playlist list hostage.
+     */
+    suspend fun hydrateMissingTrackCounts(
+        playlists: List<SpotifyUserPlaylist>,
+        budgetMs: Long = HYDRATION_BUDGET_MS,
+    ): List<SpotifyUserPlaylist> = withContext(Dispatchers.IO) {
+        val preloaded = applyKnownCounts(playlists)
+        if (preloaded.none { !it.isFromSpotifyHome && it.trackCount == null } || isRateLimited()) {
+            return@withContext preloaded
+        }
+        countHydrateMutex.withLock {
+            val locked = applyKnownCounts(preloaded)
+            if (locked.none { !it.isFromSpotifyHome && it.trackCount == null } || isRateLimited()) {
+                return@withContext locked
             }
-
-            if (!resolveMissingCounts || playlists.none { !it.isFromSpotifyHome && it.trackCount == null } || isRateLimited()) {
-                if (playlists.isNotEmpty()) {
-                    userPlaylistsCache = System.currentTimeMillis() to playlists
-                }
-                return@withContext playlists
-            }
-
-            // Hydrate a small batch (up to 12) of remaining missing counts only when a
-            // caller explicitly asks for it (Library refresh), keeping each refresh
-            // bounded. The tiny count cache survives invalidations for 30 minutes, so
-            // repeated opens normally cost zero extra requests.
-            val missingIds = playlists.filter { it.trackCount == null && !it.isFromSpotifyHome }.take(12).mapTo(HashSet()) { it.id }
+            val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext locked
+            val clientToken = spotifyAuthRepository.getClientToken()
+            val missingIds = locked.filter { it.trackCount == null && !it.isFromSpotifyHome }
+                .take(MAX_COUNT_HYDRATIONS)
+                .mapTo(HashSet()) { it.id }
             val resolvedCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
             val semaphore = Semaphore(USER_PLAYLIST_COUNT_CONCURRENCY)
-            kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+            kotlinx.coroutines.withTimeoutOrNull(budgetMs) {
                 coroutineScope {
                     missingIds.map { pid ->
                         async {
@@ -611,20 +692,14 @@ class SpotifyPlaylistImporter @Inject constructor(
                     }.awaitAll()
                 }
             }
-            val resolved = playlists.map { pl ->
-                val count = resolvedCounts[pl.id]
-                if (pl.trackCount == null && count != null) pl.copy(trackCount = count) else pl
+            if (resolvedCounts.isEmpty()) {
+                locked
+            } else {
+                locked.map { pl ->
+                    val count = resolvedCounts[pl.id]
+                    if (pl.trackCount == null && count != null) pl.copy(trackCount = count) else pl
+                }
             }
-            if (resolved.isNotEmpty()) {
-                userPlaylistsCache = System.currentTimeMillis() to resolved
-            }
-            resolved
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Failed to fetch user Spotify playlists: ${e.message}")
-            userPlaylistsCache?.second ?: if (!isWebApiRateLimited()) {
-                runCatching { fetchUserPlaylistsViaWebApi(token) }.getOrDefault(emptyList())
-            } else emptyList()
         }
     }
 
@@ -688,8 +763,33 @@ class SpotifyPlaylistImporter @Inject constructor(
         return parsed
     }
 
+    private data class HttpResult(val code: Int, val body: String, val retryAfter: String?)
+
+    /**
+     * Cancellable OkHttp call: coroutine timeouts and cancellation abort the request
+     * promptly instead of leaving a blocking `execute()` holding the caller until its
+     * 20 s call timeout (which made every fetch timeout in Library ineffective).
+     */
+    private suspend fun Call.awaitHttp(): HttpResult = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = runCatching {
+                    response.use { resp ->
+                        HttpResult(resp.code, resp.body?.string().orEmpty(), resp.header("Retry-After"))
+                    }
+                }
+                if (cont.isActive) cont.resumeWith(result)
+            }
+        })
+    }
+
     /** POST fallback for Pathfinder operations that reject the v1 GET form. */
-    private fun pathfinderPostHome(
+    private suspend fun pathfinderPostHome(
         variables: String,
         hash: String,
         token: String,
@@ -709,25 +809,27 @@ class SpotifyPlaylistImporter @Inject constructor(
             .apply { if (!clientToken.isNullOrBlank()) header("Client-Token", clientToken) }
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
             .build()
-        return runCatching {
-            client.newCall(request).execute().use { response ->
-                if (response.code == 429) {
-                    val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
-                        ?.coerceIn(30L, 300L) ?: 90L
-                    rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfterSec * 1000L)
-                    return@use null
-                }
-                if (!response.isSuccessful) {
-                    Log.w(TAG, "home POST failed HTTP ${response.code}")
-                    return@use null
-                }
-                val responseBody = response.body?.string().orEmpty()
+        return try {
+            val (code, responseBody, retryAfter) = client.newCall(request).awaitHttp()
+            if (code == 429) {
+                val retryAfterSec = retryAfter?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 90L
+                rateLimitedUntilMs.set(System.currentTimeMillis() + retryAfterSec * 1000L)
+                null
+            } else if (code !in 200..299) {
+                Log.w(TAG, "home POST failed HTTP $code")
+                null
+            } else {
                 if (!responseBody.contains("\"data\"")) {
                     Log.w(TAG, "home POST returned no data: ${responseBody.take(180)}")
                 }
                 responseBody.takeIf { it.contains("\"data\"") }
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "home POST failed: ${e.message}")
+            null
+        }
     }
 
     /**
@@ -1152,7 +1254,7 @@ class SpotifyPlaylistImporter @Inject constructor(
         }.getOrDefault(false)
     }
 
-    private fun fetchUserPlaylistsViaWebApi(token: String): List<SpotifyUserPlaylist> {
+    private suspend fun fetchUserPlaylistsViaWebApi(token: String): List<SpotifyUserPlaylist> {
         if (isWebApiRateLimited()) return emptyList()
         val out = mutableListOf<SpotifyUserPlaylist>()
         var nextUrl: String? = "https://api.spotify.com/v1/me/playlists?limit=50"
@@ -1165,16 +1267,22 @@ class SpotifyPlaylistImporter @Inject constructor(
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            val body = runCatching {
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code == 429) {
-                        val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 60L
-                        webApiRateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
-                        return@use null
-                    }
-                    if (resp.isSuccessful) resp.body?.string() else null
+            val body = try {
+                val (code, responseBody, retryAfterHeader) = client.newCall(req).awaitHttp()
+                if (code == 429) {
+                    val retryAfter = retryAfterHeader?.trim()?.toLongOrNull()?.coerceIn(30L, 300L) ?: 60L
+                    webApiRateLimitedUntilMs.set(System.currentTimeMillis() + retryAfter * 1000L)
+                    null
+                } else if (code in 200..299) {
+                    responseBody
+                } else {
+                    null
                 }
-            }.getOrNull() ?: break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            } ?: break
             val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: break
             val items = root["items"]?.jsonArray.orEmpty()
             for (el in items) {
@@ -1536,6 +1644,12 @@ class SpotifyPlaylistImporter @Inject constructor(
         const val MAX_HOME_PLAYLISTS = 60
         const val MAX_LIKED_PAGES = 200
         const val USER_PLAYLIST_COUNT_CONCURRENCY = 6
+        /** Max missing counts resolved per hydration pass (libraryV3 omits track counts). */
+        const val MAX_COUNT_HYDRATIONS = 12
+        /** Total budget for resolving missing track counts; the list itself ships first. */
+        const val HYDRATION_BUDGET_MS = 2_500L
+        /** A forced refresh reuses a list fetched this recently (coalesces parallel callers). */
+        const val FORCE_REFRESH_MIN_INTERVAL_MS = 8_000L
         const val EMBED_BASE = "https://open.spotify.com/embed/playlist/"
         const val SPOTIFY_TRACK_URI = "spotify:track:"
         const val SPOTIFY_PLAYLIST_URI = "spotify:playlist:"

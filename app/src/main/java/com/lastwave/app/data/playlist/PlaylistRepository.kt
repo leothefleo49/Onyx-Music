@@ -347,6 +347,7 @@ class PlaylistRepository @Inject constructor(
                 var checked = 0
                 var fixed = 0
                 var unresolved = 0
+                var consecutiveUnavailable = 0
                 val budget = MAX_REPAIR_CHECKS_PER_LAUNCH
                 outer@ for (playlist in loaded.sortedByDescending { it.createdAtMillis }) {
                     for (track in playlist.tracks) {
@@ -362,11 +363,17 @@ class PlaylistRepository @Inject constructor(
                             kotlinx.coroutines.withTimeoutOrNull(5_500L) { innerTube.fetchSongDetails(pinnedId) }
                         }.getOrNull()
                         if (candidate == null) {
-                            // Metadata unavailable (offline/timeout): retry on a later launch.
+                            // Metadata unavailable (offline/timeout/blocked player client):
+                            // retry on a later launch. Three misses in a row means the
+                            // player isn't answering at all right now — stop instead of
+                            // grinding through the rest of the budget.
                             unresolved++
+                            consecutiveUnavailable++
+                            if (consecutiveUnavailable >= 3) break@outer
                             kotlinx.coroutines.delay(120L)
                             continue
                         }
+                        consecutiveUnavailable = 0
                         val matches = TextMatch.isCatalogCandidate(
                             candidate = candidate,
                             title = track.name,

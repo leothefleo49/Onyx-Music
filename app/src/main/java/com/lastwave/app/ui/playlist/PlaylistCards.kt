@@ -144,6 +144,8 @@ internal fun PlaylistCard(
     playlist: SavedPlaylist,
     isNewest: Boolean,
     position: com.lastwave.app.ui.common.GroupPosition,
+    /** Service badges from the library merge, e.g. ["Onyx"], ["Onyx", "YouTube Music"], ["YouTube Music"]. */
+    services: List<String> = emptyList(),
     isRegenerating: Boolean,
     currentTrack: com.lastwave.app.playback.PlayableTrack?,
     isPlaying: Boolean,
@@ -264,9 +266,14 @@ internal fun PlaylistCard(
                             ?.let { stringResource(R.string.pl_yt_tracks, it) }
                             ?: stringResource(R.string.pl_yt_connected)
                         val dateStr = playlist.createdAtMillis.takeIf { it > 0L }?.let { " • ${formatDate(it)}" }.orEmpty()
-                        "YouTube Music • $countStr$dateStr"
+                        val serviceLabel = services.takeIf { it.isNotEmpty() }?.joinToString(" + ") ?: "YouTube Music"
+                        "$serviceLabel • $countStr$dateStr"
                     } else {
-                        stringResource(R.string.pl_subtitle_local, playlist.tracks.size, formatDate(playlist.createdAtMillis))
+                        val countDate = stringResource(R.string.pl_subtitle_local, playlist.tracks.size, formatDate(playlist.createdAtMillis))
+                        // Same service badge line as Spotify cards ("Spotify + Onyx", ...) so
+                        // every card states which services the playlist is shared to.
+                        val serviceLabel = services.takeIf { it.isNotEmpty() }?.joinToString(" + ")
+                        if (serviceLabel != null) "$serviceLabel • $countDate" else countDate
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

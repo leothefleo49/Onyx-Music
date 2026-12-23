@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Onyx Music",
-  "version": "1.6.42",
+  "version": "1.6.43",
   "identifier": "com.leothefleo49.onyxmusic.desktop",
   "build": {
     "beforeDevCommand": "bun run dev",

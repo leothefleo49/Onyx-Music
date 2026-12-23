@@ -120,6 +120,13 @@ class InnerTubeMusicApi @Inject constructor(
      * pay a doomed extra round-trip (e.g. ANDROID_VR on stale visitor data).
      */
     internal val cleanContextClientsUntil = ConcurrentHashMap<String, Long>()
+    /**
+     * Clients that rejected even the clean-context request with HTTP 400 (e.g.
+     * ANDROID_VR on Android 17). Every call to such a client fails the same way,
+     * so short-circuit it for a cooldown instead of burning two doomed player
+     * requests per lookup — callers fall through to the next client at once.
+     */
+    internal val clientBlockedUntil = ConcurrentHashMap<String, Long>()
     internal val lastResolvedStreams = ConcurrentHashMap<String, YouTubeAudioStream>()
     /**
      * Successful playback identities, newest last. Downloads consult this so
@@ -223,6 +230,7 @@ class InnerTubeMusicApi @Inject constructor(
         lastResolvedStreams.clear()
         failedClientsUntil.clear()
         cleanContextClientsUntil.clear()
+        clientBlockedUntil.clear()
         innerTubeXExtractor.clearFailedProfiles()
         runCatching { innerTubeClient.connectionPool.evictAll() }
     }
@@ -3070,6 +3078,11 @@ class InnerTubeMusicApi @Inject constructor(
         callTimeoutMs: Long? = null,
         authenticatedAccount: YtConnection? = null,
     ): JsonObject {
+        // A client that rejected the clean context too (400) is failing for this
+        // device/network right now; fail fast so callers use another client.
+        if ((clientBlockedUntil[clientName] ?: 0L) > System.currentTimeMillis()) {
+            throw InnerTubeHttpException(400)
+        }
         // Set after a 400: resend once with a context InnerTube always accepts.
         // If this client already needed a clean context recently, start clean
         // instead of burning a doomed request on every single lookup.
@@ -3164,12 +3177,20 @@ class InnerTubeMusicApi @Inject constructor(
                     // search/browse into a 400 too (the Realme/Xiaomi "search
                     // broken" storm). Retry just this request with a clean
                     // context instead, and leave the shared config alone.
-                    if (status == 400 && !cleanContextRetry) {
-                        cleanContextRetry = true
-                        learnedCleanContext = true
-                        attempt-- // the clean-context resend is free, even for maxAttempts = 1
-                        android.util.Log.w(PLAYLIST_LOG_TAG, "InnerTube 400 for $clientName (hl/gl=${getEffectiveHlGl()}); retrying with a clean context")
-                        continue
+                    if (status == 400) {
+                        if (!cleanContextRetry) {
+                            cleanContextRetry = true
+                            learnedCleanContext = true
+                            attempt-- // the clean-context resend is free, even for maxAttempts = 1
+                            android.util.Log.w(PLAYLIST_LOG_TAG, "InnerTube 400 for $clientName (hl/gl=${getEffectiveHlGl()}); retrying with a clean context")
+                            continue
+                        }
+                        // Clean context was rejected too (the ANDROID_VR /player
+                        // storm in the 1.6.42 phone logs: ~40 pairs of 400s in
+                        // 30 s during videoId repair). Cool this client down so
+                        // the next lookup starts with a working one.
+                        clientBlockedUntil[clientName] = System.currentTimeMillis() + CLIENT_BLOCKED_COOLDOWN_MS
+                        throw InnerTubeHttpException(status)
                     }
                     if (authenticated && (status == 401 || status == 403)) {
                         if (attempt < maxAttempts && ytAuth.refreshCookiesFromCookieManager()) {
@@ -3184,6 +3205,7 @@ class InnerTubeMusicApi @Inject constructor(
                 } catch (error: Exception) {
                     throw IOException("Invalid InnerTube response", error)
                 }
+                clientBlockedUntil.remove(clientName)
                 if (learnedCleanContext) {
                     cleanContextClientsUntil[clientName] = System.currentTimeMillis() + 10 * 60_000L
                 }
@@ -3519,6 +3541,8 @@ class InnerTubeMusicApi @Inject constructor(
         const val URL_EXPIRY_MARGIN_MS = 2 * 60 * 1000L
         const val REQUEST_RETRY_BASE_DELAY_MS = 250L
         const val REQUEST_RETRY_JITTER_MS = 180L
+        /** How long a client that rejected even the clean-context request (400) is skipped. */
+        const val CLIENT_BLOCKED_COOLDOWN_MS = 10 * 60_000L
         const val NEWPIPE_RETRY_BASE_DELAY_MS = 300L
         const val NEWPIPE_RETRY_JITTER_MS = 220L
         const val UNKNOWN_STREAM_EXPIRY_TTL_MS = 5 * 60 * 1000L

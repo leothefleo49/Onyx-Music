@@ -488,40 +488,39 @@ fun PlaylistScreen(
                 }
             }
 
-            val filteredPlaylists = remember(state.playlists, searchQuery, selectedFilter) {
+            val filteredPlaylists = remember(state.playlists, state.savedServicesById, searchQuery, selectedFilter) {
                 state.playlists
                     .filter { it.mode != LOCAL_SONGS_MODE && it.matchesPlaylistSearch(searchQuery) }
                     .filter { pl ->
-                        when (selectedFilter) {
-                            PlaylistFilter.ALL -> {
-                                // Hide duplicate YTM "Liked Yt Song" in ALL since Onyx's unified
-                                // Liked Songs card merges Onyx + Spotify + YT Music + Local likes.
-                                val isYtLiked = pl.remotePlaylistId?.let {
-                                    com.lastwave.app.data.playlist.PlaylistImportManager.isYtLikedId(it)
-                                } == true
-                                !isYtLiked
-                            }
-                            PlaylistFilter.GENERATED -> pl.mode == "discover" || pl.mode == "generate" || pl.mode == "recommendations" || pl.mode == "mix"
-                            PlaylistFilter.YTMUSIC -> pl.isYouTubeOnly || pl.remotePlaylistId != null
-                            PlaylistFilter.SPOTIFY -> false
-                            PlaylistFilter.IMPORTED -> pl.mode == "imported" || pl.mode == "custom"
-                            PlaylistFilter.PINNED -> pl.isPinned
+                        // Hide the duplicate YT "Liked Yt Song" in ALL since Onyx's unified
+                        // Liked Songs card merges Onyx + Spotify + YT Music + Local likes.
+                        if (selectedFilter == PlaylistFilter.ALL) {
+                            val isYtLiked = pl.remotePlaylistId?.let {
+                                com.lastwave.app.data.playlist.PlaylistImportManager.isYtLikedId(it)
+                            } == true
+                            if (isYtLiked) return@filter false
                         }
+                        com.lastwave.app.data.playlist.savedCardMatchesFilter(
+                            filterName = selectedFilter.name,
+                            mode = pl.mode,
+                            isYouTubeOnly = pl.isYouTubeOnly,
+                            isPinned = pl.isPinned,
+                            services = state.savedServicesById[pl.id].orEmpty(),
+                        )
                     }
             }
 
-            val filteredSpotifyPlaylists = remember(state.spotifyPlaylists, searchQuery, selectedFilter) {
-                if (selectedFilter != PlaylistFilter.ALL && selectedFilter != PlaylistFilter.SPOTIFY) {
-                    emptyList()
-                } else {
-                    state.spotifyPlaylists
-                        .filter { pl ->
-                            // In ALL, Spotify Liked Songs are already unified inside Onyx's single
-                            // Liked Songs card; keep the Spotify-only card under the Spotify filter.
-                            if (selectedFilter == PlaylistFilter.ALL && pl.id == "liked") false
-                            else searchQuery.isBlank() || pl.name.contains(searchQuery, ignoreCase = true)
-                        }
-                }
+            val filteredSpotifyPlaylists = remember(state.spotifyPlaylists, state.linkedServicesBySpotifyId, searchQuery, selectedFilter) {
+                state.spotifyPlaylists
+                    .filter { pl ->
+                        com.lastwave.app.data.playlist.spotifyCardMatchesFilter(
+                            filterName = selectedFilter.name,
+                            isSpotifyHome = pl.isFromSpotifyHome,
+                            isSpotifyLiked = pl.id == "liked",
+                            services = state.linkedServicesBySpotifyId[pl.id].orEmpty(),
+                        )
+                    }
+                    .filter { pl -> searchQuery.isBlank() || pl.name.contains(searchQuery, ignoreCase = true) }
             }
 
             val effectiveSpotify = if (state.isSpotifySyncEnabled) filteredSpotifyPlaylists else emptyList()
@@ -766,6 +765,7 @@ fun PlaylistScreen(
                                         val isActiveSaved = state.activePlaylistKey == plKey
                                         PlaylistCard(
                                             playlist = playlist,
+                                            services = state.savedServicesById[playlist.id].orEmpty(),
                                             isNewest = isNewest,
                                             position = position,
                                             isRegenerating = state.regeneratingId == playlist.id,

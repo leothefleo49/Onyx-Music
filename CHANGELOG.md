@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.6.43] - 2026-12-23
+
+### From the 23 Dec phone logs (1.6.41 pre-update + 1.6.42 first session)
+* **The "crashed for no reason" report is the 22 Dec 10:10:38 native crash** recorded in the 1.6.41 bundle (`RenderThread` SIGSEGV in `libhwui.so` -> `GrVkPipelineState::setAndBindTextures` -> `/vendor/lib64/hw/vulkan.samsung.so`, while music was playing). 1.6.42 (installed 06:47) already mitigates it with software bitmaps on Android 16+; the 1.6.42 session shows a clean start ("Previous session ended normally/at update"), no crash, no auto-bugs.
+* **Why Spotify playlists kept not showing:** the 1.6.42 cold-start log shows three concurrent `fetchUserPlaylists` paginations at once (24 Pathfinder GET + 5 POST in 22 s; `Spotify playlists refreshed: library=161 home=60` only logged 22.6 s after launch) plus `api.spotify.com/v1/me/playlists [429]`. Each caller (live sync, Library `loadSpotifyPlaylists`, foreground resume) had its own fetch and its own 10/15 s timeout; all expired, `loadSpotifyPlaylists` returned `.orEmpty()`, and the UI was told there were zero Spotify playlists (only "Liked Songs") - "some it won't show".
+* **Why refresh appeared to do nothing:** `refreshLibrary()` called `syncNow(force = true)`, which first re-paginated thousands of Liked Songs (~70 Pathfinder pages, 25 s budget) before touching playlists, under a 12 s outer timeout - the timeout cancelled the sync during likes, so playlists were never refreshed and the spinner just ran out the clock. The importer's OkHttp calls were blocking `execute()`, so coroutine timeouts could not interrupt them either.
+* **`InnerTube 400` storm:** 40 x `InnerTube 400 for ANDROID_VR ... retrying with a clean context` in 30 s during `playlist.videoIdRepair` - ANDROID_VR `/player` rejects even a clean context on this Android 17 device, and every lookup burned two doomed requests.
+
+### Spotify playlists actually load, and refresh finishes fast
+* `SpotifyPlaylistImporter`: single-flight `fetchUserPlaylists` (mutex + 8 s forced-refresh reuse) so Library refresh, live sync and resume share one fetch; libraryV3 pagination and the Home feed run concurrently; partial pagination keeps the cached tail instead of dropping every playlist after the page that failed; missing-count hydration extracted into `hydrateMissingTrackCounts()` (12 playlists max, 2.5 s budget, single-flight, 30-min count cache) and no longer delays the list; Pathfinder GET, Home POST and Web API calls are cancellable (`awaitHttp`) so timeouts abort requests promptly.
+* `SpotifyLikedSongsSync`: new `refreshPlaylists(force, hydrateCounts)` publishes the base list to `livePlaylists` as soon as it arrives, then republishes with hydrated counts; never publishes empty over a known list; `syncNow(force, forceLikes = false)` no longer re-paginates Liked Songs for a manual Library refresh (head check only; full pagination when count/newest like changed, or with `forceLikes`).
+* `PlaylistViewModel.refreshLibrary()`: refreshes the YT Music library (8 s cap) and Spotify playlists (15 s cap) in parallel; Liked Songs sync runs in the background (45 s cap, never holds the spinner); `load()` repaints from Room/live flows. `loadSpotifyPlaylists()` coalesces jobs, has a 20 s budget, and keeps the last known Spotify cards if a fetch fails/times out instead of wiping them to "Liked Songs".
+
+### Library: consistent shared-playlist cards and tabs
+* New pure `mergeLibrarySources()` (`data/playlist/LibraryMerge.kt`) plus `savedCardMatchesFilter()` / `spotifyCardMatchesFilter()`.
+* Every card now states the services it lives on: Onyx local lists show "Onyx" or "Onyx + YouTube Music" (mirrored via the YT sync mapping, linked, or folded with an account playlist), YouTube-only lists show "YouTube Music", and Spotify cards show "Spotify", "Spotify + Onyx" or "Spotify + Onyx + YouTube Music" when the imported Onyx copy is also mirrored to YouTube Music / explicitly linked.
+* Filter chips follow service presence, not origin: **YT Music** lists YouTube-only lists, Onyx lists mirrored/linked to YouTube Music, and Spotify cards shared with YouTube Music; **Spotify** lists every live Spotify card (including shared "Spotify + Onyx..." ones) and Liked Songs; **Imported** also shows Spotify cards imported into Onyx; **Generated** includes Spotify Home / Made-For-You lists. `PlaylistViewModel` recomputes when the YT mirror mapping changes.
+
+### Player / network noise from the same logs
+* `InnerTubeMusicApi.post`: a client that rejects even the clean-context request with HTTP 400 is put on a 10-minute cooldown (`clientBlockedUntil`, cleared on network route change), so `fetchSongDetails` / player lookups skip ANDROID_VR instantly instead of burning 2 x 400 per call.
+* `PlaylistRepository.repairMismatchedVideoIdsOnce`: stops the background repair pass after 3 consecutive unavailable metadata lookups instead of looping through the whole 40-check budget when the player isn't answering.
+
+### Tests
+* New `V1643RegressionTest` (8 tests: Onyx + YouTube Music shared badge/YTMUSIC filter, same-title account playlist folding, YT-only separation, three-service Spotify card, Spotify-only lists, explicit Spotify<->YT link, Spotify sync disabled, liked/local never collapsed). `SpotifyUserPlaylistsTest` passes with the single-flight importer.
+
 ## [1.6.42] - 2026-12-23
 
 ### Library: new Spotify playlists appear in order at the top

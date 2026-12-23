@@ -71,6 +71,7 @@ private const val PARTIAL_LIKES_BACKOFF_MS = 10L * 60_000L
 /** Hard caps so one slow Spotify pagination can never hold syncMutex forever. */
 private const val LIKED_FETCH_BUDGET_MS = 25_000L
 private const val PLAYLIST_FETCH_BUDGET_MS = 15_000L
+private const val PLAYLIST_COUNT_HYDRATE_BUDGET_MS = 3_000L
 private val SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX =
     Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$")
 private val SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX =
@@ -260,8 +261,14 @@ class SpotifyLikedSongsSync @Inject constructor(
      * When [force] is false (background/resume sync), performs a single-call `limit=1` head check
      * on Liked Songs and only paginates all pages if the total count or newest liked track changed,
      * eliminating Spotify HTTP 429 rate-limit storms while staying live when songs are added.
+     *
+     * [force] refreshes the user's playlist list (the part Library shows) and re-checks the
+     * Liked Songs head; it no longer re-paginates thousands of liked songs — pass
+     * [forceLikes] for that (restore/quick-fix paths). Re-paginating ~70 liked pages on every
+     * pull-to-refresh took longer than the Library refresh timeout, so playlists were never
+     * refreshed at all and the spinner ran for the whole timeout.
      */
-    suspend fun syncNow(force: Boolean = true) {
+    suspend fun syncNow(force: Boolean = true, forceLikes: Boolean = false) {
         // Never paginate Spotify while the process is only running for a broadcast, a
         // package-update notification, or a lock-screen launch. Onyx fetches the live
         // library as soon as an interactive screen resumes.
@@ -284,7 +291,7 @@ class SpotifyLikedSongsSync @Inject constructor(
                 val inPartialBackoff = !force && nowForCheck < partialLikesBackoffUntilMs
                 val needsFullLikesFetch = if (inPartialBackoff) {
                     false
-                } else if (force || cachedCount == 0) {
+                } else if (forceLikes || cachedCount == 0) {
                     true
                 } else {
                     val head = runCatching { spotifyPlaylistImporter.fetchLikedSongsHeadSnapshot() }.getOrNull()
@@ -389,32 +396,12 @@ class SpotifyLikedSongsSync @Inject constructor(
                 if (AppVisibility.isForeground && !spotifyPlaylistImporter.isRateLimited()) {
                     runCatching {
                         kotlinx.coroutines.withTimeoutOrNull(PLAYLIST_FETCH_BUDGET_MS) {
-                            spotifyPlaylistImporter.fetchUserPlaylists(
-                                forceRefresh = true,
-                                resolveMissingCounts = false,
-                            )
+                            refreshPlaylists(force = force, hydrateCounts = true)
                         }
                     }
                         .onSuccess { playlists ->
                             if (playlists == null) {
                                 Log.w(TAG, "Spotify playlists live sync timed out after ${PLAYLIST_FETCH_BUDGET_MS}ms — keeping cached playlists")
-                                return@onSuccess
-                            }
-                            if (playlists.isNotEmpty() || _livePlaylists.value.isEmpty()) {
-                                val previousById = _livePlaylists.value.associateBy { it.id }
-                                for (pl in playlists) {
-                                    val prev = previousById[pl.id]
-                                    if (
-                                        prev == null ||
-                                        prev.snapshotId != pl.snapshotId ||
-                                        prev.trackCount != pl.trackCount ||
-                                        prev.name != pl.name
-                                    ) {
-                                        spotifyPlaylistImporter.invalidateCache(pl.id)
-                                        FeedPlaylistDetailViewModel.invalidateCache("sp_${pl.id}")
-                                    }
-                                }
-                                _livePlaylists.value = playlists
                             }
                         }
                         .onFailure { err ->
@@ -432,6 +419,62 @@ class SpotifyLikedSongsSync @Inject constructor(
                 _isSyncing.value = false
             }
         }
+    }
+
+    /**
+     * Refreshes the live Spotify playlist list and publishes it to [livePlaylists].
+     *
+     * Single-flight inside [SpotifyPlaylistImporter]: concurrent callers (Library
+     * refresh, live sync, foreground resume) share one libraryV3 + home fetch. The
+     * base list is published as soon as it arrives; missing track counts are then
+     * hydrated in a bounded second pass and republished when they arrive. Returns the
+     * freshest known list — never an empty list over a list we already had.
+     */
+    suspend fun refreshPlaylists(force: Boolean = false, hydrateCounts: Boolean = true): List<SpotifyUserPlaylist> {
+        if (!spotifyPreferences.isConnected.first()) return _livePlaylists.value
+        val fetched = try {
+            spotifyPlaylistImporter.fetchUserPlaylists(
+                forceRefresh = force,
+                resolveMissingCounts = false,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Spotify playlist refresh failed: ${e.message}")
+            emptyList()
+        }
+        if (fetched.isEmpty()) return _livePlaylists.value
+        publishLivePlaylists(fetched)
+        if (hydrateCounts) {
+            val hydrated = try {
+                kotlinx.coroutines.withTimeoutOrNull(PLAYLIST_COUNT_HYDRATE_BUDGET_MS) {
+                    spotifyPlaylistImporter.hydrateMissingTrackCounts(fetched)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (!hydrated.isNullOrEmpty()) publishLivePlaylists(hydrated)
+        }
+        return _livePlaylists.value
+    }
+
+    private fun publishLivePlaylists(playlists: List<SpotifyUserPlaylist>) {
+        if (playlists.isEmpty() && _livePlaylists.value.isNotEmpty()) return
+        val previousById = _livePlaylists.value.associateBy { it.id }
+        for (pl in playlists) {
+            val prev = previousById[pl.id] ?: continue
+            val contentChanged = prev.snapshotId != pl.snapshotId || prev.name != pl.name
+            if (contentChanged || prev.trackCount != pl.trackCount) {
+                // Detail cache keyed by the playlist is stale; only a content change
+                // (snapshot/name) invalidates the importer's own playlist caches so a
+                // count-only hydration pass doesn't throw away the freshly cached list.
+                if (contentChanged) spotifyPlaylistImporter.invalidateCache(pl.id)
+                FeedPlaylistDetailViewModel.invalidateCache("sp_${pl.id}")
+            }
+        }
+        _livePlaylists.value = playlists
     }
 
     /**

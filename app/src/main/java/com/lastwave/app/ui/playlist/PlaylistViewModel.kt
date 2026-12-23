@@ -78,6 +78,8 @@ data class PlaylistUiState(
     val lastPlayedByKey: Map<String, Long> = emptyMap(),
     val activePlaylistKey: String? = null,
     val linkedServicesBySpotifyId: Map<String, List<String>> = emptyMap(),
+    /** Service badges for Saved (Onyx / YouTube Music) cards, e.g. ["Onyx", "YouTube Music"]. */
+    val savedServicesById: Map<Long, List<String>> = emptyMap(),
 )
 
 /**
@@ -137,6 +139,10 @@ class PlaylistViewModel @Inject constructor(
     @Volatile private var lastRemoteSyncElapsedMs = 0L
     @Volatile private var lastYtPushSyncElapsedMs = 0L
     private var recomputeJob: kotlinx.coroutines.Job? = null
+    private var spotifyPlaylistsJob: kotlinx.coroutines.Job? = null
+
+    private suspend fun readYtMappings(): Map<Long, com.lastwave.app.data.ytmusic.YtPlaylistMapping> =
+        runCatching { ytMusicPreferences.mappings() }.getOrDefault(emptyMap())
     private data class UnifiedLikedCacheKey(
         val playlistId: Long,
         val localCount: Int,
@@ -228,6 +234,14 @@ class PlaylistViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            // YouTube Music mirror mappings decide whether an Onyx list is shared to
+            // YouTube Music ("Onyx + YouTube Music" badge, YT Music tab), so refresh
+            // the merged library whenever they change.
+            ytMusicPreferences.playlistMappings.collect {
+                recomputeLibraryOffMain()
+            }
+        }
+        viewModelScope.launch {
             combine(
                 spotifyLikedSongsSync.livePlaylists,
                 spotifyLikedSongsSync.likedCount,
@@ -250,7 +264,8 @@ class PlaylistViewModel @Inject constructor(
                     val readVersions = trackMoveVersions.toMap()
                     val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
                     val remote = ytMusicLibraryManager.playlists.value
-                    val (deduped, badges, enrichedSp) = runOffMainIfHeavy(
+                    val ytMappings = readYtMappings()
+                    val reconciled = runOffMainIfHeavy(
                         itemCount = localSource.size + remote.size + nextSp.size,
                         totalTracks = localSource.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
                     ) {
@@ -261,8 +276,10 @@ class PlaylistViewModel @Inject constructor(
                             isSpotifySyncEnabled = cur.isSpotifySyncEnabled,
                             mode = cur.sortMode,
                             recencyMap = cur.lastPlayedByKey,
+                            ytMappings = ytMappings,
                         )
                     }
+                    val deduped = reconciled.playlists
                     val updatedDetail = cur.detailPlaylist?.let { d ->
                         if (d.mode == LIKED_SONGS_MODE) {
                             withContext(kotlinx.coroutines.Dispatchers.Default) { enrichUnifiedLikedSongsIfNeeded(d) }
@@ -279,10 +296,11 @@ class PlaylistViewModel @Inject constructor(
                             updatedDetail ?: stateNow.detailPlaylist
                         }
                         stateNow.copy(
-                            spotifyPlaylists = enrichedSp,
+                            spotifyPlaylists = reconciled.spotifyPlaylists,
                             isSpotifyLoading = false,
                             playlists = protectedPlaylists,
-                            linkedServicesBySpotifyId = badges,
+                            linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
+                            savedServicesById = reconciled.savedServices,
                             detailPlaylist = protectedDetail,
                         )
                     }
@@ -344,7 +362,8 @@ class PlaylistViewModel @Inject constructor(
                 val current = _uiState.value
                 val readVersions = trackMoveVersions.toMap()
                 val localSource = rawLocalPlaylists.ifEmpty { current.playlists.filterNot { it.isYouTubeOnly } }
-                val (merged, badges, enrichedSp) = runOffMainIfHeavy(
+                val ytMappings = readYtMappings()
+                val reconciled = runOffMainIfHeavy(
                     itemCount = localSource.size + remote.size + current.spotifyPlaylists.size,
                     totalTracks = localSource.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
                 ) {
@@ -355,11 +374,12 @@ class PlaylistViewModel @Inject constructor(
                         isSpotifySyncEnabled = current.isSpotifySyncEnabled,
                         mode = current.sortMode,
                         recencyMap = current.lastPlayedByKey,
+                        ytMappings = ytMappings,
                     )
                 }
                 _uiState.update { stateNow ->
                     val currentById = stateNow.playlists.associateBy { it.id }
-                    val protectedPlaylists = merged.map { pl ->
+                    val protectedPlaylists = reconciled.playlists.map { pl ->
                         if (keepDraggedOrder(pl.id, readVersions)) currentById[pl.id] ?: pl else pl
                     }
                     val openDetail = stateNow.detailPlaylist
@@ -371,8 +391,9 @@ class PlaylistViewModel @Inject constructor(
                     }
                     stateNow.copy(
                         playlists = protectedPlaylists,
-                        spotifyPlaylists = if (enrichedSp.isNotEmpty()) enrichedSp else stateNow.spotifyPlaylists,
-                        linkedServicesBySpotifyId = badges,
+                        spotifyPlaylists = if (reconciled.spotifyPlaylists.isNotEmpty()) reconciled.spotifyPlaylists else stateNow.spotifyPlaylists,
+                        linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
+                        savedServicesById = reconciled.savedServices,
                         detailPlaylist = updatedDetail,
                     )
                 }
@@ -404,42 +425,50 @@ class PlaylistViewModel @Inject constructor(
     fun refreshLibrary() {
         // Coalesce repeated pulls: one bounded refresh at a time.
         if (_uiState.value.isRefreshing) return
+        val spotifyOn = _uiState.value.isSpotifySyncEnabled
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
                 com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel.invalidateCache()
                 spotifyPlaylistImporter.invalidateCache()
                 ytLikedSongsSync.requestSync()
-                val spotifyOn = _uiState.value.isSpotifySyncEnabled
-                // Run the two independent network syncs in parallel under hard
-                // timeouts. Previously they ran one after another with no cap,
-                // so a slow Spotify pagination or YT library fetch kept the
-                // pull-to-refresh spinner going for minutes ("loads infinitely,
-                // nothing happens") and blocked loading the fresh list behind it.
-                var spotifySyncSucceeded = false
+                // Run the two independent network refreshes in parallel under hard
+                // timeouts. Spotify playlists are refreshed directly (single-flight
+                // libraryV3 + Home fetch, then a bounded count-hydration pass) instead
+                // of going through the full liked-songs sync: re-paginating thousands
+                // of liked songs took longer than the refresh timeout, so the timeout
+                // cancelled the sync before it ever reached the playlists and the
+                // spinner just ran out the clock without updating anything.
                 coroutineScope {
                     val ytRefresh = async(Dispatchers.IO) {
                         withTimeoutOrNull(8_000L) {
                             runCatching { ytMusicLibraryManager.refresh() }
                         }
                     }
-                    val spotifySync = if (spotifyOn) async(Dispatchers.IO) {
-                        withTimeoutOrNull(12_000L) {
-                            runCatching { spotifyLikedSongsSync.syncNow(force = true) }
+                    val spotifyRefresh = if (spotifyOn) async(Dispatchers.IO) {
+                        withTimeoutOrNull(SPOTIFY_REFRESH_BUDGET_MS) {
+                            runCatching { spotifyLikedSongsSync.refreshPlaylists(force = true, hydrateCounts = true) }
                         }
                     } else null
                     ytRefresh.await()
-                    spotifySyncSucceeded = spotifySync?.await()?.isSuccess == true
+                    spotifyRefresh?.await()
                 }
-                // Always repaint from Room / live Playlists flow after the bounded syncs.
+                // Always repaint from Room / live flows after the bounded refreshes.
                 load()
-                if (spotifyOn && !spotifySyncSucceeded) {
-                    // Fallback when the full sync failed or timed out: refresh just
-                    // the visible Spotify playlists (itself bounded inside).
-                    loadSpotifyPlaylists(forceRefresh = true)
-                }
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
+        if (spotifyOn) {
+            // Liked Songs sync is heavier (head check, then a full pagination only when
+            // the count / newest like changed) — let it run in the background without
+            // holding the Library refresh indicator.
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    withTimeoutOrNull(LIKED_BACKGROUND_SYNC_BUDGET_MS) {
+                        spotifyLikedSongsSync.syncNow(force = false)
+                    }
+                }
             }
         }
     }
@@ -466,32 +495,36 @@ class PlaylistViewModel @Inject constructor(
     }
 
     fun loadSpotifyPlaylists(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+        val running = spotifyPlaylistsJob
+        if (running?.isActive == true && !forceRefresh) return
+        if (forceRefresh) running?.cancel()
+        spotifyPlaylistsJob = viewModelScope.launch {
             _uiState.update { it.copy(isSpotifyLoading = true) }
             try {
-                val (raw, likedCount) = coroutineScope {
-                    val playlistsDeferred = async {
-                        try {
-                            withTimeoutOrNull(10_000L) {
-                                spotifyPlaylistImporter.fetchUserPlaylists(forceRefresh = forceRefresh)
-                            }.orEmpty()
-                        } catch (e: Exception) {
-                            currentCoroutineContext().ensureActive()
-                            emptyList()
-                        }
-                    }
-                    val likedCountDeferred = async {
-                        try {
-                            withTimeoutOrNull(6_000L) {
-                                spotifyPlaylistImporter.fetchLikedSongsCount()
-                            } ?: spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
-                        } catch (e: Exception) {
-                            currentCoroutineContext().ensureActive()
-                            spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
-                        }
-                    }
-                    playlistsDeferred.await() to likedCountDeferred.await()
+                // Single-flight fetch + bounded count hydration live in
+                // SpotifyLikedSongsSync.refreshPlaylists. It returns the last good
+                // list when a fetch fails or times out, so a 429/timeout no longer
+                // wipes every Spotify card down to just "Liked Songs".
+                val raw = try {
+                    withTimeoutOrNull(SPOTIFY_PLAYLISTS_BUDGET_MS) {
+                        spotifyLikedSongsSync.refreshPlaylists(force = forceRefresh, hydrateCounts = true)
+                    } ?: spotifyLikedSongsSync.livePlaylists.value
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    spotifyLikedSongsSync.livePlaylists.value
                 }
+                val cur = _uiState.value
+                val previous = cur.spotifyPlaylists
+                val likedCount = spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
+                    ?: try {
+                        withTimeoutOrNull(4_000L) { spotifyPlaylistImporter.fetchLikedSongsCount() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    ?: previous.firstOrNull { it.id == "liked" }?.trackCount
                 val likedSummary = SpotifyUserPlaylist(
                     id = "liked",
                     name = "Liked Songs",
@@ -499,13 +532,18 @@ class PlaylistViewModel @Inject constructor(
                     artworkUrl = null,
                     trackCount = likedCount,
                 )
-                val fullList = listOf(likedSummary) + raw
-                val cur = _uiState.value
+                val fullList = if (raw.isEmpty() && previous.any { it.id != "liked" }) {
+                    // Keep the last known Spotify cards when this fetch came back empty.
+                    listOf(likedSummary) + previous.filter { it.id != "liked" }
+                } else {
+                    listOf(likedSummary) + raw
+                }
                 // Do not publish a Spotify/remote-only merge before Room has
                 // answered: the library flashed a partial list on cold start.
                 val canMergeWithLocal = localLibraryLoaded
                 val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
-                val (deduped, badges, enrichedSp) = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val ytMappings = readYtMappings()
+                val reconciled = withContext(kotlinx.coroutines.Dispatchers.Default) {
                     reconcileAllLibrarySources(
                         local = localSource,
                         remote = ytMusicLibraryManager.playlists.value,
@@ -513,18 +551,20 @@ class PlaylistViewModel @Inject constructor(
                         isSpotifySyncEnabled = cur.isSpotifySyncEnabled,
                         mode = cur.sortMode,
                         recencyMap = cur.lastPlayedByKey,
+                        ytMappings = ytMappings,
                     )
                 }
-                _uiState.update {
-                    it.copy(
-                        spotifyPlaylists = enrichedSp,
-                        playlists = if (canMergeWithLocal) deduped else it.playlists,
-                        linkedServicesBySpotifyId = badges,
+                _uiState.update { stateNow ->
+                    stateNow.copy(
+                        spotifyPlaylists = reconciled.spotifyPlaylists,
+                        playlists = if (canMergeWithLocal) reconciled.playlists else stateNow.playlists,
+                        linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
+                        savedServicesById = reconciled.savedServices,
                         isSpotifyLoading = false,
-                        toastMessage = if (raw.isEmpty() && likedCount == null) {
+                        toastMessage = if (raw.isEmpty() && likedCount == null && previous.none { pl -> pl.id != "liked" }) {
                             "Couldn't load Spotify playlists. Reconnect Spotify and try again."
                         } else {
-                            it.toastMessage
+                            stateNow.toastMessage
                         },
                     )
                 }
@@ -563,7 +603,8 @@ class PlaylistViewModel @Inject constructor(
             localLibraryLoaded = true
             val remote = runCatching { ytMusicLibraryManager.playlists.value }.getOrDefault(emptyList())
             val curState = _uiState.value
-            val (all, badges, enrichedSp) = runOffMainIfHeavy(
+            val ytMappings = readYtMappings()
+            val reconciled = runOffMainIfHeavy(
                 itemCount = local.size + remote.size + curState.spotifyPlaylists.size,
                 totalTracks = local.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
             ) {
@@ -574,8 +615,10 @@ class PlaylistViewModel @Inject constructor(
                     isSpotifySyncEnabled = curState.isSpotifySyncEnabled,
                     mode = curState.sortMode,
                     recencyMap = curState.lastPlayedByKey,
+                    ytMappings = ytMappings,
                 )
             }
+            val all = reconciled.playlists
             val newest = justGeneratedId ?: all.maxByOrNull { it.createdAtMillis }?.id
             _uiState.update { current ->
                 val currentById = current.playlists.associateBy { it.id }
@@ -592,8 +635,9 @@ class PlaylistViewModel @Inject constructor(
                 current.copy(
                     isLoading = false,
                     playlists = refreshed,
-                    spotifyPlaylists = if (enrichedSp.isNotEmpty()) enrichedSp else current.spotifyPlaylists,
-                    linkedServicesBySpotifyId = badges,
+                    spotifyPlaylists = if (reconciled.spotifyPlaylists.isNotEmpty()) reconciled.spotifyPlaylists else current.spotifyPlaylists,
+                    linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
+                    savedServicesById = reconciled.savedServices,
                     detailPlaylist = updatedDetail ?: current.detailPlaylist,
                     newestId = newest,
                     expandedIds = if (justGeneratedId != null) setOf(justGeneratedId) else current.expandedIds,
@@ -852,7 +896,8 @@ class PlaylistViewModel @Inject constructor(
             val readVersions = trackMoveVersions.toMap()
             val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
             val remote = ytMusicLibraryManager.playlists.value
-            val (deduped, badges, enrichedSp) = runOffMainIfHeavy(
+            val ytMappings = readYtMappings()
+            val reconciled = runOffMainIfHeavy(
                 itemCount = localSource.size + remote.size + cur.spotifyPlaylists.size,
                 totalTracks = localSource.sumOf { it.tracks.size } + spotifyLikedSongsSync.likedTracks.value.size,
             ) {
@@ -863,6 +908,7 @@ class PlaylistViewModel @Inject constructor(
                     isSpotifySyncEnabled = cur.isSpotifySyncEnabled,
                     mode = cur.sortMode,
                     recencyMap = cur.lastPlayedByKey,
+                    ytMappings = ytMappings,
                 )
             }
             val updatedDetail = cur.detailPlaylist?.let { d ->
@@ -872,7 +918,7 @@ class PlaylistViewModel @Inject constructor(
             }
             _uiState.update { stateNow ->
                 val currentById = stateNow.playlists.associateBy { it.id }
-                val protectedPlaylists = deduped.map { pl ->
+                val protectedPlaylists = reconciled.playlists.map { pl ->
                     if (keepDraggedOrder(pl.id, readVersions)) currentById[pl.id] ?: pl else pl
                 }
                 val protectedDetail = if (updatedDetail != null && keepDraggedOrder(updatedDetail.id, readVersions)) {
@@ -882,8 +928,9 @@ class PlaylistViewModel @Inject constructor(
                 }
                 stateNow.copy(
                     playlists = protectedPlaylists,
-                    spotifyPlaylists = if (enrichedSp.isNotEmpty()) enrichedSp else stateNow.spotifyPlaylists,
-                    linkedServicesBySpotifyId = badges,
+                    spotifyPlaylists = if (reconciled.spotifyPlaylists.isNotEmpty()) reconciled.spotifyPlaylists else stateNow.spotifyPlaylists,
+                    linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
+                    savedServicesById = reconciled.savedServices,
                     detailPlaylist = protectedDetail,
                 )
             }
@@ -892,14 +939,9 @@ class PlaylistViewModel @Inject constructor(
     }
 
     /**
-     * Unified three-way cross-service deduplicator across **Onyx Local Room + YouTube Music + Spotify**.
-     *
-     * Fixes:
-     * - YouTube Music mirrors created by Onyx (`pl.isYouTubeOnly`) ARE now deduplicated against
-     *   matching Spotify playlists (e.g. 111-track Spotify original vs 110-track YT Music mirror!)
-     * - Uses explicit [PlaylistSyncLinkStore] links, normalized titles (stripping `" 2"`, `" 3"`
-     *   duplicate suffixes), AND cached track-overlap matching so playlists with differing art/counts
-     *   collapse into ONE unified card showing all linked services and the accurate track count/date!
+     * Unified three-way cross-service merge across **Onyx Local Room + YouTube Music + Spotify**
+     * (see [mergeLibrarySources]). Links come from [PlaylistSyncLinkStore] and the YouTube
+     * mirror table in [YtMusicPreferences] so every card can state which services it lives on.
      */
     private fun reconcileAllLibrarySources(
         local: List<SavedPlaylist>,
@@ -908,114 +950,18 @@ class PlaylistViewModel @Inject constructor(
         isSpotifySyncEnabled: Boolean,
         mode: PlaylistSortMode,
         recencyMap: Map<String, Long>,
-    ): Triple<List<SavedPlaylist>, Map<String, List<String>>, List<SpotifyUserPlaylist>> {
-        val links = playlistSyncLinkStore.currentLinks()
-        val linkByLocalId = links.mapNotNull { l -> l.localPlaylistId?.let { it to l } }.toMap()
-        val linkByYtId = links.mapNotNull { l ->
-            l.ytPlaylistId?.let { com.lastwave.app.data.playlist.PlaylistSyncLinkStore.cleanYtId(it) to l }
-        }.toMap()
-        val linkBySpId = links.mapNotNull { l -> l.spotifyPlaylistId?.let { it to l } }.toMap()
-
-        // 1. Deduplicate YouTube remote playlists against local Room playlists (by remoteId, link, or normalized title)
-        val localNormTitles = local.mapNotNull { l ->
-            com.lastwave.app.data.playlist.PlaylistSyncLinkStore.normalizePlaylistTitle(l.title)
-                .takeIf { it.isNotBlank() }
-        }.toHashSet()
-        val localLinkedYtIds = local.mapNotNull { l ->
-            l.remotePlaylistId?.let(com.lastwave.app.data.playlist.PlaylistSyncLinkStore::cleanYtId)
-                ?: linkByLocalId[l.id]?.ytPlaylistId?.let(com.lastwave.app.data.playlist.PlaylistSyncLinkStore::cleanYtId)
-        }.toHashSet()
-
-        val dedupedRemote = remote.filterNot { r ->
-            val cleanRemoteId = r.remotePlaylistId?.let(com.lastwave.app.data.playlist.PlaylistSyncLinkStore::cleanYtId)
-            val normTitle = com.lastwave.app.data.playlist.PlaylistSyncLinkStore.normalizePlaylistTitle(r.title)
-            (cleanRemoteId != null && cleanRemoteId in localLinkedYtIds) ||
-                (normTitle.isNotBlank() && normTitle in localNormTitles) ||
-                local.any { l -> l.title.equals(r.title, ignoreCase = true) }
-        }
-        val combined = (local + dedupedRemote).distinctBy { it.id }
-
-        // 2. Deduplicate BOTH local AND YouTube-only copies against live Spotify playlists
-        val spNonLiked = if (isSpotifySyncEnabled) liveSpotify.filter { it.id != "liked" } else emptyList()
-        val liveSpById = spNonLiked.associateBy { it.id }
-        val liveSpByNormTitle = spNonLiked.mapNotNull { sp ->
-            val norm = com.lastwave.app.data.playlist.PlaylistSyncLinkStore.normalizePlaylistTitle(sp.name)
-            if (norm.isNotBlank()) norm to sp else null
-        }.toMap()
-
-        val linkedServices = HashMap<String, MutableList<String>>()
-        val earliestDateBySpId = HashMap<String, Long>()
-        val maxTrackCountBySpId = HashMap<String, Int>()
-        fun noteLinked(spId: String, serviceLabel: String, createdMs: Long?, count: Int?) {
-            val list = linkedServices.getOrPut(spId) { mutableListOf("Spotify") }
-            if (serviceLabel !in list) list += serviceLabel
-            if (createdMs != null && createdMs > 0L) {
-                val prev = earliestDateBySpId[spId]
-                if (prev == null || createdMs < prev) earliestDateBySpId[spId] = createdMs
-            }
-            if (count != null && count > 0) {
-                val prev = maxTrackCountBySpId[spId] ?: 0
-                if (count > prev) maxTrackCountBySpId[spId] = count
-            }
-        }
-
-        val filtered = combined.filterNot { pl ->
-            if (pl.mode == LIKED_SONGS_MODE ||
-                pl.mode == com.lastwave.app.data.playlist.LOCAL_SONGS_MODE ||
-                pl.mode == com.lastwave.app.data.playlist.DETECTED_SONGS_MODE
-            ) {
-                return@filterNot false
-            }
-            if (!isSpotifySyncEnabled || spNonLiked.isEmpty()) return@filterNot false
-
-            val cleanYtId = pl.remotePlaylistId?.let(com.lastwave.app.data.playlist.PlaylistSyncLinkStore::cleanYtId)
-            val explicitLink = if (pl.isYouTubeOnly) {
-                cleanYtId?.let { linkByYtId[it] }
-            } else {
-                linkByLocalId[pl.id]
-            }
-            val linkedSp = explicitLink?.spotifyPlaylistId?.let { liveSpById[it] }
-            val normTitle = com.lastwave.app.data.playlist.PlaylistSyncLinkStore.normalizePlaylistTitle(pl.title)
-            val titleMatchSp = linkedSp ?: (if (normTitle.isNotBlank()) liveSpByNormTitle[normTitle] else null)
-
-            if (titleMatchSp != null) {
-                val plCount = pl.remoteTrackCount ?: pl.tracks.size
-                val shouldCollapse = linkedSp != null ||
-                    pl.isYouTubeOnly ||
-                    pl.mode == "imported" ||
-                    pl.subtitle.contains("Spotify", ignoreCase = true) ||
-                    (titleMatchSp.trackCount ?: plCount) >= plCount - 2
-                if (shouldCollapse) {
-                    noteLinked(
-                        spId = titleMatchSp.id,
-                        serviceLabel = if (pl.isYouTubeOnly) "YT Music" else "Onyx",
-                        createdMs = pl.createdAtMillis.takeIf { it > 0L },
-                        count = plCount,
-                    )
-                    return@filterNot true
-                }
-            }
-            false
-        }.map(::enrichUnifiedLikedSongsIfNeeded)
-
-        // Enrich SpotifyUserPlaylist cards with linked dates & fallback counts so cards never show bare "Spotify"
-        val enrichedSpotify = liveSpotify.map { sp ->
-            if (sp.id == "liked") return@map sp
-            val link = linkBySpId[sp.id]
-            val bestDate = listOfNotNull(
-                sp.createdAtMillis?.takeIf { it > 0L },
-                link?.createdAtSpotifyMs?.takeIf { it > 0L },
-                earliestDateBySpId[sp.id],
-                link?.createdAtLocalMs?.takeIf { it > 0L },
-            ).minOrNull()
-            val bestCount = sp.trackCount ?: maxTrackCountBySpId[sp.id]
-            sp.copy(
-                trackCount = bestCount,
-                createdAtMillis = bestDate,
-            )
-        }
-
-        return Triple(sortPlaylists(filtered, mode, recencyMap), linkedServices, enrichedSpotify)
+        ytMappings: Map<Long, com.lastwave.app.data.ytmusic.YtPlaylistMapping> = emptyMap(),
+    ): com.lastwave.app.data.playlist.LibraryMergeResult {
+        return com.lastwave.app.data.playlist.mergeLibrarySources(
+            local = local,
+            remote = remote,
+            liveSpotify = liveSpotify,
+            isSpotifySyncEnabled = isSpotifySyncEnabled,
+            links = playlistSyncLinkStore.currentLinks(),
+            ytMappings = ytMappings,
+            enrichLiked = ::enrichUnifiedLikedSongsIfNeeded,
+            sort = { sortPlaylists(it, mode, recencyMap) },
+        )
     }
 
     fun regenerateLatest() {
@@ -1655,6 +1601,13 @@ class PlaylistViewModel @Inject constructor(
     }
 
     private companion object {
+        /** Hard cap for the Spotify playlist pass of Library refresh (parallel with YT's 8 s). */
+        const val SPOTIFY_REFRESH_BUDGET_MS = 15_000L
+        /** Hard cap for the full Spotify playlist load (fetch + bounded count hydration). */
+        const val SPOTIFY_PLAYLISTS_BUDGET_MS = 20_000L
+        /** Background Liked Songs sync after a manual refresh; never holds the spinner. */
+        const val LIKED_BACKGROUND_SYNC_BUDGET_MS = 45_000L
+
         @Volatile private var lastPublishedPlaylists: List<SavedPlaylist> = emptyList()
         @Volatile private var lastPublishedSpotifyPlaylists: List<SpotifyUserPlaylist> = emptyList()
     }
