@@ -68,6 +68,9 @@ private const val FOREGROUND_POLL_MS = 300_000L
 private const val RESUME_SYNC_COOLDOWN_MS = 60_000L
 private const val STALE_LIKES_FALLBACK_MS = 5L * 60_000L
 private const val PARTIAL_LIKES_BACKOFF_MS = 10L * 60_000L
+/** Hard caps so one slow Spotify pagination can never hold syncMutex forever. */
+private const val LIKED_FETCH_BUDGET_MS = 25_000L
+private const val PLAYLIST_FETCH_BUDGET_MS = 15_000L
 private val SPOTIFY_TRAILING_RELEASE_SUFFIX_REGEX =
     Regex("(?i)\\s*-\\s*(?:single|ep|remaster(?:ed)?(?:\\s*\\d{2,4})?)\\s*$")
 private val SPOTIFY_HARMLESS_PAREN_SUFFIX_REGEX =
@@ -301,12 +304,21 @@ class SpotifyLikedSongsSync @Inject constructor(
 
                 if (needsFullLikesFetch && !spotifyPlaylistImporter.isRateLimited()) {
                     runCatching {
-                        spotifyPlaylistImporter.fetchLikedSongsWithStatus(
-                            forceRefresh = true,
-                            cancelWhenBackgrounded = true,
-                        )
+                        // Bounded: a stalled Spotify pagination must never hold
+                        // syncMutex (and with it pull-to-refresh) for minutes.
+                        kotlinx.coroutines.withTimeoutOrNull(LIKED_FETCH_BUDGET_MS) {
+                            spotifyPlaylistImporter.fetchLikedSongsWithStatus(
+                                forceRefresh = true,
+                                cancelWhenBackgrounded = true,
+                            )
+                        }
                     }
                         .onSuccess { fetchResult ->
+                            if (fetchResult == null) {
+                                Log.w(TAG, "Spotify Liked Songs live sync timed out after ${LIKED_FETCH_BUDGET_MS}ms — keeping cached likes")
+                                lastFullLikesFetchAtMs = 0L
+                                return@onSuccess
+                            }
                             if (fetchResult.abortedByBackground) {
                                 // Leaving Onyx mid-pagination is not a partial/rate-limit
                                 // failure: keep the existing cache untouched and let the next
@@ -376,12 +388,18 @@ class SpotifyLikedSongsSync @Inject constructor(
                 // when available, or are hydrated lazily (persisted in-memory) from Library.
                 if (AppVisibility.isForeground && !spotifyPlaylistImporter.isRateLimited()) {
                     runCatching {
-                        spotifyPlaylistImporter.fetchUserPlaylists(
-                            forceRefresh = true,
-                            resolveMissingCounts = false,
-                        )
+                        kotlinx.coroutines.withTimeoutOrNull(PLAYLIST_FETCH_BUDGET_MS) {
+                            spotifyPlaylistImporter.fetchUserPlaylists(
+                                forceRefresh = true,
+                                resolveMissingCounts = false,
+                            )
+                        }
                     }
                         .onSuccess { playlists ->
+                            if (playlists == null) {
+                                Log.w(TAG, "Spotify playlists live sync timed out after ${PLAYLIST_FETCH_BUDGET_MS}ms — keeping cached playlists")
+                                return@onSuccess
+                            }
                             if (playlists.isNotEmpty() || _livePlaylists.value.isEmpty()) {
                                 val previousById = _livePlaylists.value.associateBy { it.id }
                                 for (pl in playlists) {

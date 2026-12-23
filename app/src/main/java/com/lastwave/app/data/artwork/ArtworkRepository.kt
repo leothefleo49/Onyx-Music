@@ -30,6 +30,8 @@ private const val CRASH_TAG = "ArtworkCrash"
 
 /** 30 days — same TTL as the original's _ART_DISK_TTL. */
 private const val DISK_CACHE_TTL_MILLIS = 30L * 24 * 60 * 60 * 1000
+/** How long a persisted "no provider has cover art" miss is trusted before retrying. */
+private const val NEGATIVE_CACHE_TTL_MILLIS = 3L * 24 * 60 * 60 * 1000
 private const val MAX_ARTWORK_DB_ENTRIES = 1_000
 private const val ARTWORK_DB_CLEANUP_INTERVAL = 100
 private const val MAX_ARTWORK_MEMORY_ENTRIES = 600
@@ -201,6 +203,16 @@ class ArtworkRepository @Inject constructor(
                     return
                 }
             }
+            // Persisted negative result ("none" / blank URL): no provider had a
+            // usable cover. Re-probing Apple + Deezer + YouTube Music + Last.fm
+            // for every visible tile on every cold start created a ~200-request
+            // burst (the 09:10 device log) — honour the miss for a few days.
+            if (cached != null && cached.url.isBlank() &&
+                System.currentTimeMillis() - cached.timestampMillis < NEGATIVE_CACHE_TTL_MILLIS
+            ) {
+                publish(key, "")
+                return
+            }
 
             // 3. Priority resolution: Apple Music (1200x1200bb) -> Tidal (1280x1280) -> Deezer (1000x1000) -> Spotify (640x640) -> YouTube Music -> Last.fm
             // Probe Apple first when healthy instead of launching all 4 providers in
@@ -263,7 +275,9 @@ class ArtworkRepository @Inject constructor(
             if (winner != null) {
                 save(key, winner.first, winner.second)
             } else {
-                publish(key, "")
+                // Persist the miss (provider "none", blank URL) so the next cold
+                // start honours it instead of re-running all providers.
+                save(key, "none", "")
             }
         } finally {
             inFlightMutex.withLock { inFlight.remove(key) }

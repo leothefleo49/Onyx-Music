@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Onyx Music — Last.fm sign-in</title>
+  <title>Onyx Music - Last.fm sign-in</title>
   <meta name="description" content="Onyx Music Last.fm sign-in redirect. Project home, downloads and features: https://leothefleo49.github.io/Onyx-Music/">
   <style>
     body { background:#0c0c0e; color:#fff; font-family:system-ui,sans-serif; display:flex; min-height:100vh; align-items:center; justify-content:center; margin:0; padding:24px; text-align:center; }
@@ -14,18 +14,17 @@
 </head>
 <body>
   <div class="card">
-    <h2>Returning to Onyx Music…</h2>
+    <h2>Returning to Onyx Music.</h2>
     <p>If the app does not open automatically, tap the link below.</p>
     <p><a id="fallback" href="onyxmusic://auth-callback">Open Onyx Music</a></p>
     <!--
-      This is one of Onyx Music's two GitHub Pages. This site (Onyx-Music-Callback) is ONLY
-      the Last.fm OAuth redirect: Last.fm has this URL registered as the callback, so it stays
-      at its original address. The project home / downloads / feature overview lives at
-      https://leothefleo49.github.io/Onyx-Music/ (the other GitHub Pages) and links back here.
+      Last.fm sign-in redirect for Onyx Music, served from the single project
+      GitHub Pages site (https://leothefleo49.github.io/Onyx-Music/). It forwards
+      the Last.fm ?token= into the app via onyxmusic://auth-callback.
     -->
     <p class="muted">
-      This page is only the Last.fm sign-in redirect for Onyx Music.<br>
-      Project home, downloads, features and the other GitHub Page:
+      This page only completes Last.fm sign-in for Onyx Music.<br>
+      Project home, downloads and features:
       <a href="https://leothefleo49.github.io/Onyx-Music/">leothefleo49.github.io/Onyx-Music</a>
     </p>
   </div>

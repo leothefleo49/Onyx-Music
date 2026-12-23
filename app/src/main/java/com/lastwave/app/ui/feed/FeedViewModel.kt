@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 @Immutable
@@ -207,6 +208,8 @@ class FeedViewModel @Inject constructor(
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
     private var feedJob: Job? = null
+    /** True while [feedJob] is an explicit pull-to-refresh load. */
+    private var activeFetchRefreshing: Boolean = false
     private var chipJob: Job? = null
     private var loadMoreJob: Job? = null
     private var requestGeneration: Long = 0L
@@ -281,6 +284,18 @@ class FeedViewModel @Inject constructor(
         loadDiscovery(forceRotate = true)
         loadTopGenres()
         externalPlaybackHandoffManager?.refreshSyncedApps(force = true)
+        // A refresh is already in flight: show the refresh indicator and let
+        // that job finish instead of cancelling it and re-firing the whole heavy
+        // feed batch. Repeated pull-to-refresh used to cancel each load in turn
+        // and pile up hundreds of queued requests (the 19:38 device log), so no
+        // refresh ever completed and the spinner looked infinite. A background
+        // cold-start load is still superseded by an explicit refresh.
+        if (feedJob?.isActive == true && activeFetchRefreshing) {
+            _uiState.update {
+                it.copy(isRefreshing = true, isRefreshIndicatorVisible = true, error = null)
+            }
+            return
+        }
         fetchFeed(refreshing = true)
     }
 
@@ -340,6 +355,7 @@ class FeedViewModel @Inject constructor(
         chipJob?.cancel()
         loadMoreJob?.cancel()
         requestGeneration++
+        activeFetchRefreshing = refreshing
         feedJob = viewModelScope.launch {
             val self = coroutineContext[Job]
             _uiState.update {
@@ -369,33 +385,59 @@ class FeedViewModel @Inject constructor(
             try {
                 val connection = ytAuth.awaitLoadedConnection()
                 val username = sessionPreferences.session.value.username.takeIf(String::isNotBlank)
-                val data = repository.loadFeed(username) { update ->
-                    ensureActive()
-                    if (ytAuth.connection.value == connection &&
-                        sessionPreferences.session.value.username.takeIf(String::isNotBlank) == username
-                    ) {
-                        _uiState.update { current ->
-                            // If this is a background cold-start sync (!refreshing) and the user is
-                            // already looking at cached Home content, do NOT swap out their visible
-                            // items mid-browse — stage the fresh data until they manually update.
-                            if (!refreshing && current.feedData.hasContent) {
-                                current.copy(
-                                    pendingFreshFeed = if (update.hasContent) update else current.pendingFreshFeed,
-                                    isLoading = false,
-                                    isRefreshIndicatorVisible = false,
-                                )
-                            } else {
-                                val (visible, pages) = retainFeedSections(current.feedData, current.pagedShelves, update)
-                                current.copy(
-                                    feedData = visible,
-                                    pagedShelves = pages,
-                                    defaultContinuationToken = current.continuationAfterUpdate(visible.homeContinuationToken ?: current.defaultContinuationToken),
-                                    isLoading = false,
-                                    isRefreshIndicatorVisible = false,
-                                )
+                val data = withTimeoutOrNull(FEED_FETCH_TIMEOUT_MS) {
+                    repository.loadFeed(username) { update ->
+                        ensureActive()
+                        if (ytAuth.connection.value == connection &&
+                            sessionPreferences.session.value.username.takeIf(String::isNotBlank) == username
+                        ) {
+                            _uiState.update { current ->
+                                // If this is a background cold-start sync (!refreshing) and the user is
+                                // already looking at cached Home content, do NOT swap out their visible
+                                // items mid-browse — stage the fresh data until they manually update.
+                                if (!refreshing && current.feedData.hasContent) {
+                                    current.copy(
+                                        pendingFreshFeed = if (update.hasContent) update else current.pendingFreshFeed,
+                                        isLoading = false,
+                                        isRefreshIndicatorVisible = false,
+                                    )
+                                } else {
+                                    val (visible, pages) = retainFeedSections(current.feedData, current.pagedShelves, update)
+                                    current.copy(
+                                        feedData = visible,
+                                        pagedShelves = pages,
+                                        defaultContinuationToken = current.continuationAfterUpdate(visible.homeContinuationToken ?: current.defaultContinuationToken),
+                                        isLoading = false,
+                                        isRefreshIndicatorVisible = false,
+                                    )
+                                }
                             }
                         }
                     }
+                }
+                if (data == null) {
+                    // Hard cap on one load: a slow/stuck upstream request used to
+                    // leave the pull-to-refresh spinner running indefinitely. Any
+                    // partial updates already arrived through onUpdate above.
+                    com.lastwave.app.diagnostics.FlightRecorder.recordOutcome(
+                        category = com.lastwave.app.diagnostics.FlightRecorder.CAT_APP_RESPONSE,
+                        action = "home.feed.load",
+                        expected = "home feed shelves",
+                        actual = "timed out after ${FEED_FETCH_TIMEOUT_MS}ms; keeping partial/cached content",
+                        detail = "refreshing=$refreshing",
+                        result = "timeout",
+                        durationMs = android.os.SystemClock.elapsedRealtime() - startedAt,
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isFeedUpdating = false,
+                            isRefreshing = false,
+                            isRefreshIndicatorVisible = false,
+                            error = "Feed refresh timed out. Showing the latest loaded items.",
+                        )
+                    }
+                    return@launch
                 }
                 ensureActive()
                 if (ytAuth.connection.value != connection ||
@@ -482,6 +524,7 @@ class FeedViewModel @Inject constructor(
                 // fully-loaded content. Only the job that still owns the state
                 // may clear it, so a newer feed job's flags are never reset.
                 if (feedJob === self) {
+                    activeFetchRefreshing = false
                     _uiState.update { it.copy(isFeedUpdating = false, isRefreshing = false, isRefreshIndicatorVisible = false) }
                 }
             }
@@ -932,5 +975,7 @@ class FeedViewModel @Inject constructor(
 
     private companion object {
         const val STALE_AFTER_MILLIS = 90_000L
+        /** Hard cap for a single Home load so the refresh spinner can never hang. */
+        const val FEED_FETCH_TIMEOUT_MS = 25_000L
     }
 }

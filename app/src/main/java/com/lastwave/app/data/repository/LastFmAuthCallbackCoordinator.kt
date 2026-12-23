@@ -8,11 +8,13 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Last.fm's account form rejects custom schemes, so the registered callback
- * is a real HTTPS page that immediately forwards `?token=` into the app.
+ * Last.fm's account form rejects custom schemes, so the callback is a real
+ * HTTPS page that immediately forwards `?token=` into the app. It is served
+ * from the single Onyx Music GitHub Pages site (docs/auth-callback.html);
+ * Last.fm's `cb` parameter accepts this path on the same registered domain.
  */
 const val LAST_FM_AUTH_CALLBACK_URI =
-    "https://leothefleo49.github.io/Onyx-Music-Callback/auth-callback.html"
+    "https://leothefleo49.github.io/Onyx-Music/auth-callback.html"
 
 /** Carries the browser redirect safely into the login ViewModel. */
 @Singleton

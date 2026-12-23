@@ -86,6 +86,7 @@ class FeedViewModelChipsAndPaginationTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
+        com.lastwave.app.util.AppVisibility.setForegroundForTest(true)
         coEvery { discoverRepository.observeRecommendationExclusions() } returns MutableStateFlow(emptyList<RecommendationExclusionEntity>())
         coEvery { ytAuth.connection } returns MutableStateFlow(YtConnection())
         coEvery { ytAuth.awaitLoadedConnection() } returns YtConnection()
@@ -97,6 +98,7 @@ class FeedViewModelChipsAndPaginationTest {
 
     @After
     fun tearDown() {
+        com.lastwave.app.util.AppVisibility.setForegroundForTest(false)
         Dispatchers.resetMain()
     }
 
@@ -649,6 +651,37 @@ class FeedViewModelChipsAndPaginationTest {
         assertThat(vm.uiState.value.isLoadingMore).isFalse()
         response.complete(HomePage(shelves = listOf(createShelf("Old chip page", "old")), chips = emptyList()))
         assertThat(vm.uiState.value.chipShelves).isEmpty()
+    }
+
+    @Test
+    fun repeatedRefreshWhileARefreshIsInFlight_reusesTheRunningLoad() {
+        val cached = FeedData(nativeShelves = listOf(createShelf("Cached", "cached")))
+        val initLoad = CompletableDeferred<FeedData>()
+        val refreshLoad = CompletableDeferred<FeedData>()
+        var calls = 0
+        coEvery { feedRepository.getCachedFeed(any(), any()) } returns cached
+        coEvery { feedRepository.loadFeed(any(), any()) } coAnswers {
+            calls++
+            if (calls == 1) initLoad.await() else refreshLoad.await()
+        }
+
+        val vm = createViewModel()
+        initLoad.complete(cached)
+        waitFor { !vm.uiState.value.isFeedUpdating && !vm.uiState.value.isLoading }
+
+        vm.refresh()
+        assertThat(vm.uiState.value.isRefreshing).isTrue()
+        // Two more pulls while the refresh is still running must NOT cancel it
+        // and re-fire the heavy feed batch (the old infinite-spinner storm).
+        vm.refresh()
+        vm.refresh()
+        assertThat(calls).isEqualTo(2)
+        coVerify(exactly = 2) { feedRepository.loadFeed(any(), any()) }
+
+        refreshLoad.complete(cached)
+        waitFor { !vm.uiState.value.isRefreshing }
+        assertThat(vm.uiState.value.isRefreshing).isFalse()
+        assertThat(vm.uiState.value.isRefreshIndicatorVisible).isFalse()
     }
 
 }

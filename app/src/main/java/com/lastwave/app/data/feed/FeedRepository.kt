@@ -344,7 +344,10 @@ class FeedRepository @Inject constructor(
             } else emptyList()
         }
 
-        val homePage = homePageDef.await()
+        // Every first-batch wait is bounded: a slow or stuck metadata request
+        // used to hold the whole refresh open indefinitely (the infinite
+        // pull-to-refresh spinner in the 19:38 device log).
+        val homePage = withTimeoutOrNull(9_000L) { homePageDef.await() } ?: HomePage()
         if (homePage.shelves.any { it.items.isNotEmpty() }) {
             onUpdate((previous ?: FeedData()).copy(
                 isYtConnected = isYtConnected,
@@ -356,24 +359,24 @@ class FeedRepository @Inject constructor(
             ))
         }
 
-        val releaseCandidates = newReleasesDef.await()
-        val charts = chartsDef.await()
-        val homePlaylists = homeMixesDef.await().filter {
+        val releaseCandidates = withTimeoutOrNull(9_000L) { newReleasesDef.await() }.orEmpty()
+        val charts = withTimeoutOrNull(9_000L) { chartsDef.await() }.orEmpty()
+        val homePlaylists = withTimeoutOrNull(9_000L) { homeMixesDef.await() }.orEmpty().filter {
             it.id.startsWith("PL") || it.id.startsWith("RD") || it.id.startsWith("OLAK") || it.id == "LM"
         }
-        val homeSongs = homeSongsDef.await()
+        val homeSongs = withTimeoutOrNull(9_000L) { homeSongsDef.await() }.orEmpty()
         val nativeShelves = homePage.shelves.ifEmpty {
             runCatching { innerTube.fetchHomeShelves() }.getOrDefault(emptyList())
         }
         val homeChips = homePage.chips
         val homeContinuationToken = homePage.continuationToken
-        val recentTracks = recentTracksDef.await()
-        val friends = friendsDef.await()
-        val tasteProfile = tasteProfileDef.await()
-        val ytTaste = ytTasteDef.await()
-        val likedSongsId = likedSongsIdDef.await()
+        val recentTracks = withTimeoutOrNull(4_000L) { recentTracksDef.await() }.orEmpty()
+        val friends = withTimeoutOrNull(4_000L) { friendsDef.await() }.orEmpty()
+        val tasteProfile = withTimeoutOrNull(5_000L) { tasteProfileDef.await() }
+        val ytTaste = withTimeoutOrNull(6_000L) { ytTasteDef.await() }
+        val likedSongsId = withTimeoutOrNull(2_000L) { likedSongsIdDef.await() }
 
-        val localLibrary = localLibraryDef.await()
+        val localLibrary = withTimeoutOrNull(2_500L) { localLibraryDef.await() }.orEmpty()
         val localQuickPicks = localLibrary.map {
             YouTubeMusicTrack(it.youtubeVideoIdOrNull().orEmpty(), it.name, it.artist, it.album, it.artworkUrl)
         }
@@ -758,7 +761,7 @@ class FeedRepository @Inject constructor(
         // opens that exact album and never a name-search guess.
         val albumArtworkRequests = Semaphore(2)
         val artistPageRequests = Semaphore(2)
-        val lastFmTopAlbums = lastFmTopAlbumsDef.await()
+        val lastFmTopAlbums = withTimeoutOrNull(4_000L) { lastFmTopAlbumsDef.await() }.orEmpty()
         fun isStrictAlbumMatch(
             candidateName: String,
             candidateArtist: String?,

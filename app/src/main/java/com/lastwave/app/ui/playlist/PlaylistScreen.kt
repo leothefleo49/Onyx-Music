@@ -182,6 +182,27 @@ private sealed interface LibraryCardItem {
     }
 }
 
+/**
+ * Sort timestamp for a library card in DATE_DESC: latest play time from any of
+ * [keys], falling back to the playlist's own created/added date. Shared by the
+ * Onyx/YT cards and the live Spotify cards so a newly added Spotify playlist
+ * ranks by its addedAt date at the top of the library instead of sinking to the
+ * bottom with a recency of 0.
+ */
+internal fun libraryRecencyMs(
+    recencyMap: Map<String, Long>,
+    createdAtMs: Long?,
+    vararg keys: String?,
+): Long {
+    var best = createdAtMs?.takeIf { it > 0L } ?: 0L
+    for (key in keys) {
+        if (key.isNullOrBlank()) continue
+        val played = recencyMap[key] ?: 0L
+        if (played > best) best = played
+    }
+    return best
+}
+
 private fun connectedShape(index: Int, count: Int): RoundedCornerShape {
     val outer = 24.dp
     val inner = 6.dp
@@ -518,18 +539,25 @@ fun PlaylistScreen(
                     } else {
                         com.lastwave.app.data.playlist.PlaylistRecencyStore.localKey(pl.id)
                     }
-                    val lastPlayed = maxOf(
-                        recency[key] ?: 0L,
-                        recency[com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(pl.title)] ?: 0L,
-                        pl.createdAtMillis,
+                    val lastPlayed = libraryRecencyMs(
+                        recencyMap = recency,
+                        createdAtMs = pl.createdAtMillis,
+                        key,
+                        com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(pl.title),
                     )
                     LibraryCardItem.Saved(pl, recencyMs = lastPlayed)
                 }
                 val spotifyItems = effectiveSpotify.map { pl ->
                     val key = com.lastwave.app.data.playlist.PlaylistRecencyStore.spotifyKey(pl.id)
-                    val lastPlayed = maxOf(
-                        recency[key] ?: 0L,
-                        recency[com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(pl.name)] ?: 0L,
+                    // Newly added Spotify playlists carry their library addedAt date.
+                    // Saved (Onyx / YT) items already use createdAt when never played;
+                    // without this a new Spotify playlist had recency 0 and sank below
+                    // every older local/YT list instead of appearing at the top.
+                    val lastPlayed = libraryRecencyMs(
+                        recencyMap = recency,
+                        createdAtMs = pl.createdAtMillis,
+                        key,
+                        com.lastwave.app.data.playlist.PlaylistRecencyStore.titleKey(pl.name),
                     )
                     LibraryCardItem.Spotify(pl, recencyMs = lastPlayed)
                 }

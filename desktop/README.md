@@ -4,19 +4,12 @@
 
 **The native Windows desktop companion to [Onyx Music](https://github.com/leothefleo49/Onyx-Music) — Tauri 2 + Svelte + Rust, with the Onyx Hub / Web PWA server bundled inside.**
 
-[**Download for Windows**](https://github.com/leothefleo49/Onyx-Music/releases/latest) · [Main repository](https://github.com/leothefleo49/Onyx-Music) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music-Callback/)
+[**Download for Windows**](https://github.com/leothefleo49/Onyx-Music/releases/latest) · [Main repository](https://github.com/leothefleo49/Onyx-Music) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music/auth-callback.html)
 
 </div>
 
-> [!IMPORTANT]
-> **This repository (`leothefleo49/Onyx-Music-Desktop`) is archived.** Onyx Music Desktop now lives in the single active monorepo **[`leothefleo49/Onyx-Music`](https://github.com/leothefleo49/Onyx-Music)** under [`desktop/`](https://github.com/leothefleo49/Onyx-Music/tree/main/desktop), is built alongside the Android app and Hub, and ships **every release** from [Onyx-Music Releases](https://github.com/leothefleo49/Onyx-Music/releases). This repo is kept read-only for history; the last standalone release here was `v1.6.27`.
-
-## Why are there two GitHub repositories (and two GitHub Pages)?
-
-- **`Onyx-Music`** — the one active repository: Android app, Desktop app, Hub + Web PWA, and all release assets (APKs, AAB, Windows setup/MSI/portable ZIP, Hub EXE, source ZIP, `latest.json`, checksums).
-- **`Onyx-Music-Desktop`** (this repo) — archived desktop-only history. Nothing new is published here; it points to the main repo so nobody downloads an outdated build by mistake.
-- **`Onyx-Hub`** — archived original home of the Hub/PWA server, kept as a v0.2.8 release mirror and linked to the main repo.
-- The **two GitHub Pages** are separate from the repos: <https://leothefleo49.github.io/Onyx-Music/> is the project landing page, and <https://leothefleo49.github.io/Onyx-Music-Callback/> is the tiny Last.fm OAuth redirect that has to stay at its original URL. They link to one another.
+> [!NOTE]
+> Onyx Music Desktop is developed in [`desktop/`](https://github.com/leothefleo49/Onyx-Music/tree/main/desktop) of the single **Onyx-Music** repository. Android, Desktop, Hub + Web PWA and all releases ship together from there; this folder is the full Windows desktop source.
 
 ## What Onyx Music Desktop includes
 

@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.6.42] - 2026-12-23
+
+### Library: new Spotify playlists appear in order at the top
+* Shared `libraryRecencyMs(recencyMap, createdAtMs, keys...)` in `PlaylistScreen.kt` gives Spotify cards the same date rule as Onyx/YT cards: latest play time, else the playlist's `createdAtMillis` (Spotify library `addedAt`). Previously Spotify items sorted only by play history, so a newly added but never-played Spotify playlist had recency 0 and sank below every dated Onyx/YT playlist — "my new Spotify stuff never shows up top".
+
+### Manual refresh no longer hangs / storms
+* `FeedViewModel.refresh()` coalesces: if a refresh is already in flight, it just shows the indicator and lets it finish instead of cancelling and re-firing the entire heavy feed batch (19:38 log: 226 YTM browse + 129 YTM search + 159 Spotify requests in 10 min, zero completed feed loads). A background cold-start load is still superseded by an explicit refresh.
+* `FeedViewModel.fetchFeed` has a 25 s hard timeout (`FEED_FETCH_TIMEOUT_MS`) with a clear "Feed refresh timed out. Showing the latest loaded items." error, and `FeedRepository.loadFeed` first-batch awaits are bounded (`withTimeoutOrNull` 2–9 s) so no stuck request can hold the spinner open.
+* `PlaylistViewModel.refreshLibrary()` is coalesced and runs YT Music refresh (`withTimeoutOrNull(8s)`) and Spotify sync (`withTimeoutOrNull(12s)`) in parallel, then repaints from Room/live flows; `loadSpotifyPlaylists` wraps its network calls in 10 s / 6 s timeouts and resets `isSpotifyLoading` in `finally`; `SpotifyLikedSongsSync.syncNow` caps the likes pagination at 25 s and playlist fetch at 15 s so one slow pagination cannot hold `syncMutex` or the pull-to-refresh spinner.
+* `TrafficPriorityInterceptor` (NetworkModule) now waits for its 4-slot metadata lane with `tryAcquire(150ms)` loops that check `chain.call().isCanceled()` and release immediately on cancel, so cancelled/abandoned requests from an old refresh no longer squat the FIFO lane and starve the next refresh, Library sync or artwork.
+* `ArtworkRepository` honours persisted negative results (`provider == "none"`, blank URL) for 3 days (`NEGATIVE_CACHE_TTL_MILLIS`) and persists new misses; stops the ~200-request artwork storm on every cold start (09:10 log: 199 YT searches + 106 iTunes/Deezer calls).
+
+### Samsung Vulkan crash mitigation (playback stopped + app restarted mid-song)
+* The 22 Dec bundle recorded a native crash at 10:10:38 while music was playing: `SIGSEGV` in RenderThread (`libhwui.so` → `GrVkPipelineState::setAndBindTextures` inside `FillRectOpImpl::onExecute` → `/vendor/lib64/hw/vulkan.samsung.so`). On Android 16+ (`SDK_INT >= 36`) Coil now uses software bitmaps (`allowHardware(false)` in `LastWaveApplication.newImageLoader()` and `StaticArtworkHero`), avoiding AHardwareBuffer texture binds on the buggy vendor Vulkan path.
+
+### One GitHub repository, one GitHub Page
+* `LAST_FM_AUTH_CALLBACK_URI` now points at `https://leothefleo49.github.io/Onyx-Music/auth-callback.html` (main repo Pages, `docs/auth-callback.html`); `docs/lastfm/` duplicate removed; `docs/index.html`, `README.md`, `docs/REPOS.md`, `desktop/README.md`, `hub/README.md` rewritten for a single repository (`leothefleo49/Onyx-Music`) and single GitHub Page. Archived/retired repos (`Onyx-Music-Callback`, `Onyx-Music-Desktop`, `Onyx-Hub`) are no longer referenced; the old callback Pages site is disabled.
+
+### Tests
+* `AppVisibility.setForegroundForTest()` test hook; `FeedViewModelChipsAndPaginationTest` fixed from 14/20 failing to 21/21 passing (incl. new `repeatedRefreshWhileARefreshIsInFlight_reusesTheRunningLoad`). New `V1642RegressionTest` (3 tests). Broader targeted run: 483 tests, only the pre-existing expected-third-party 429 detector test failing.
+
 ## [1.6.41] - 2026-12-22
 
 ### Queue protection: stop losing / ruining the queue

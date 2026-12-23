@@ -4,15 +4,12 @@
 
 **The self-hosted account, sync, diagnostics and Jam-discovery server for [Onyx Music](https://github.com/leothefleo49/Onyx-Music) — plus a complete cross-platform music PWA embedded in the same single Go binary.**
 
-[**Onyx-Music (main repo &amp; releases)**](https://github.com/leothefleo49/Onyx-Music) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music-Callback/) · [Download Hub](https://github.com/leothefleo49/Onyx-Hub/releases/tag/v0.2.8)
+[**Onyx-Music (main repo &amp; releases)**](https://github.com/leothefleo49/Onyx-Music) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music/auth-callback.html) · [Download Hub](https://github.com/leothefleo49/Onyx-Hub/releases/tag/v0.2.8)
 
 </div>
 
-> [!IMPORTANT]
-> **Why are there two Onyx repositories?** `Onyx-Hub` (this repository) is the **archived original home of the Hub/PWA server**, kept for reference and as a release mirror (`v0.2.8` carries the current `Onyx-Hub-0.2.8-windows-x64.exe`, source ZIP and an Android APK). The Hub/PWA source now lives in the single active monorepo **[`leothefleo49/Onyx-Music`](https://github.com/leothefleo49/Onyx-Music)** under [`hub/`](https://github.com/leothefleo49/Onyx-Music/tree/main/hub), and every new release — Android, Desktop, Hub and PWA — is published in [Onyx-Music Releases](https://github.com/leothefleo49/Onyx-Music/releases). The older `Onyx-Music-Desktop` repository is archived for the same reason.
-
 > [!NOTE]
-> **Why are there two GitHub Pages?** The [Onyx Music project page](https://leothefleo49.github.io/Onyx-Music/) is the landing page (features, downloads, Jam, platform table). The [Onyx Music Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music-Callback/) is a tiny OAuth redirect (`onyxmusic://auth-callback`) that stays at its original URL because Last.fm API apps have it registered. They link to each other and neither replaces the other.
+> Onyx Hub and the embedded Onyx Web PWA are developed in [`hub/`](https://github.com/leothefleo49/Onyx-Music/tree/main/hub) of the single **Onyx-Music** repository. Android, Desktop, Hub + PWA and all releases (including `Onyx-Hub-0.2.8-windows-x64.exe`) ship together from there.
 
 ---
 
@@ -68,10 +65,12 @@ The PWA lives in `web/app/` (`index.html`, `app.js`, `app.css`, `sw.js`, `manife
 
 ## Repository map
 
-- **Main development &amp; all releases:** [`leothefleo49/Onyx-Music`](https://github.com/leothefleo49/Onyx-Music) → [`hub/`](https://github.com/leothefleo49/Onyx-Music/tree/main/hub) · [Releases](https://github.com/leothefleo49/Onyx-Music/releases)
-- **This archived repo:** [`leothefleo49/Onyx-Hub`](https://github.com/leothefleo49/Onyx-Hub) · [v0.2.8 release mirror](https://github.com/leothefleo49/Onyx-Hub/releases/tag/v0.2.8)
-- **Archived desktop repo:** [`leothefleo49/Onyx-Music-Desktop`](https://github.com/leothefleo49/Onyx-Music-Desktop)
-- **Project page:** <https://leothefleo49.github.io/Onyx-Music/> · **Last.fm sign-in page:** <https://leothefleo49.github.io/Onyx-Music-Callback/>
+Everything is in the single [`leothefleo49/Onyx-Music`](https://github.com/leothefleo49/Onyx-Music) repository:
+
+- **Hub + Web PWA source:** [`hub/`](https://github.com/leothefleo49/Onyx-Music/tree/main/hub)
+- **Android app:** repository root · **Desktop app:** [`desktop/`](https://github.com/leothefleo49/Onyx-Music/tree/main/desktop) · **Docs & Pages:** [`docs/`](https://github.com/leothefleo49/Onyx-Music/tree/main/docs)
+- **Releases (Hub EXE, APKs, Desktop, source):** [Onyx-Music releases](https://github.com/leothefleo49/Onyx-Music/releases)
+- **Project page:** <https://leothefleo49.github.io/Onyx-Music/> · **Last.fm sign-in page:** <https://leothefleo49.github.io/Onyx-Music/auth-callback.html>
 
 ## License
 

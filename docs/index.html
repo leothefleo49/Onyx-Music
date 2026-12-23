@@ -150,7 +150,7 @@
         <a href="#features">Features</a>
         <a href="#platforms">Platforms</a>
         <a href="#jam">Jam</a>
-        <a href="#pages">Two GitHub Pages</a>
+        <a href="#source">One repo</a>
         <a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener">Download</a>
       </nav>
@@ -170,7 +170,7 @@
           <div class="cta">
             <a class="btn primary" href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener">Download the latest release</a>
             <a class="btn" href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener">Browse the source</a>
-            <a class="btn" href="#pages">Why are there two GitHub Pages?</a>
+            <a class="btn" href="#source">One repo, one GitHub Page</a>
           </div>
         </div>
         <aside class="glass" aria-label="Now playing preview">
@@ -292,51 +292,19 @@
         <p class="note" style="margin-top:14px;">Nearby discovery uses the local network (UDP probe / broadcast). For friends outside your Wi-Fi, use a room code or reach your Hub over Tailscale / Funnel.</p>
       </section>
 
-      <section id="pages">
-        <p class="kicker">Two GitHub Pages — and why</p>
-        <h2>They have different jobs. Here's how they link up.</h2>
-        <p class="sub">
-          Onyx Music has <strong>two</strong> GitHub Pages sites on purpose. One is this project landing page; the other is a tiny
-          sign-in redirect that must never move because it is registered as the OAuth callback URL with Last.fm. Each page links to the other.
-        </p>
-        <div class="pages">
-          <a class="card page-card" href="https://leothefleo49.github.io/Onyx-Music/" target="_blank" rel="noopener">
-            <span class="tag host">Project landing page</span>
-            <h3 style="margin:0 0 6px;">Onyx-Music <span style="color:var(--muted);font-weight:500;">(this page)</span></h3>
-            <div class="url">https://leothefleo49.github.io/Onyx-Music/</div>
-            <p style="margin-top:10px;">Human-friendly overview: features, every download shape, Jam, platforms and links to the source, releases and the callback page. Served from <code>/docs</code> in the <strong>Onyx-Music</strong> repository.</p>
-          </a>
-          <a class="card page-card" href="https://leothefleo49.github.io/Onyx-Music-Callback/" target="_blank" rel="noopener">
-            <span class="tag live">Last.fm OAuth redirect</span>
-            <h3 style="margin:0 0 6px;">Onyx-Music-Callback</h3>
-            <div class="url">https://leothefleo49.github.io/Onyx-Music-Callback/</div>
-            <p style="margin-top:10px;">A single-purpose page: Last.fm sends the user here after approving sign-in, and it forwards <code>?token=…</code> to <code>onyxmusic://auth-callback</code> to open the app. It stays on its original URL because Last.fm API applications have that callback URL saved. It links back to this page if the app isn't installed.</p>
-          </a>
-        </div>
-        <p class="note" style="margin-top:14px;">
-          <strong>Why two?</strong> The project page can be redesigned any time without breaking Last.fm sign-in, and the callback stays tiny, stable and archived with its original URL.
-          Everything else lives in the single <a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener" style="color:var(--accent)">Onyx-Music</a> repository —
-          the older <code>Onyx-Music-Desktop</code> and <code>Onyx-Hub</code> repositories are archived reference mirrors that point here.
-        </p>
-      </section>
-
       <section id="source">
-        <p class="kicker">Open source</p>
-        <h2>One repository, one release train.</h2>
-        <div class="grid three">
+        <p class="kicker">Open source — one repo, one page</p>
+        <h2>Everything ships from one repository and one GitHub Page.</h2>
+        <div class="grid">
           <article class="card">
             <h3><a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;">leothefleo49/Onyx-Music</a></h3>
-            <p>The single active monorepo: Android app (Kotlin, Compose, Media3, C++/Oboe), <code>desktop/</code> (Tauri + Svelte + Rust), <code>hub/</code> (Go + embedded Onyx Web PWA), <code>docs/</code> (this page), and all GitHub Releases.</p>
-          </article>
-          <article class="card">
-            <h3><a href="https://github.com/leothefleo49/Onyx-Hub" target="_blank" rel="noopener" style="text-decoration:none;">leothefleo49/Onyx-Hub</a></h3>
-            <p>Archived reference repo for the Hub/PWA server (v0.2.8). Its release mirrors the current Hub EXE and an APK. New code and releases ship from Onyx-Music; its README explains the split and links here.</p>
-          </article>
-          <article class="card">
-            <h3><a href="https://github.com/leothefleo49/Onyx-Music-Callback" target="_blank" rel="noopener" style="text-decoration:none;">leothefleo49/Onyx-Music-Callback</a></h3>
-            <p>Archived single-file GitHub Pages site that powers the Last.fm sign-in redirect. Kept at its original URL for existing Last.fm API registrations and linked from this page.</p>
+            <p>The single monorepo: Android app (Kotlin, Compose, Media3, C++/Oboe), <code>desktop/</code> (Tauri + Svelte + Rust), <code>hub/</code> (Go + embedded Onyx Web PWA), <code>docs/</code> (this page and the Last.fm sign-in redirect at <code>/auth-callback.html</code>), and every GitHub Release (APKs, AAB, Desktop installers, Hub EXE, source).</p>
           </article>
         </div>
+        <p class="note" style="margin-top:14px;">
+          <strong>One GitHub Page:</strong> <a href="https://leothefleo49.github.io/Onyx-Music/" target="_blank" rel="noopener" style="color:var(--accent)">leothefleo49.github.io/Onyx-Music</a> hosts both this overview and the Last.fm sign-in redirect
+          (<code>/auth-callback.html</code>), which forwards <code>?token=</code> to <code>onyxmusic://auth-callback</code>. The old separate <code>Onyx-Music-Callback</code> page and the archived <code>Onyx-Music-Desktop</code> / <code>Onyx-Hub</code> repositories have been retired so there is a single place to look for code, downloads and docs.
+        </p>
         <p class="sub" style="margin-top:16px;">
           Licensed under GPL-3.0. Derived from <a href="https://github.com/Clash-Projects/LastWave-Native" target="_blank" rel="noopener" style="color:var(--accent)">Clash-Projects/LastWave-Native</a>,
           with upstream attribution preserved in <code>LICENSE</code> and <code>NOTICE</code>.
@@ -348,8 +316,7 @@
       <div>
         <a href="https://github.com/leothefleo49/Onyx-Music" target="_blank" rel="noopener">Onyx-Music</a>
         <a href="https://github.com/leothefleo49/Onyx-Music/releases/latest" target="_blank" rel="noopener">Releases</a>
-        <a href="https://github.com/leothefleo49/Onyx-Hub" target="_blank" rel="noopener">Onyx-Hub</a>
-        <a href="https://leothefleo49.github.io/Onyx-Music-Callback/" target="_blank" rel="noopener">Last.fm callback page</a>
+        <a href="auth-callback.html">Last.fm sign-in page</a>
       </div>
       <div>Onyx Music · GPL-3.0 · Not affiliated with YouTube, Google, Spotify, Apple or Last.fm.</div>
     </footer>

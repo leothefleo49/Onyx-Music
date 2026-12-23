@@ -6,39 +6,27 @@
 
 **An audiophile music player for Android, Windows, and the Web — with your own sync Hub, multi-source high-quality streaming &amp; downloads, clean-version detection, per-song / per-playlist overrides, one-click _Like all songs_, trustworthy shuffle, and Jam for friends nearby or by room code.**
 
-[**Download the latest release**](https://github.com/leothefleo49/Onyx-Music/releases/latest) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music-Callback/) · [Report a bug](https://github.com/leothefleo49/Onyx-Music/issues)
+[**Download the latest release**](https://github.com/leothefleo49/Onyx-Music/releases/latest) · [Project page](https://leothefleo49.github.io/Onyx-Music/) · [Last.fm sign-in page](https://leothefleo49.github.io/Onyx-Music/auth-callback.html) · [Report a bug](https://github.com/leothefleo49/Onyx-Music/issues)
 
 </div>
 
 ---
 
-## Two GitHub Pages — what they are and why there are two
+## One GitHub repository, one GitHub Page
 
-Onyx Music deliberately has **two** GitHub Pages sites. They have different jobs and link to each other:
+Everything about Onyx Music — the Android app, Desktop, Hub/PWA server, docs and releases — lives in **one repository**: [`leothefleo49/Onyx-Music`](https://github.com/leothefleo49/Onyx-Music). It also powers the **one GitHub Page**:
 
-| Page | URL | What it is |
-| --- | --- | --- |
-| **Onyx Music — project home** | <https://leothefleo49.github.io/Onyx-Music/> | This project's landing page (served from [`docs/index.html`](docs/index.html)): features, every download shape, Jam, platforms, and links to the callback page. Safe to redesign at any time. |
-| **Onyx Music — Last.fm sign-in** | <https://leothefleo49.github.io/Onyx-Music-Callback/> | A single-purpose OAuth redirect page. Last.fm sends users here after approving sign-in; it forwards `?token=…` to `onyxmusic://auth-callback` to reopen the app. It stays on its original URL because Last.fm API apps have that callback URL registered, and it links back to the project page if the app is not installed. |
-
-The project page links to the callback page (and explains the split); the callback page links back to the project page. Everything else ships from this one repository.
-
-## One repository, one release train
-
-`leothefleo49/Onyx-Music` is the single active repository. Every `vX.Y.Z` [GitHub Release](https://github.com/leothefleo49/Onyx-Music/releases) carries **all** platforms:
+- **Project home:** <https://leothefleo49.github.io/Onyx-Music/> — landing page (served from [`docs/index.html`](docs/index.html)): features, every download shape, Jam and platforms.
+- **Last.fm sign-in redirect:** <https://leothefleo49.github.io/Onyx-Music/auth-callback.html> — Last.fm returns here after approval; it forwards `?token=` to `onyxmusic://auth-callback` to reopen the app.
 
 | Folder | What it contains |
 | --- | --- |
 | `/` (repo root) | **Android app** — Kotlin, Jetpack Compose, Media3/ExoPlayer, C++20/Oboe native audio DSP, release tooling and docs. |
 | [`desktop/`](desktop/) | **Onyx Music Desktop** — Tauri 2 + Svelte + Rust (Windows x64 installer, MSI, portable ZIP), bundles Onyx Hub. |
 | [`hub/`](hub/) | **Onyx Hub + Onyx Web PWA** — one Go binary: local account/sync server, diagnostics vault and the embedded cross-platform PWA served at `/app/`. |
-| [`docs/`](docs/) | Project landing page ([`index.html`](docs/index.html)), legacy Last.fm redirect, badge assets. |
+| [`docs/`](docs/) | Project landing page ([`index.html`](docs/index.html)), Last.fm redirect (`auth-callback.html`), badge assets. |
 
-Archived reference repositories (read-only, clearly labelled, linking here):
-
-- [`Onyx-Music-Desktop`](https://github.com/leothefleo49/Onyx-Music-Desktop) — desktop source now lives in [`desktop/`](desktop/) and ships from this repo's releases.
-- [`Onyx-Hub`](https://github.com/leothefleo49/Onyx-Hub) — Hub/PWA source now lives in [`hub/`](hub/); its `v0.2.8` release mirrors the current Hub EXE and an Android APK.
-- [`Onyx-Music-Callback`](https://github.com/leothefleo49/Onyx-Music-Callback) — powers the Last.fm redirect page above; kept at its original GitHub Pages URL.
+The earlier `Onyx-Music-Desktop`, `Onyx-Hub` and `Onyx-Music-Callback` repositories have been retired; every release (`vX.Y.Z`) carries all platforms with a `SHA256SUMS-<version>.txt` file.
 
 ## Download
 

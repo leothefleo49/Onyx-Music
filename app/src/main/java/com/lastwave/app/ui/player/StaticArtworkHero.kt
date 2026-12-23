@@ -58,7 +58,9 @@ fun StaticArtworkHero(
         ImageRequest.Builder(context)
             .data(displayUrl)
             .crossfade(350)
-            .allowHardware(true)
+            // Software bitmaps on Android 16+ avoid the Samsung Vulkan HWUI
+            // crash when an AHardwareBuffer bitmap is bound in an offscreen layer.
+            .allowHardware(android.os.Build.VERSION.SDK_INT < 36)
             .build()
     }
 

@@ -50,6 +50,19 @@ object AppVisibility {
     val resumedActivity: Activity?
         get() = resumedActivityRef.get()?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
+    /**
+     * JVM unit tests have no Android lifecycle callbacks; simulate a resumed
+     * foreground activity (or clear it) so foreground-gated loads can run.
+     */
+    @androidx.annotation.VisibleForTesting
+    fun setForegroundForTest(foreground: Boolean) {
+        startedActivities.set(if (foreground) 1 else 0)
+        resumedActivities.set(if (foreground) 1 else 0)
+        _foregroundFlow.value = foreground
+        _visibilityFlow.value = foreground
+        if (!foreground) resumedActivityRef.set(null)
+    }
+
     fun install(application: Application) {
         if (!installed.compareAndSet(false, true)) return
         application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {

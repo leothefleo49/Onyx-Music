@@ -309,7 +309,13 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                 }
             }
             .respectCacheHeaders(false)
-            .allowHardware(true)
+            // Android 16+ (Samsung One UI 8.5/Android 17) renders HWUI through the
+            // vendor Skia Vulkan driver, where binding AHardwareBuffer-backed
+            // bitmaps occasionally SIGSEGVs in libhwui RenderThread
+            // (GrVkPipelineState::setAndBindTextures — crash report 2026-12-22
+            // 10:10:38 while album art was drawn). Software bitmaps use ordinary
+            // textures everywhere; keep hardware bitmaps only where HWUI is stable.
+            .allowHardware(android.os.Build.VERSION.SDK_INT < 36)
             .crossfade(150)
             .build()
         cacheTrackingImageLoader = imageLoader

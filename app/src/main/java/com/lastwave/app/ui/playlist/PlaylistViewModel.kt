@@ -19,8 +19,10 @@ import com.lastwave.app.util.FileExportHelper
 import com.lastwave.app.util.PlaylistExportFormat
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -400,18 +402,42 @@ class PlaylistViewModel @Inject constructor(
      *  the Playlist tab regains visibility (e.g. right after Generate
      *  saves a new playlist) — see PlaylistScreen's LaunchedEffect. */
     fun refreshLibrary() {
+        // Coalesce repeated pulls: one bounded refresh at a time.
+        if (_uiState.value.isRefreshing) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
                 com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel.invalidateCache()
                 spotifyPlaylistImporter.invalidateCache()
                 ytLikedSongsSync.requestSync()
-                runCatching { ytMusicLibraryManager.refresh() }
-                if (_uiState.value.isSpotifySyncEnabled) {
-                    runCatching { spotifyLikedSongsSync.syncNow(force = true) }
+                val spotifyOn = _uiState.value.isSpotifySyncEnabled
+                // Run the two independent network syncs in parallel under hard
+                // timeouts. Previously they ran one after another with no cap,
+                // so a slow Spotify pagination or YT library fetch kept the
+                // pull-to-refresh spinner going for minutes ("loads infinitely,
+                // nothing happens") and blocked loading the fresh list behind it.
+                var spotifySyncSucceeded = false
+                coroutineScope {
+                    val ytRefresh = async(Dispatchers.IO) {
+                        withTimeoutOrNull(8_000L) {
+                            runCatching { ytMusicLibraryManager.refresh() }
+                        }
+                    }
+                    val spotifySync = if (spotifyOn) async(Dispatchers.IO) {
+                        withTimeoutOrNull(12_000L) {
+                            runCatching { spotifyLikedSongsSync.syncNow(force = true) }
+                        }
+                    } else null
+                    ytRefresh.await()
+                    spotifySyncSucceeded = spotifySync?.await()?.isSuccess == true
+                }
+                // Always repaint from Room / live Playlists flow after the bounded syncs.
+                load()
+                if (spotifyOn && !spotifySyncSucceeded) {
+                    // Fallback when the full sync failed or timed out: refresh just
+                    // the visible Spotify playlists (itself bounded inside).
                     loadSpotifyPlaylists(forceRefresh = true)
                 }
-                load()
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
             }
@@ -442,61 +468,72 @@ class PlaylistViewModel @Inject constructor(
     fun loadSpotifyPlaylists(forceRefresh: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(isSpotifyLoading = true) }
-            val (raw, likedCount) = coroutineScope {
-                val playlistsDeferred = async {
-                    try {
-                        spotifyPlaylistImporter.fetchUserPlaylists(forceRefresh = forceRefresh)
-                    } catch (e: Exception) {
-                        currentCoroutineContext().ensureActive()
-                        emptyList()
+            try {
+                val (raw, likedCount) = coroutineScope {
+                    val playlistsDeferred = async {
+                        try {
+                            withTimeoutOrNull(10_000L) {
+                                spotifyPlaylistImporter.fetchUserPlaylists(forceRefresh = forceRefresh)
+                            }.orEmpty()
+                        } catch (e: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            emptyList()
+                        }
                     }
-                }
-                val likedCountDeferred = async {
-                    try {
-                        spotifyPlaylistImporter.fetchLikedSongsCount()
-                            ?: spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
-                    } catch (e: Exception) {
-                        currentCoroutineContext().ensureActive()
-                        spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
+                    val likedCountDeferred = async {
+                        try {
+                            withTimeoutOrNull(6_000L) {
+                                spotifyPlaylistImporter.fetchLikedSongsCount()
+                            } ?: spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
+                        } catch (e: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            spotifyLikedSongsSync.likedCount.value.takeIf { it > 0 }
+                        }
                     }
+                    playlistsDeferred.await() to likedCountDeferred.await()
                 }
-                playlistsDeferred.await() to likedCountDeferred.await()
-            }
-            val likedSummary = SpotifyUserPlaylist(
-                id = "liked",
-                name = "Liked Songs",
-                description = "Your Spotify likes",
-                artworkUrl = null,
-                trackCount = likedCount,
-            )
-            val fullList = listOf(likedSummary) + raw
-            val cur = _uiState.value
-            // Do not publish a Spotify/remote-only merge before Room has
-            // answered: the library flashed a partial list on cold start.
-            val canMergeWithLocal = localLibraryLoaded
-            val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
-            val (deduped, badges, enrichedSp) = withContext(kotlinx.coroutines.Dispatchers.Default) {
-                reconcileAllLibrarySources(
-                    local = localSource,
-                    remote = ytMusicLibraryManager.playlists.value,
-                    liveSpotify = fullList,
-                    isSpotifySyncEnabled = cur.isSpotifySyncEnabled,
-                    mode = cur.sortMode,
-                    recencyMap = cur.lastPlayedByKey,
+                val likedSummary = SpotifyUserPlaylist(
+                    id = "liked",
+                    name = "Liked Songs",
+                    description = "Your Spotify likes",
+                    artworkUrl = null,
+                    trackCount = likedCount,
                 )
-            }
-            _uiState.update {
-                it.copy(
-                    spotifyPlaylists = enrichedSp,
-                    playlists = if (canMergeWithLocal) deduped else it.playlists,
-                    linkedServicesBySpotifyId = badges,
-                    isSpotifyLoading = false,
-                    toastMessage = if (raw.isEmpty() && likedCount == null) {
-                        "Couldn't load Spotify playlists. Reconnect Spotify and try again."
-                    } else {
-                        it.toastMessage
-                    },
-                )
+                val fullList = listOf(likedSummary) + raw
+                val cur = _uiState.value
+                // Do not publish a Spotify/remote-only merge before Room has
+                // answered: the library flashed a partial list on cold start.
+                val canMergeWithLocal = localLibraryLoaded
+                val localSource = rawLocalPlaylists.ifEmpty { cur.playlists.filterNot { it.isYouTubeOnly } }
+                val (deduped, badges, enrichedSp) = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    reconcileAllLibrarySources(
+                        local = localSource,
+                        remote = ytMusicLibraryManager.playlists.value,
+                        liveSpotify = fullList,
+                        isSpotifySyncEnabled = cur.isSpotifySyncEnabled,
+                        mode = cur.sortMode,
+                        recencyMap = cur.lastPlayedByKey,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        spotifyPlaylists = enrichedSp,
+                        playlists = if (canMergeWithLocal) deduped else it.playlists,
+                        linkedServicesBySpotifyId = badges,
+                        isSpotifyLoading = false,
+                        toastMessage = if (raw.isEmpty() && likedCount == null) {
+                            "Couldn't load Spotify playlists. Reconnect Spotify and try again."
+                        } else {
+                            it.toastMessage
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("PlaylistViewModel", "Spotify playlists load failed", e)
+            } finally {
+                _uiState.update { it.copy(isSpotifyLoading = false) }
             }
         }
     }

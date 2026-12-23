@@ -167,8 +167,30 @@ object NetworkModule {
                 // background. Pause that work; stream/player calls stay allowed.
                 throw java.io.IOException("Onyx metadata paused while app is in background")
             }
-            if (isMetadata) metadataSlots.acquire()
+            var slotHeld = false
             try {
+                if (isMetadata) {
+                    // Wait for a metadata slot, but give up the instant OkHttp cancels
+                    // the call (title switch, cancelled Home refresh, abandoned
+                    // artwork lookup). Plain Semaphore.acquire() kept cancelled calls
+                    // parked in this 4-slot FIFO lane, so a cancelled refresh's dead
+                    // requests starved the next refresh / Library sync / artwork and
+                    // they looked like an infinite spinner.
+                    while (true) {
+                        if (chain.call().isCanceled()) throw java.io.IOException("Canceled")
+                        val got = try {
+                            metadataSlots.tryAcquire(150L, TimeUnit.MILLISECONDS)
+                        } catch (interrupted: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw java.io.IOException("Canceled", interrupted)
+                        }
+                        if (got) {
+                            slotHeld = true
+                            break
+                        }
+                    }
+                    if (chain.call().isCanceled()) throw java.io.IOException("Canceled")
+                }
                 // A burst created while Home was briefly visible used to drain its whole
                 // queued backlog after the app went to the background. Re-check after the
                 // slot wait so abandoned metadata work stops immediately.
@@ -214,7 +236,7 @@ object NetworkModule {
                     throw error
                 }
             } finally {
-                if (isMetadata) metadataSlots.release()
+                if (slotHeld) metadataSlots.release()
             }
         }
 
