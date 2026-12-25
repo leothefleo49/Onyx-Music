@@ -69,7 +69,7 @@ class LastWaveLyricsApi @Inject constructor(
     ): Pair<String?, LyricsResult.Success>? = withContext(Dispatchers.IO) {
         if (title.isBlank() || token.isBlank() || baseUrl.isBlank()) return@withContext null
 
-        val song = iTunesSearchClient.searchBestMatch(title, artist, durationSeconds)
+        val song = iTunesSearchClient.searchBestMatch(title, artist, durationSeconds, nowPlaying = true)
             ?: return@withContext null
 
         val result = fetchLyricsForId(

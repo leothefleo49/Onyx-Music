@@ -503,11 +503,54 @@ class PlaylistRepository @Inject constructor(
     private suspend fun readAllOrNull(failureLog: String): List<SavedPlaylistEntity>? =
         orNull(failureLog) { dao.getAll() }
 
+    private val localUrlRepairDone = AtomicBoolean(false)
+
+    /**
+     * One-time self-heal for playlist rows whose track URLs were saved as percent-encoded
+     * local paths by older builds (`Uri.fromFile().path` -> `/Music/Onyx%20Music/...`).
+     * Decoding them lets the downloaded file be found on disk again; without it every
+     * such track failed with ERROR_CODE_IO_FILE_NOT_FOUND and was skipped during playback.
+     */
+    private suspend fun repairEncodedLocalTrackUrlsOnce(entities: List<SavedPlaylistEntity>): List<SavedPlaylistEntity> {
+        if (!localUrlRepairDone.compareAndSet(false, true)) return entities
+        var changedAny = false
+        var updated: MutableList<SavedPlaylistEntity>? = null
+        for ((index, entity) in entities.withIndex()) {
+            if (!entity.tracksJson.contains("\"/") || !entity.tracksJson.contains("%")) continue
+            val stored = runCatching { json.decodeFromString<List<StoredTrack>>(entity.tracksJson) }.getOrNull() ?: continue
+            var changed = false
+            val repaired = stored.map { track ->
+                val rawUrl = track.url.orEmpty()
+                if (rawUrl.startsWith("/") && '%' in rawUrl) {
+                    val fixedUrl = com.lastwave.app.data.generate.LocalAudioFormats.repairStoredLocalUrl(rawUrl)
+                    if (fixedUrl != rawUrl) {
+                        changed = true
+                        return@map track.copy(url = fixedUrl)
+                    }
+                }
+                track
+            }
+            if (!changed) continue
+            val fixedEntity = entity.copy(tracksJson = json.encodeToString(repaired))
+            val ok = runCatching { dao.upsert(fixedEntity) }.isSuccess
+            if (ok) {
+                synchronized(decodedTracksCacheLock) { decodedTracksCache.remove(entity.id) }
+                if (updated == null) updated = entities.toMutableList()
+                updated!![index] = fixedEntity
+                changedAny = true
+                Log.i(TAG, "Repaired percent-encoded local track paths in playlist ${entity.id}")
+            }
+        }
+        if (changedAny) _changes.tryEmit(Unit)
+        return updated ?: entities
+    }
+
     // Room resumes on the caller's dispatcher, which for screens is Main: decoding
     // every playlist's track JSON there dropped frames on large libraries.
     private suspend fun List<SavedPlaylistEntity>.toDomainSorted(): List<SavedPlaylist> =
         withContext(Dispatchers.Default) {
-            mapNotNull { entity ->
+            val repairedEntities = repairEncodedLocalTrackUrlsOnce(this@toDomainSorted)
+            repairedEntities.mapNotNull { entity ->
                 runCatching { entity.toDomain() }.getOrNull()
             }
                 .sortedByDescending { it.createdAtMillis }

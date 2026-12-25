@@ -71,7 +71,7 @@ class AppleMusicLyricsApi @Inject constructor(
     ): LyricsResult.Success? = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext null
 
-        val trackId = iTunesSearchClient.searchBestMatch(title, artist, durationSeconds)?.trackId
+        val trackId = iTunesSearchClient.searchBestMatch(title, artist, durationSeconds, nowPlaying = true)?.trackId
             ?: return@withContext null
 
         // Direct TTML carries per-syllable timing; try it first and keep

@@ -688,6 +688,12 @@ class MusicPlayer @Inject constructor(
     }
 
     private var errorRetryCount = 0
+    /**
+     * Items whose missing local file was already swapped for a stream attempt
+     * (keyed by index + mediaId + title) so a missing download is retried once
+     * instead of looping between the local path and the stream fallback.
+     */
+    private val localMissingFallbackAttempts = HashSet<String>()
     /** Local in-app playback volume (persisted). Never holds the cast level. */
     var appVolume: Float = 1f
         private set
@@ -1513,6 +1519,7 @@ class MusicPlayer @Inject constructor(
                 retryMediaId = mediaItem.mediaId
                 errorRetryCount = 0
             }
+            if (localMissingFallbackAttempts.size > 128) localMissingFallbackAttempts.clear()
             val currentIndex = player.currentMediaItemIndex
             resetRenderWatchdog()
             val currentTrack = mediaItem.toPlayableTrack()
@@ -1673,6 +1680,40 @@ class MusicPlayer @Inject constructor(
             val httpStatus = error.httpStatusCodeOrNull()
 
             if (isGenuineLocal) {
+                val localMissing = error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION
+                val localAttemptKey = "$failedIndex:${failedMediaId.orEmpty()}:${currentTrack?.title.orEmpty()}"
+                if (localMissing && currentTrack != null &&
+                    failedIndex in 0 until player.mediaItemCount &&
+                    localMissingFallbackAttempts.size < 64 &&
+                    localMissingFallbackAttempts.add(localAttemptKey)
+                ) {
+                    // The local copy is gone (deleted download, stale path from an old build).
+                    // Never eat through the queue just because a file vanished: rebuild the
+                    // item without the local URL so the normal resolver streams the song by
+                    // its video id or title/artist instead.
+                    val healed = currentTrack.copy(playbackUrl = null, playbackMimeType = null).withYoutubeArtwork()
+                    val healedItem = healed.toMediaItem()
+                    android.util.Log.i(
+                        "MusicPlayer",
+                        "Local file missing for '${currentTrack.title}'; retrying as stream",
+                    )
+                    swappingMediaId = healedItem.mediaId
+                    replaceMediaItemPreservingShuffle(failedIndex, healedItem)
+                    _state.update { stateNow ->
+                        stateNow.copy(
+                            current = if (stateNow.current?.mediaIdKey() == selectedMediaId) healed else stateNow.current,
+                            queue = stateNow.queue.mapIndexed { idx, t -> if (idx == failedIndex) healed else t },
+                            error = null,
+                        )
+                    }
+                    runCatching {
+                        player.seekTo(failedIndex, 0L)
+                        player.prepare()
+                        player.play()
+                    }
+                    return
+                }
                 _state.update { it.copy(error = error.message ?: "Local file playback error (${error.errorCodeName})", isPlaying = false, isBuffering = false) }
                 scheduleUnavailableMediaSkip(failedIndex, failedMediaId, failure = error, allowAutoSkip = !playedAudibly)
                 return
@@ -13806,15 +13847,18 @@ internal fun MediaItem.toPlayableTrack(): PlayableTrack {
 }
 
 fun GeneratedTrack.toPlayableTrack(): PlayableTrack {
-    if (com.lastwave.app.data.generate.isLocalAudioPath(url)) {
-        // Local songs: imported file, played straight from app storage.
+    // Decode percent-encoded local paths left in older playlists (Uri.fromFile().path
+    // stored `/Music/Onyx%20Music/...`, which ExoPlayer could never open).
+    val localUrl = com.lastwave.app.data.generate.LocalAudioFormats.normalizeLocalAudioUrl(url)
+    if (localUrl != null) {
+        // Local songs / downloaded copies: played straight from storage.
         return PlayableTrack(
             title = name,
             artist = artist,
             album = album,
             artworkUrl = artworkUrl,
-            playbackUrl = url,
-            playbackMimeType = com.lastwave.app.data.generate.LocalAudioFormats.mimeFor(url),
+            playbackUrl = localUrl,
+            playbackMimeType = com.lastwave.app.data.generate.LocalAudioFormats.mimeFor(localUrl),
             durationMs = durationMs,
             trackNumber = trackNumber,
             isrc = isrc,

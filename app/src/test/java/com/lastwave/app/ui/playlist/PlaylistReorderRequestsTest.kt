@@ -59,6 +59,7 @@ class PlaylistReorderRequestsTest {
         coEvery { repository.moveTrack(playlist.id, 1, 2) } coAnswers { secondWrite.await() }
         every { repository.changes } returns MutableSharedFlow()
         every { ytPreferences.syncedPlaylistIds } returns MutableStateFlow(null)
+        every { ytPreferences.playlistMappings } returns MutableStateFlow(emptyMap())
         every { library.playlists } returns MutableStateFlow(emptyList())
         coEvery { library.refresh() } returns Unit
         every { spotify.isConnected } returns MutableStateFlow(false)
@@ -77,13 +78,15 @@ class PlaylistReorderRequestsTest {
         every { linkStore.links } returns MutableStateFlow(emptyList())
         every { linkStore.currentLinks() } returns emptyList()
         val trackLikeController = mockk<com.lastwave.app.data.playlist.TrackLikeController>(relaxed = true)
+        val spotifyMirror = mockk<com.lastwave.app.data.spotify.SpotifyPlaylistMirror>(relaxed = true)
+        every { spotifyMirror.messages } returns MutableSharedFlow()
         viewModel = PlaylistViewModel(
             repository, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), GenerationStatus(), exportEvents, ytPreferences,
             mockk(relaxed = true), library, mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), spotify, spotifyLikedSync,
             mockk(relaxed = true), settings, recencyStore, offlineRepo,
-            linkStore, trackLikeController, mockk(relaxed = true),
+            linkStore, trackLikeController, mockk(relaxed = true), spotifyMirror,
         )
     }
 

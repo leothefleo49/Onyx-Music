@@ -67,6 +67,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -292,14 +293,23 @@ class TrackDownloadManager @Inject constructor(
      * and reopening the app and turns off as soon as the playlist or downloads
      * change.
      */
-    val downloadedIdentities: kotlinx.coroutines.flow.Flow<Set<String>> = downloadedTrackDao.getAllIdentities()
+    val downloadedIdentities: kotlinx.coroutines.flow.Flow<Set<String>> = downloadedTrackDao.getAllFileIdentities()
         .map { rows ->
             val identities = HashSet<String>(rows.size * 3)
             for (row in rows) {
+                // Only claim a song is downloaded while its file can actually be opened.
+                // A row whose file vanished (cleared by a cleaner, moved card, encoding
+                // bug) must not keep a playlist lit as "downloaded" while playback fails.
+                val refs = listOfNotNull(
+                    row.mediaStoreUri?.takeIf { it.isNotBlank() },
+                    row.filePath.takeIf { it.isNotBlank() },
+                )
+                if (refs.isNotEmpty() && recordedReferencesAvailability(refs) == false) continue
                 identities.addAll(downloadedRowIdentities(row.trackKey, row.title, row.artist))
             }
             identities
         }
+        .flowOn(Dispatchers.IO)
         .distinctUntilChanged()
 
     /**

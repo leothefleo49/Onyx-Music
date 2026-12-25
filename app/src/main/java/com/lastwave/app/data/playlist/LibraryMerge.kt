@@ -20,6 +20,8 @@ data class LibraryMergeResult(
     val spotifyPlaylists: List<SpotifyUserPlaylist>,
     /** Service badges for Saved cards, e.g. `["Onyx", "YouTube Music"]` or `["YouTube Music"]`. */
     val savedServices: Map<Long, List<String>>,
+    /** Onyx local playlist id -> linked Spotify playlist id (for "Sync to Spotify" / mirror status). */
+    val linkedSpotifyByLocalId: Map<Long, String> = emptyMap(),
 )
 
 /**
@@ -196,11 +198,18 @@ fun mergeLibrarySources(
         )
     }
 
+    val linkedSpotifyByLocalId = links.mapNotNull { link ->
+        val localId = link.localPlaylistId
+        val spId = link.spotifyPlaylistId?.takeIf { it.isNotBlank() }
+        if (localId != null && spId != null && isSpotifySyncEnabled) localId to spId else null
+    }.toMap()
+
     return LibraryMergeResult(
         playlists = sort(filtered),
         spotifyLinkedServices = linkedServices.mapValues { it.value.toList() },
         spotifyPlaylists = enrichedSpotify,
         savedServices = savedServices,
+        linkedSpotifyByLocalId = linkedSpotifyByLocalId,
     )
 }
 

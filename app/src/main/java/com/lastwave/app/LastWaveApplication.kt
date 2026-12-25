@@ -46,6 +46,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var universalHistorySyncManager: dagger.Lazy<com.lastwave.app.data.scrobble.UniversalHistorySyncManager>
     @Inject lateinit var likedSongsManager: dagger.Lazy<com.lastwave.app.data.playlist.LikedSongsManager>
     @Inject lateinit var spotifyLikedSongsSync: dagger.Lazy<com.lastwave.app.data.spotify.SpotifyLikedSongsSync>
+    @Inject lateinit var spotifyPlaylistMirror: dagger.Lazy<com.lastwave.app.data.spotify.SpotifyPlaylistMirror>
     @Inject lateinit var spotifyPlaylistImporter: dagger.Lazy<com.lastwave.app.data.playlist.SpotifyPlaylistImporter>
     @Inject lateinit var artworkRepository: dagger.Lazy<com.lastwave.app.data.artwork.ArtworkRepository>
     @Inject lateinit var playlistRepository: dagger.Lazy<com.lastwave.app.data.playlist.PlaylistRepository>
@@ -145,6 +146,9 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Liked Songs startup disabled", it) }
             runCatching { spotifyLikedSongsSync.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Spotify live sync startup disabled", it) }
+            // Onyx -> Spotify playlist mirror (linked playlists push new songs automatically).
+            runCatching { spotifyPlaylistMirror.get().start() }
+                .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "Spotify playlist mirror startup disabled", it) }
         }
         // Stagger optional background cleanup across 2.5s -> 9.0s instead of waking all subsystems at
         // once, keeping cold start and the user's first playlist tap completely uncontended.
@@ -279,7 +283,15 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             .okHttpClient(imageClient)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(if (lowRamDevice) 0.08 else 0.12)
+                    // SDK 36+ keeps a tighter bitmap cache: the Samsung Vulkan HWUI driver
+                    // falls over under sustained texture pressure (RenderThread SIGSEGV).
+                    .maxSizePercent(
+                        when {
+                            lowRamDevice -> 0.06
+                            android.os.Build.VERSION.SDK_INT >= 36 -> 0.08
+                            else -> 0.12
+                        },
+                    )
                     .build()
             }
             .diskCache {

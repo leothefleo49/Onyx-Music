@@ -188,6 +188,8 @@ class SpotifyCanvas @Inject constructor(
         title: String,
         artist: String,
         durationMs: Long? = null,
+        /** Marks the request as the current-song lookup so it still runs in the background (lyrics). */
+        nowPlaying: Boolean = false,
     ): SpotifySearchResponse.Data.Search.TracksV2.Items.Item.TrackData? {
         val cleanTitle = title
             .replace(CLEAN_TITLE_REGEX, "")
@@ -211,6 +213,7 @@ class SpotifyCanvas @Inject constructor(
                 .header("Client-Token", clientToken)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept", "application/json")
+                .apply { if (nowPlaying) header("X-Onyx-NowPlaying", "1") }
                 .build()
 
             val items = runCatching {
@@ -254,6 +257,7 @@ class SpotifyCanvas @Inject constructor(
                     .header("Client-Token", clientToken)
                     .header("User-Agent", USER_AGENT)
                     .header("Accept", "application/json")
+                    .apply { if (nowPlaying) header("X-Onyx-NowPlaying", "1") }
                     .build()
 
                 val items = okHttpClient.newCall(request).execute().use { response ->

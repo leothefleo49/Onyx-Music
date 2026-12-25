@@ -43,7 +43,10 @@ class SpotifyLyricsApi @Inject constructor(
 
         try {
             val durationMs = durationSeconds?.let { it.toLong() * 1000L }
-            val trackData = spotifyCanvas.searchTrack(personalToken, clientToken, title, artist, durationMs)
+            val trackData = spotifyCanvas.searchTrack(
+                personalToken, clientToken, title, artist, durationMs,
+                nowPlaying = true,
+            )
                 ?: return@withContext null
             val trackId = trackData.id ?: trackData.uri?.substringAfterLast(":")
                 ?: return@withContext null

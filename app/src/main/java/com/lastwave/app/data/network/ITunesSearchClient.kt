@@ -92,6 +92,8 @@ class ITunesSearchClient @Inject constructor(
         query: String,
         limit: Int = 5,
         country: String? = null,
+        /** Current-song lookup (lyrics track id) — allowed to run while the app is in the background. */
+        nowPlaying: Boolean = false,
     ): List<ITunesSong> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         if (isRateLimited()) return@withContext emptyList()
@@ -103,6 +105,7 @@ class ITunesSearchClient @Inject constructor(
             .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")
+            .apply { if (nowPlaying) header("X-Onyx-NowPlaying", "1") }
             .get()
             .build()
 
@@ -142,6 +145,8 @@ class ITunesSearchClient @Inject constructor(
         artist: String,
         durationSeconds: Int? = null,
         country: String? = null,
+        /** Current-song lookup (lyrics track id) — allowed to run while the app is in the background. */
+        nowPlaying: Boolean = false,
     ): ITunesSong? = withContext(Dispatchers.IO) {
         if (title.isBlank()) return@withContext null
         val key = cacheKey(title, artist, country)
@@ -155,13 +160,13 @@ class ITunesSearchClient @Inject constructor(
             }
         }
 
-        val resolved = findBest(title, artist, durationSeconds, country)
+        val resolved = findBest(title, artist, durationSeconds, country, nowPlaying)
             ?: run {
                 if (isRateLimited()) return@run null
                 val cleanedTitle = LrclibLyricsApi.cleanTrackTitle(title)
                 val cleanedArtist = LrclibLyricsApi.cleanArtistName(artist)
                 if (cleanedTitle != title || cleanedArtist != artist) {
-                    findBest(cleanedTitle, cleanedArtist, durationSeconds, country)
+                    findBest(cleanedTitle, cleanedArtist, durationSeconds, country, nowPlaying)
                 } else null
             }
         // Do not poison the negative cache while Apple is rate-limiting us.
@@ -176,9 +181,10 @@ class ITunesSearchClient @Inject constructor(
         artist: String,
         durationSeconds: Int?,
         country: String?,
+        nowPlaying: Boolean = false,
     ): ITunesSong? {
         val query = if (artist.isNotBlank()) "$title $artist" else title
-        val results = searchSongs(query = query, limit = 8, country = country)
+        val results = searchSongs(query = query, limit = 8, country = country, nowPlaying = nowPlaying)
         if (results.isEmpty()) return null
 
         val expectedMs = durationSeconds?.takeIf { it > 0 }?.times(1_000L)

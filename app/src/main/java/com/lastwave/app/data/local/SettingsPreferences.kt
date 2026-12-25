@@ -332,6 +332,11 @@ data class MiscSettings(
     val recommendationSource: RecommendationSource = RecommendationSource.YOUTUBE_MUSIC,
     /** Whether Spotify account playlists & Liked Songs are shown in the Playlists library. */
     val spotifyPlaylistsSyncEnabled: Boolean = true,
+    /**
+     * When true, Onyx playlists linked to a Spotify playlist ("Sync to Spotify") keep pushing
+     * new songs to that Spotify playlist automatically whenever the Onyx playlist changes.
+     */
+    val spotifyPlaylistAutoSync: Boolean = true,
     val lyricsOffsetMs: Long = 0L,
     /** Scale factor applied to lyrics font size across both modern and classic views.
      *  Default 1.0f (100%), clamped between 0.7f (70%) and 1.5f (150%). */
@@ -665,6 +670,7 @@ class SettingsPreferences @Inject constructor(
         val LYRICS_PROVIDER = stringPreferencesKey("lw_lyrics_provider")
         val RECOMMENDATION_SOURCE = stringPreferencesKey("lw_recommendation_source")
         val SPOTIFY_PLAYLISTS_SYNC_ENABLED = booleanPreferencesKey("lw_spotify_playlists_sync_enabled")
+        val SPOTIFY_PLAYLIST_AUTO_SYNC = booleanPreferencesKey("lw_spotify_playlist_auto_sync")
         val LYRICS_OFFSET_MS = longPreferencesKey("lw_lyrics_offset_ms")
         val LYRICS_FONT_SCALE = floatPreferencesKey("lw_lyrics_font_scale")
         val LYRICS_CENTERED = booleanPreferencesKey("lw_lyrics_centered")
@@ -830,6 +836,7 @@ class SettingsPreferences @Inject constructor(
                 lyricsProvider = LyricsProvider.fromId(p.readSafely(Keys.LYRICS_PROVIDER)),
                 recommendationSource = RecommendationSource.fromId(p.readSafely(Keys.RECOMMENDATION_SOURCE)),
                 spotifyPlaylistsSyncEnabled = p.readSafely(Keys.SPOTIFY_PLAYLISTS_SYNC_ENABLED) ?: true,
+                spotifyPlaylistAutoSync = p.readSafely(Keys.SPOTIFY_PLAYLIST_AUTO_SYNC) ?: true,
                 lyricsOffsetMs = (p.readSafely(Keys.LYRICS_OFFSET_MS) ?: 0L).coerceIn(-10000L, 10000L),
                 lyricsFontScale = (p.readSafely(Keys.LYRICS_FONT_SCALE) ?: 1.0f).coerceIn(0.7f, 1.5f),
                 lyricsCentered = p.readSafely(Keys.LYRICS_CENTERED) ?: false,
@@ -1319,6 +1326,10 @@ class SettingsPreferences @Inject constructor(
 
     suspend fun setSpotifyPlaylistsSyncEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.SPOTIFY_PLAYLISTS_SYNC_ENABLED] = enabled }
+    }
+
+    suspend fun setSpotifyPlaylistAutoSync(enabled: Boolean) {
+        dataStore.edit { it[Keys.SPOTIFY_PLAYLIST_AUTO_SYNC] = enabled }
     }
 
     suspend fun setLyricsOffsetMs(offsetMs: Long) {

@@ -134,7 +134,10 @@ fun EdgeToEdgeDialogWindow(blurBehind: Boolean = true) {
         }
 
         var blurredView: View? = null
-        if (blurBehind && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && activity != null) {
+        // RenderEffect view blur renders an offscreen HWUI layer; skip it on SDK 36+ where the
+        // vendor Vulkan driver crashed RenderThread repeatedly (see hwuiBlurSafe). The window
+        // blur behind radius and the dim scrim still apply.
+        if (blurBehind && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Build.VERSION.SDK_INT < 36 && activity != null) {
             val bgView = activity.findViewById<View>(android.R.id.content) ?: actDecor
             if (bgView != null && bgView != view.rootView) {
                 runCatching {

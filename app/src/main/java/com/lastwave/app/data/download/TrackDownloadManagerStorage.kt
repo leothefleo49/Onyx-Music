@@ -1120,11 +1120,17 @@ private fun filenameMatchesKnownDownload(file: File, existingKeys: Set<String>):
     return false
 }
 
-internal fun TrackDownloadManager.recordedAudioAvailability(track: DownloadedTrackEntity): Boolean? {
-        val references = listOfNotNull(
-            track.mediaStoreUri?.takeIf { it.isNotBlank() },
-            track.filePath.takeIf { it.isNotBlank() },
-        ).distinct()
+internal fun TrackDownloadManager.recordedAudioAvailability(track: DownloadedTrackEntity): Boolean? =
+        recordedReferencesAvailability(
+            listOfNotNull(
+                track.mediaStoreUri?.takeIf { it.isNotBlank() },
+                track.filePath.takeIf { it.isNotBlank() },
+            ),
+        )
+
+/** Whether any of [rawReferences] (content:// URIs or file paths) is still readable; null = unknown. */
+internal fun TrackDownloadManager.recordedReferencesAvailability(rawReferences: List<String>): Boolean? {
+        val references = rawReferences.distinct()
         if (references.isEmpty()) return false
 
         var accessUnknown = false

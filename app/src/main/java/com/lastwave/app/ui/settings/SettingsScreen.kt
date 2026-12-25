@@ -480,6 +480,7 @@ fun SettingsScreen(
     var showExplicitHandlingDialog by remember { mutableStateOf(false) }
     var showAmbienceDialog by remember { mutableStateOf(false) }
     var showLyricsProviderDialog by remember { mutableStateOf(false) }
+    var showSourcesSheet by remember { mutableStateOf(false) }
     var showLyricsSettingsSheet by remember { mutableStateOf(false) }
     var showLyricsOffsetDialog by remember { mutableStateOf(false) }
     var showLyricsSizeDialog by remember { mutableStateOf(false) }
@@ -783,7 +784,7 @@ fun SettingsScreen(
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 SectionLabel("Essentials")
-                                SettingsGroup(rowCount = 3) { index, position ->
+                                SettingsGroup(rowCount = 4) { index, position ->
                                     when (index) {
                                         0 -> SettingsActionCard(
                                             icon = Icons.Filled.GraphicEq,
@@ -802,6 +803,16 @@ fun SettingsScreen(
                                             subtitle = "Themes, App Icon, Half/Full AOD, Vibe Glow, Lyrics & Language",
                                             onClick = { activeTab = SettingsTab.APPEARANCE },
                                             position = position,
+                                        )
+                                        2 -> SettingsActionCard(
+                                            icon = Icons.Filled.Lyrics,
+                                            iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+                                            iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            title = "Music & lyrics sources",
+                                            subtitle = "${misc.autoSourcePriority.title} \u2022 ${misc.lyricsProvider.title} lyrics",
+                                            onClick = { showSourcesSheet = true },
+                                            position = position,
+                                            isHighlighted = highlightedSettingId == "general.sources",
                                         )
                                         else -> SettingsActionCard(
                                             icon = Icons.Filled.QueueMusic,
@@ -3796,6 +3807,23 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showExplicitHandlingDialog = false }) { Text("Done") }
             },
+        )
+    }
+
+    // -- General source preferences: music source priority + lyrics provider --
+    if (showSourcesSheet) {
+        MusicLyricsSourcesSheet(
+            misc = misc,
+            onSetSourcePriority = viewModel::setAutoSourcePriority,
+            onSetPreferLossless = viewModel::setPreferLosslessStreaming,
+            onSetPreferModules = viewModel::setPreferProviderModules,
+            onSetLyricsProvider = viewModel::setLyricsProvider,
+            onSetWordByWord = viewModel::setWordByWordLyrics,
+            onOpenOverrides = {
+                showSourcesSheet = false
+                showTrackOverrides = true
+            },
+            onDismiss = { showSourcesSheet = false },
         )
     }
 

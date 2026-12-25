@@ -14,6 +14,15 @@ data class DownloadedTrackIdentity(
     val artist: String,
 )
 
+/** Identity + on-disk references, so "all downloaded" highlights can verify the file still exists. */
+data class DownloadedTrackFileIdentity(
+    val trackKey: String,
+    val title: String,
+    val artist: String,
+    val filePath: String,
+    val mediaStoreUri: String?,
+)
+
 @Dao
 interface DownloadedTrackDao {
 
@@ -22,6 +31,9 @@ interface DownloadedTrackDao {
 
     @Query("SELECT trackKey, title, artist FROM downloaded_tracks")
     fun getAllIdentities(): Flow<List<DownloadedTrackIdentity>>
+
+    @Query("SELECT trackKey, title, artist, filePath, mediaStoreUri FROM downloaded_tracks")
+    fun getAllFileIdentities(): Flow<List<DownloadedTrackFileIdentity>>
 
     @Query("SELECT * FROM downloaded_tracks ORDER BY downloadedAtMillis DESC")
     suspend fun getAllList(): List<DownloadedTrackEntity>

@@ -163,6 +163,8 @@ internal fun PlaylistCard(
     onPlay: () -> Unit,
     isSelected: Boolean = false,
     onToggleSelect: () -> Unit = {},
+    /** Opens the "Sync to Spotify" dialog for this Onyx playlist (null hides the menu item). */
+    onSyncSpotify: (() -> Unit)? = null,
 ) {
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val isThisPlaylistPlaying = isPlaying && (isActivePlaylist == true)
@@ -318,6 +320,13 @@ internal fun PlaylistCard(
                         leadingIcon = { Icon(Icons.Filled.CheckBox, contentDescription = null) },
                         onClick = { onToggleSelect(); menuExpanded = false },
                     )
+                    if (onSyncSpotify != null) {
+                        DropdownMenuItem(
+                            text = { Text("Sync to Spotify\u2026") },
+                            leadingIcon = { Icon(Icons.Filled.CloudSync, contentDescription = null) },
+                            onClick = { onSyncSpotify(); menuExpanded = false },
+                        )
+                    }
                     val isLocalSongs = playlist.mode == com.lastwave.app.data.playlist.LOCAL_SONGS_MODE
                     if (!isLocalSongs) DropdownMenuItem(
                         text = { Text(stringResource(R.string.pl_download_all)) },
@@ -574,6 +583,8 @@ internal fun SpotifyPlaylistCard(
     isActivePlaylist: Boolean = false,
     linkedServices: List<String> = emptyList(),
     onRefresh: (() -> Unit)? = null,
+    /** When this Spotify playlist is linked to an Onyx playlist, opens its sync dialog. */
+    onManageSpotifySync: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -755,6 +766,13 @@ internal fun SpotifyPlaylistCard(
                             text = { Text("Sync now") },
                             leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
                             onClick = { menuExpanded = false; onRefresh() },
+                        )
+                    }
+                    if (onManageSpotifySync != null && !isLiked) {
+                        DropdownMenuItem(
+                            text = { Text("Onyx \u2194 Spotify sync\u2026") },
+                            leadingIcon = { Icon(Icons.Filled.CloudSync, contentDescription = null) },
+                            onClick = { menuExpanded = false; onManageSpotifySync() },
                         )
                     }
                     if (!isLiked) {

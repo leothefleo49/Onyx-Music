@@ -240,6 +240,7 @@ object SpotifyWebPlayer {
 
     /** Mutation operations for live Spotify playlist/library writes. */
     const val ADD_TO_PLAYLIST_OPERATION = "addToPlaylist"
+    const val REMOVE_FROM_PLAYLIST_OPERATION = "removeFromPlaylist"
     const val ADD_TO_LIBRARY_OPERATION = "addToLibrary"
     const val REMOVE_FROM_LIBRARY_OPERATION = "removeFromLibrary"
 

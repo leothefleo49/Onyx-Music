@@ -713,6 +713,7 @@ class SpotifyTrackMatcher @Inject constructor(
 class HttpSpotifyCatalogClient @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val authRepository: SpotifyAuthRepository,
+    private val spotifyCanvas: dagger.Lazy<com.lastwave.app.data.canvas.SpotifyCanvas>,
 ) : SpotifyCatalogClient {
 
     private val json = Json {
@@ -775,7 +776,48 @@ class HttpSpotifyCatalogClient @Inject constructor(
             val titleOnly = executeSearch(token, cleanTitle, limit = 10)
             if (titleOnly.isNotEmpty()) return@withContext titleOnly
         }
-        emptyList()
+
+        // Web API search is 429-limited for hours on some accounts (the phone logs show
+        // 62 x /v1/search 429 in two days while Pathfinder answered 3,232 times). Fall
+        // back to the signed-in web player's own Pathfinder search, which uses separate
+        // quota — this is what makes "Add to Spotify playlist" work for songs that have
+        // no Spotify id yet.
+        pathfinderSearch(token, cleanTitle, cleanArtist)
+    }
+
+    /** Pathfinder-backed catalog search fallback (separate quota from api.spotify.com). */
+    private suspend fun pathfinderSearch(
+        personalToken: String,
+        cleanTitle: String,
+        cleanArtist: String,
+    ): List<SpotifyCatalogCandidate> {
+        if (cleanTitle.isBlank() && cleanArtist.isBlank()) return emptyList()
+        val clientToken = runCatching { authRepository.getClientToken() }.getOrNull() ?: return emptyList()
+        val match = runCatching {
+            spotifyCanvas.get().searchTrack(
+                personalToken = personalToken,
+                clientToken = clientToken,
+                title = cleanTitle,
+                artist = cleanArtist,
+                durationMs = null,
+            )
+        }.getOrNull() ?: return emptyList()
+        val id = match.id?.takeIf { it.isNotBlank() }
+            ?: match.uri?.removePrefix("spotify:track:")?.takeIf { it.isNotBlank() && !it.contains(':') }
+            ?: return emptyList()
+        val title = match.name?.takeIf { it.isNotBlank() } ?: cleanTitle
+        val artists = match.artists?.items.orEmpty().mapNotNull { it.profile?.name?.takeIf(String::isNotBlank) }
+        val durationMs = match.duration?.totalMilliseconds?.toLong()?.takeIf { it > 0L }
+        return listOf(
+            SpotifyCatalogCandidate(
+                id = id,
+                uri = "spotify:track:$id",
+                title = title,
+                artists = artists,
+                durationMs = durationMs,
+                isrc = null,
+            ),
+        )
     }
 
     override suspend fun fetchTrackById(trackId: String): SpotifyCatalogCandidate? =

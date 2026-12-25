@@ -106,7 +106,7 @@ class SpotifyPlaylistWriter @Inject constructor(
         // 1. Primary path: Spotify Web Player Pathfinder v2 GraphQL mutation
         val pathfinderOk = executeAddToPlaylistPathfinder(
             playlistUri = playlistUri,
-            trackUri = normalizedUri,
+            trackUris = listOf(normalizedUri),
             token = token,
             clientToken = clientToken,
         )
@@ -135,9 +135,14 @@ class SpotifyPlaylistWriter @Inject constructor(
      * Resolves a track to its `spotify:track:<id>` URI using direct metadata first,
      * falling back to [SpotifyTrackMatcher] (ISRC + catalog fuzzy match).
      */
-    suspend fun resolveSpotifyTrackUri(track: PlayableTrack, forceRefresh: Boolean = false): String? = withContext(Dispatchers.IO) {
+    suspend fun resolveSpotifyTrackUri(
+        track: PlayableTrack,
+        forceRefresh: Boolean = false,
+        /** Extra Pathfinder search when the matcher returns LocalOnly (manual adds want it; bulk sync does not). */
+        webPlayerFallback: Boolean = true,
+    ): String? = withContext(Dispatchers.IO) {
         SpotifyTrackNormalizer.extractSpotifyUri(track)?.let { return@withContext it }
-        try {
+        val matched = try {
             when (val match = spotifyTrackMatcher.resolveTrack(track, forceRefresh = forceRefresh, minConfidence = 0.55f)) {
                 is SpotifyMatchResult.Matched -> {
                     SpotifyTrackNormalizer.extractSpotifyUri(match.entity.spotifyUri)
@@ -148,6 +153,18 @@ class SpotifyPlaylistWriter @Inject constructor(
             throw c
         } catch (e: Exception) {
             Log.w(TAG, "Failed resolving Spotify URI for '${track.title}': ${e.message}")
+            null
+        }
+        if (matched != null) return@withContext matched
+        if (!webPlayerFallback) return@withContext null
+        // The catalog matcher missed (often a stale LocalOnly verdict cached while the Web
+        // API was 429-limited): ask the signed-in web player's Pathfinder search directly
+        // before telling the user the song "couldn't be matched on Spotify".
+        val personal = spotifyAuthRepository.getPersonalToken().orEmpty()
+        val client = spotifyAuthRepository.getClientToken()
+        if (personal.isNotBlank() && !client.isNullOrBlank()) {
+            runCatching { resolveSpotifyTrackUriViaWebPlayer(track, personal, client) }.getOrNull()
+        } else {
             null
         }
     }
@@ -250,7 +267,7 @@ class SpotifyPlaylistWriter @Inject constructor(
             } else {
                 // Fallback to per-track Pathfinder v2 when Web API rejects web-player tokens.
                 for (uri in chunk) {
-                    if (executeAddToPlaylistPathfinder("spotify:playlist:$cleanPlaylistId", uri, token, clientToken)) {
+                    if (executeAddToPlaylistPathfinder("spotify:playlist:$cleanPlaylistId", listOf(uri), token, clientToken)) {
                         added++
                     }
                 }
@@ -258,6 +275,69 @@ class SpotifyPlaylistWriter @Inject constructor(
         }
         if (added > 0) spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
         added
+    }
+
+    /**
+     * Batch-adds Spotify track URIs using the web player's `addToPlaylist` Pathfinder mutation
+     * first (it keeps working while api.spotify.com is 429-limited for the account), with the
+     * REST endpoint as a fallback. Returns the number of URIs added.
+     */
+    suspend fun addTrackUrisViaPathfinder(playlistId: String, trackUris: List<String>): Int = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = cleanSpotifyPlaylistId(playlistId) ?: return@withContext 0
+        val normalized = trackUris.mapNotNull { SpotifyTrackNormalizer.extractSpotifyUri(it) }.distinct()
+        if (normalized.isEmpty()) return@withContext 0
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext 0
+        val clientToken = spotifyAuthRepository.getClientToken()
+        val playlistUri = "spotify:playlist:$cleanPlaylistId"
+        var added = 0
+        for (chunk in normalized.chunked(ADD_TO_PLAYLIST_BATCH)) {
+            if (executeAddToPlaylistPathfinder(playlistUri, chunk, token, clientToken)) {
+                added += chunk.size
+            } else {
+                // A multi-item payload can be rejected as a whole: fall back to one by one.
+                for (uri in chunk) {
+                    val ok = executeAddToPlaylistPathfinder(playlistUri, listOf(uri), token, clientToken) ||
+                        executeAddToPlaylistRest(cleanPlaylistId, uri, token)
+                    if (ok) added++
+                    delay(350L)
+                }
+            }
+            if (added > 0 && added < normalized.size) delay(300L)
+        }
+        if (added > 0) spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+        added
+    }
+
+    /**
+     * Removes Spotify tracks (by URI) from [playlistId] with the web player's
+     * `removeFromPlaylist` mutation. The official REST endpoint is 429-limited for many
+     * accounts, so this is what makes unticking a Spotify playlist in "Add to playlist"
+     * actually remove the song. Needs the playlist item `uid`s, read via Pathfinder.
+     */
+    suspend fun removeTrackUrisViaPathfinder(playlistId: String, trackUris: List<String>): Boolean = withContext(Dispatchers.IO) {
+        val cleanPlaylistId = cleanSpotifyPlaylistId(playlistId) ?: return@withContext false
+        val wantedIds = trackUris.mapNotNull {
+            SpotifyTrackNormalizer.extractSpotifyUri(it)?.removePrefix("spotify:track:")
+        }.toSet()
+        if (wantedIds.isEmpty()) return@withContext true
+        val token = spotifyAuthRepository.getPersonalToken() ?: return@withContext false
+        val clientToken = spotifyAuthRepository.getClientToken()
+        val playlist = runCatching {
+            spotifyPlaylistImporter.fetchPlaylist("https://open.spotify.com/playlist/$cleanPlaylistId", forceRefresh = true)
+        }.getOrNull() ?: return@withContext false
+        val uids = playlist.rows
+            .filter { it.spotifyId != null && it.spotifyId in wantedIds }
+            .mapNotNull { it.playlistItemUid }
+            .distinct()
+        if (uids.isEmpty()) return@withContext true
+        var allOk = true
+        for (chunk in uids.chunked(100)) {
+            val ok = executeRemoveFromPlaylistPathfinder("spotify:playlist:$cleanPlaylistId", chunk, token, clientToken)
+            if (!ok) allOk = false
+            delay(250L)
+        }
+        if (allOk) spotifyPlaylistImporter.invalidateCache(cleanPlaylistId)
+        allOk
     }
 
     /**
@@ -374,10 +454,11 @@ class SpotifyPlaylistWriter @Inject constructor(
 
     private suspend fun executeAddToPlaylistPathfinder(
         playlistUri: String,
-        trackUri: String,
+        trackUris: List<String>,
         token: String,
         clientToken: String?,
     ): Boolean {
+        if (trackUris.isEmpty()) return true
         val hash = resolveOperationHash(
             SpotifyWebPlayer.ADD_TO_PLAYLIST_OPERATION,
             SpotifyWebPlayer.ADD_TO_PLAYLIST_FALLBACK_HASH,
@@ -388,7 +469,7 @@ class SpotifyPlaylistWriter @Inject constructor(
                 put("playlistUri", playlistUri)
                 put(
                     "playlistItemUris",
-                    buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(trackUri)) },
+                    buildJsonArray { trackUris.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } },
                 )
                 putJsonObject("newPosition") {
                     put("moveType", "BOTTOM_OF_PLAYLIST")
@@ -414,6 +495,42 @@ class SpotifyPlaylistWriter @Inject constructor(
         if (!refreshedHash.isNullOrBlank() && refreshedHash != hash) {
             val retryPayload = payload.replace(hash, refreshedHash)
             return postPathfinder(retryPayload, token, clientToken)
+        }
+        return false
+    }
+
+    /** Web player `removeFromPlaylist` mutation: `{ playlistUri, uids: [...] }`. */
+    private suspend fun executeRemoveFromPlaylistPathfinder(
+        playlistUri: String,
+        uids: List<String>,
+        token: String,
+        clientToken: String?,
+    ): Boolean {
+        if (uids.isEmpty()) return true
+        val hash = resolveOperationHash(
+            SpotifyWebPlayer.REMOVE_FROM_PLAYLIST_OPERATION,
+            SpotifyWebPlayer.ADD_TO_PLAYLIST_FALLBACK_HASH,
+        )
+        val payload = buildJsonObject {
+            put("operationName", SpotifyWebPlayer.REMOVE_FROM_PLAYLIST_OPERATION)
+            putJsonObject("variables") {
+                put("playlistUri", playlistUri)
+                put("uids", buildJsonArray { uids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            }
+            putJsonObject("extensions") {
+                putJsonObject("persistedQuery") {
+                    put("version", 1)
+                    put("sha256Hash", hash)
+                }
+            }
+        }.toString()
+        if (postPathfinder(payload, token, clientToken)) return true
+        val refreshedScript = runCatching { SpotifyWebPlayer.script(client, forceRefresh = true) }.getOrNull()
+        val refreshedHash = refreshedScript?.let {
+            SpotifyWebPlayer.queryHash(it, SpotifyWebPlayer.REMOVE_FROM_PLAYLIST_OPERATION)
+        }
+        if (!refreshedHash.isNullOrBlank() && refreshedHash != hash) {
+            return postPathfinder(payload.replace(hash, refreshedHash), token, clientToken)
         }
         return false
     }
@@ -512,5 +629,9 @@ class SpotifyPlaylistWriter @Inject constructor(
     private suspend fun resolveOperationHash(operation: String, fallback: String): String {
         val script = runCatching { SpotifyWebPlayer.script(client) }.getOrNull()
         return script?.let { SpotifyWebPlayer.queryHash(it, operation) } ?: fallback
+    }
+
+    private companion object {
+        const val ADD_TO_PLAYLIST_BATCH = 20
     }
 }

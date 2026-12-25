@@ -271,6 +271,8 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import androidx.media3.common.Player
 import com.lastwave.app.data.generate.GeneratedTrack
+import com.lastwave.app.data.generate.isLocalFile
+import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.lyrics.LyricsRepository
 import com.lastwave.app.data.lyrics.LyricsResult
 import com.lastwave.app.data.lyrics.LyricsSyncType
@@ -365,7 +367,31 @@ class PlayerViewModel @Inject constructor(
     private val spotifyPlaylistWriter: com.lastwave.app.data.spotify.SpotifyPlaylistWriter,
     private val playlistRecencyStore: com.lastwave.app.data.playlist.PlaylistRecencyStore,
     private val externalPlaybackHandoffManager: com.lastwave.app.data.handoff.ExternalPlaybackHandoffManager,
+    private val innerTube: com.lastwave.app.data.music.InnerTubeMusicApi,
 ) : ViewModel() {
+
+    /**
+     * Some playback sources (Spotify playlists, local files, provider streams) carry no
+     * YouTube id. YouTube Music playlists can only accept a video id, so adding such a
+     * song used to be refused silently ("Couldn't add to playlist"). Resolve one strict
+     * title/artist match once and add it as a normal YouTube track instead.
+     */
+    private suspend fun withResolvedYouTubeId(track: com.lastwave.app.data.generate.GeneratedTrack): com.lastwave.app.data.generate.GeneratedTrack {
+        if (track.youtubeVideoIdOrNull() != null || track.isLocalFile()) return track
+        if (track.name.isBlank() || track.artist.isBlank()) return track
+        val match = runCatching {
+            innerTube.findBestMatchOrNull(track.name, track.artist, prefetchStreams = false)
+        }.getOrNull() ?: return track
+        if (match.videoId.isBlank()) return track
+        return track.copy(
+            name = track.name.ifBlank { match.title },
+            artist = track.artist.ifBlank { match.artist },
+            album = track.album ?: match.album,
+            artworkUrl = track.artworkUrl ?: match.artworkUrl,
+            durationMs = track.durationMs ?: match.durationSeconds?.takeIf { it > 0 }?.times(1_000L),
+            url = "https://music.youtube.com/watch?v=${match.videoId}",
+        )
+    }
     val navEvents = navigator.events
     val state = player.state
     val chromeState = player.chromeState
@@ -1108,6 +1134,9 @@ class PlayerViewModel @Inject constructor(
                 var addedCount = 0
                 var removedCount = 0
                 var likedStateChanged: Boolean? = null
+                var ytAddFailed = false
+                val needsYtAdd = toAdd.any { id -> byId[id]?.let { it.id < 0L && it.remotePlaylistId?.startsWith("sp:") != true } == true }
+                val ytGeneratedTrack = if (needsYtAdd) withResolvedYouTubeId(generatedTrack) else generatedTrack
                 val spotifyTrackUri = if (toAdd.any { byId[it]?.remotePlaylistId?.startsWith("sp:") == true }) {
                     runCatching { spotifyPlaylistWriter.resolveSpotifyTrackUri(track) }.getOrNull()
                 } else null
@@ -1145,7 +1174,7 @@ class PlayerViewModel @Inject constructor(
                                 }
                             }
                             playlistId < 0L -> {
-                                val added = ytMusicLibraryManager.addTrack(playlistId, generatedTrack, allowDuplicate = false)
+                                val added = ytMusicLibraryManager.addTrack(playlistId, ytGeneratedTrack, allowDuplicate = false)
                                 ytRemoteChanged = ytRemoteChanged || added
                                 if (added) {
                                     addedCount++
@@ -1155,6 +1184,14 @@ class PlayerViewModel @Inject constructor(
                                             target.title,
                                         )
                                     }
+                                } else if (ytGeneratedTrack.youtubeVideoIdOrNull() == null ||
+                                    target?.tracks.orEmpty().none {
+                                        it.youtubeVideoIdOrNull() == ytGeneratedTrack.youtubeVideoIdOrNull()
+                                    }
+                                ) {
+                                    // Either no YouTube match exists, or the playlist is read-only /
+                                    // already contains it. Report it instead of "Couldn't update".
+                                    ytAddFailed = true
                                 }
                             }
                             else -> {
@@ -1193,9 +1230,17 @@ class PlayerViewModel @Inject constructor(
                                 val spId = remoteId.removePrefix("sp:")
                                 val uri = track.spotifyId?.takeIf { it.isNotBlank() }?.let { "spotify:track:$it" }
                                     ?: runCatching { spotifyPlaylistWriter.resolveSpotifyTrackUri(track) }.getOrNull()
-                                if (!uri.isNullOrBlank() && spotifyPlaylistWriter.removeTrackUrisFromPlaylist(spId, listOf(uri))) {
+                                // Web-API DELETE is 429-limited for many accounts; the web player's
+                                // removeFromPlaylist mutation (item uids) is tried first.
+                                val removed = !uri.isNullOrBlank() && (
+                                    spotifyPlaylistWriter.removeTrackUrisViaPathfinder(spId, listOf(uri)) ||
+                                        spotifyPlaylistWriter.removeTrackUrisFromPlaylist(spId, listOf(uri))
+                                    )
+                                if (removed) {
                                     spotifyChanged = true
                                     removedCount++
+                                } else {
+                                    lastSpotifyError = "Spotify didn't remove '${track.title}' from that playlist"
                                 }
                             }
                             playlistId < 0L -> {
@@ -1241,6 +1286,11 @@ class PlayerViewModel @Inject constructor(
                     addedCount > 0 -> "Added to playlist"
                     removedCount > 0 -> "Removed from playlist"
                     !lastSpotifyError.isNullOrBlank() -> lastSpotifyError
+                    ytAddFailed -> if (ytGeneratedTrack.youtubeVideoIdOrNull() == null) {
+                        "No YouTube match for '${track.title}' \u2014 can't add to YouTube Music playlists"
+                    } else {
+                        "Couldn't add to that YouTube Music playlist (read-only or unavailable)"
+                    }
                     else -> "Couldn't update playlists"
                 }
                 _toastMessage.emit(toast)
@@ -1267,6 +1317,9 @@ class PlayerViewModel @Inject constructor(
                 var spotifyAdded = false
                 var lastSpotifyError: String? = null
                 var anyAdded = false
+                var ytAddFailed = false
+                val needsYtAdd = playlistIds.any { id -> byId[id]?.let { it.id < 0L && it.remotePlaylistId?.startsWith("sp:") != true } == true }
+                val ytGeneratedTrack = if (needsYtAdd) withResolvedYouTubeId(generatedTrack) else generatedTrack
                 val spotifyTrackUri = if (playlistIds.any { byId[it]?.remotePlaylistId?.startsWith("sp:") == true }) {
                     runCatching { spotifyPlaylistWriter.resolveSpotifyTrackUri(track) }.getOrNull()
                 } else null
@@ -1297,7 +1350,7 @@ class PlayerViewModel @Inject constructor(
                                 }
                             }
                             playlistId < 0L -> {
-                                val added = ytMusicLibraryManager.addTrack(playlistId, generatedTrack, allowDuplicate)
+                                val added = ytMusicLibraryManager.addTrack(playlistId, ytGeneratedTrack, allowDuplicate)
                                 ytRemoteChanged = ytRemoteChanged || added
                                 anyAdded = anyAdded || added
                                 if (added && remoteId != null) {
@@ -1305,6 +1358,8 @@ class PlayerViewModel @Inject constructor(
                                         com.lastwave.app.data.playlist.PlaylistRecencyStore.ytKey(remoteId),
                                         target.title,
                                     )
+                                } else if (!added) {
+                                    ytAddFailed = true
                                 }
                             }
                             else -> {
@@ -1336,6 +1391,11 @@ class PlayerViewModel @Inject constructor(
                     anyAdded && spotifyAdded && playlistIds.size == 1 -> "Added to Spotify playlist"
                     anyAdded -> "Added to playlist"
                     !lastSpotifyError.isNullOrBlank() -> lastSpotifyError
+                    ytAddFailed -> if (ytGeneratedTrack.youtubeVideoIdOrNull() == null) {
+                        "No YouTube match for '${track.title}' \u2014 can't add to YouTube Music playlists"
+                    } else {
+                        "Couldn't add to that YouTube Music playlist (read-only or unavailable)"
+                    }
                     else -> "Couldn't add to playlist"
                 }
                 _toastMessage.emit(toast)

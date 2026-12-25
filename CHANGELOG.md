@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.6.44] - 2026-12-25
+
+### From the 23-25 Dec phone logs (1.6.42 + 1.6.43 sessions, 6-hourly bundles)
+* **Native crash recurred on 1.6.42** (23 Dec 09:31:53, system time): same `RenderThread` SIGSEGV in `libhwui.so` -> `GrVkPipelineState::setAndBindTextures` -> `/vendor/lib64/hw/vulkan.samsung.so` while music was playing (`GrOpFlushState::executeDrawsAndUploadsForMeshDrawOp`), even with Coil software bitmaps. 1.6.43 ran ~2 days without a crash; the driver (Samsung Xclipse Vulkan / CMA texture pressure) still fails under heavy GPU texture load.
+* **Downloaded songs skipped as `ERROR_CODE_IO_FILE_NOT_FOUND(2005)`** on 24 Dec 07:01-07:46 in "Vibey Yet Upbeat": 8 of its 15 tracks (`Homage`, `Too Sweet`, `I Want It (Lazywax Remix)`, `Heartbeat`, `no more regrets`, `Wait a Minute!`, `I Think I Left the Stove On`, `Time Slipping Away`) stored `/storage/emulated/0/Music/Onyx%20Music/track/...` (percent-encoded local path). The files exist with real spaces; `PlayableTrack.toGeneratedTrack()` had saved `file://` playback URLs (from a downloaded play) as `Uri.fromFile().path` instead of the YouTube URL, and `toPlayableTrack()` tried to open the literal `%20` path.
+* **Spotify Web API 429 all day:** `api.spotify.com/v1/search` 62x 429, `/v1/me/playlists` 31x 429, `/v1/me/player` 20x 429 vs `api-partner.spotify.com/pathfinder` 3,232x 200. Adding songs to Spotify playlists fell back to the 429-limited catalog search and failed ("Couldn't match X on Spotify"); removing songs used the REST DELETE (429) only.
+* **Lyrics blocked in the background:** "SpotifyLyrics: Failed to fetch Spotify color lyrics ... Onyx metadata paused while app is in background" - the traffic gate paused `api-partner.spotify.com`, `lrclib`, `musixmatch`, `genius`, `lyrics*` and `itunes.apple.com` (for Apple/LastWave lyrics) whenever the app wasn't visible, so lyrics for common songs often never loaded while playing on the lock screen / in the background / in the car.
+* **ANDROID_VR**: the 1.6.43 400-cooldown works (400s dropped from 40/30 s to occasional clean-context retries); playback/preload 403 bursts on googlevideo remain covered by the seamless URL refresh.
+
+### Downloaded / offline playback fixes
+* `LocalAudioFormats.normalizeLocalAudioUrl()` decodes percent-encoded `file://` / bare local paths (spaces etc.); `importedPathOrNull()` uses it and `GeneratedTrack.toPlayableTrack()` now opens the decoded path. One-time `PlaylistRepository.repairEncodedLocalTrackUrlsOnce()` repairs old rows (`/Music/Onyx%20Music/...` -> real path) so "Vibey Yet Upbeat" and the 2-3 affected Liked Songs rows play their downloaded files again. Existing playlists with un-encoded local paths (Liked Songs) are fixed by the same decoder at playback time.
+* `PlayableTrack.toGeneratedTrack()`: a song with a YouTube id always stores `https://music.youtube.com/watch?v=<id>` (never the download's file path), so newly added songs keep working even if the download is later deleted or moved. Only pure device-local files keep their storage path.
+* `MusicPlayer.onPlayerError`: a missing/unreadable local file (`FILE_NOT_FOUND` / `NO_PERMISSION`) is no longer treated as a permanent "skip to next": the item is rebuilt without the local URL and streamed by video id or title/artist once; if that fails the normal skip path runs. No more 3-second skips through a downloaded playlist.
+* `downloadedIdentities` ("all downloaded" highlight) now verifies each row's file is still present/readable (new DAO projection + `recordedReferencesAvailability`), so a playlist is never lit "downloaded" when the file vanished.
+
+### Music & lyrics sources: real general preferences + lyrics that load in the background
+* New **Settings -> Essentials -> Music & lyrics sources** sheet: music source priority (`Downloads -> Lossless -> YT Music`, `Lossless -> YT Music`, `Downloads -> YT Music`), "Prefer lossless / Hi-Res when available", "Also ask installed provider modules", the full lyrics provider list (Auto / Onyx / lrc.red / Apple Music / BetterLyrics / QQ Karaoke / Kugou / Syllable-Sync / Video-Match / Catalog / LRCLIB / LyricsPlus / Unison / YouTube Captions / YouTube Music / Megalobiz / Spotify / Genius), "Word-by-word lyrics when available" and a shortcut to per-playlist & per-song overrides.
+* `TrafficPriorityInterceptor`: lyrics provider hosts are no longer treated as background-pausable "heavy metadata", and current-song lookups carry `X-Onyx-NowPlaying: 1` (Spotify Pathfinder lyric search via `SpotifyCanvas.searchTrack`, Apple/LastWave iTunes track matching) so they run while the screen is off / app is backgrounded.
+
+### Add to playlists + Sync to Spotify
+* Spotify track matching now falls back to the signed-in web player's Pathfinder search when the Web API search is 429-limited (`HttpSpotifyCatalogClient.pathfinderSearch`, `SpotifyPlaylistWriter.resolveSpotifyTrackUri` web-player fallback) - adding a YouTube song to a Spotify playlist resolves instead of failing with "Couldn't match".
+* Removing from a Spotify playlist uses the web player's `removeFromPlaylist` mutation (playlist item `uid`s read via `fetchPlaylist`) before the REST fallback, so unticking works while REST is throttled. `addToPlaylist` supports batches of 20 URIs (`addTrackUrisViaPathfinder`).
+* YouTube Music playlists no longer silently refuse songs without a YouTube id: a strict title/artist match is resolved once before adding (`PlayerViewModel.withResolvedYouTubeId`) and failures say why ("No YouTube match for X - can't add to YouTube Music playlists" / "read-only or unavailable").
+* **New "Sync to Spotify":** Onyx playlist menu -> "Sync to Spotify..." (and Spotify card menu -> "Onyx <-> Spotify sync...") opens a dialog to pick one of your Spotify playlists; missing songs are matched and pushed immediately, the link is stored in `PlaylistSyncLinkStore`, and with "Auto-sync new songs" (default on, persisted in `spotifyPlaylistAutoSync`) edits to the Onyx playlist push new songs automatically (`SpotifyPlaylistMirror`, debounced, 45 s auto-sync gap, startup pass). Unlink stops syncing without touching either playlist. Spotify has no reachable playlist-creation API for this account (REST 429; web player creates via protobuf `playlist/v2`), so syncing targets an existing Spotify playlist.
+
+### Crash mitigation follow-up (Samsung Vulkan HWUI)
+* GPU `RenderEffect` / `Modifier.blur` passes are skipped on SDK 36+ (`ui/common/OnyxBlur.kt` `hwuiBlurSafe` / `safeBlur`): FullPlayer blurred backdrops (now CPU `BlurTransformation` on the small decoded cover), `BeatSyncFluidBackground` RenderEffect, and the dialog/background view blur in `EdgeToEdge`.
+* Coil memory cache is tighter on SDK 36+ (8% vs 12%) and software bitmaps stay enabled.
+
+### Library polish
+* Local songs / Downloads hero cards only show in the All and Imported tabs (YT Music / Spotify / Generated / Pinned show their own lists only).
+
+### Tests
+* New `V1644RegressionTest` (8 tests: encoded path decode + repair, `file://` decoded playback, canonical YouTube URL when adding a downloaded song, local-file path kept, mirror link collapse + link map, sync disabled hides link, mirror plan unique/missing diff, Spotify-only badges).
+
 ## [1.6.43] - 2026-12-23
 
 ### From the 23 Dec phone logs (1.6.41 pre-update + 1.6.42 first session)

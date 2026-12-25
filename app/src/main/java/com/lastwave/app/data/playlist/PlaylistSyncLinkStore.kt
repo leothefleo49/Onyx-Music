@@ -90,6 +90,30 @@ class PlaylistSyncLinkStore @Inject constructor(
         }
     }
 
+    /** Removes the cross-service link that points at [localId] (unlink Spotify mirror etc.). */
+    fun removeLinkForLocal(localId: Long) {
+        synchronized(lock) {
+            val next = _links.value.filterNot { it.localPlaylistId == localId }
+            if (next.size != _links.value.size) {
+                _links.value = next
+                persistLocked(next)
+            }
+        }
+    }
+
+    /** Removes the cross-service link that points at Spotify playlist [spotifyId]. */
+    fun removeLinkForSpotify(spotifyId: String) {
+        val clean = cleanSpotifyId(spotifyId)
+        if (clean.isBlank()) return
+        synchronized(lock) {
+            val next = _links.value.filterNot { it.spotifyPlaylistId == clean }
+            if (next.size != _links.value.size) {
+                _links.value = next
+                persistLocked(next)
+            }
+        }
+    }
+
     fun replaceAll(newLinks: List<PlaylistCrossServiceLink>) {
         synchronized(lock) {
             val collapsed = collapseLinks(newLinks)

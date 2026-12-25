@@ -252,8 +252,13 @@ internal fun BeatSyncFluidArtworkBackground(
     }
 
     val cachedBlurEffect = remember {
-        RenderEffect.createBlurEffect(FLOW_SIGMA_PX, FLOW_SIGMA_PX, Shader.TileMode.CLAMP)
-            .asComposeRenderEffect()
+        // SDK 36+ skips GPU RenderEffect blur passes (vendor Vulkan HWUI crash in playback).
+        if (com.lastwave.app.ui.common.hwuiBlurSafe) {
+            RenderEffect.createBlurEffect(FLOW_SIGMA_PX, FLOW_SIGMA_PX, Shader.TileMode.CLAMP)
+                .asComposeRenderEffect()
+        } else {
+            null
+        }
     }
 
     Box(modifier) {

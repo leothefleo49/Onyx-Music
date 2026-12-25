@@ -776,7 +776,10 @@ internal fun FullPlayer(
                 fluidBeatSyncEnabled = fluidBeatSyncEnabled,
                 fallback = {
                     val staticBlurTransform = remember(currentTab) {
-                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        // Pre-S has no RenderEffect blur, and SDK 36+ skips GPU blur passes on the
+                        // vendor Vulkan HWUI driver (RenderThread crash): blur the tiny decoded
+                        // bitmap on the CPU instead of blurring a full-screen layer on the GPU.
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !com.lastwave.app.ui.common.hwuiBlurSafe) {
                             listOf(
                                 BlurTransformation(
                                     radius = if (currentTab == FullPlayerTab.LYRICS) 25 else 18,
@@ -797,7 +800,7 @@ internal fun FullPlayer(
                                 alpha = 0.9f
                             }
                             .then(
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                if (com.lastwave.app.ui.common.hwuiBlurSafe) {
                                     if (currentTab == FullPlayerTab.LYRICS) {
                                         Modifier.blur(36.dp)
                                     } else {
@@ -1080,7 +1083,7 @@ internal fun FullPlayer(
                                     alpha = 0.62f
                                 }
                                 .then(
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    if (com.lastwave.app.ui.common.hwuiBlurSafe) {
                                         Modifier.blur(46.dp)
                                     } else {
                                         Modifier
@@ -1088,7 +1091,7 @@ internal fun FullPlayer(
                                 ),
                             corner = 0.dp,
                             decodeSizePx = 200,
-                            transformations = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                            transformations = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !com.lastwave.app.ui.common.hwuiBlurSafe) {
                                 listOf(BlurTransformation(radius = 25, maxDimension = 100))
                             } else {
                                 emptyList()

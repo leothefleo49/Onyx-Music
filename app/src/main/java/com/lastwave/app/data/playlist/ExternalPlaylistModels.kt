@@ -30,6 +30,8 @@ data class ExternalTrackRow(
     val addedAt: String? = null,
     /** Explicit flag from the source catalog (or the matched YT Music track). */
     val isExplicit: Boolean = false,
+    /** Spotify playlist item uid (needed by the removeFromPlaylist Pathfinder mutation). */
+    val playlistItemUid: String? = null,
 )
 
 /** A parsed provider playlist — the preview payload shown before importing. */

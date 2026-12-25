@@ -288,6 +288,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                 val isExplicit = trackData["contentRating"]?.jsonObject?.get("label")?.jsonPrimitive?.contentOrNull
                     ?.equals("EXPLICIT", ignoreCase = true) == true ||
                     (trackData["explicit"] as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) == true
+                val playlistItemUid = (itemObj["uid"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                 out += ExternalTrackRow(
                     title = name,
                     artist = artists,
@@ -299,6 +300,7 @@ class SpotifyPlaylistImporter @Inject constructor(
                     previewUrl = previewUrl?.takeIf { it.isNotBlank() },
                     addedAt = addedAt?.takeIf { it.isNotBlank() },
                     isExplicit = isExplicit,
+                    playlistItemUid = playlistItemUid,
                 )
             }
             return out

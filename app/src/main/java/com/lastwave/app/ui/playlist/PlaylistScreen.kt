@@ -581,6 +581,9 @@ fun PlaylistScreen(
                     },
                 )
             }
+            val linkedLocalBySpotify = remember(state.linkedSpotifyByLocalId) {
+                state.linkedSpotifyByLocalId.entries.associate { (localId, spotifyId) -> spotifyId to localId }
+            }
             val downloadedCount by viewModel.downloadedCount.collectAsStateWithLifecycle()
             // Downloads lives here now (it left the Home/Stats headers): always
             // shown, except while a search for something else is typed.
@@ -597,7 +600,10 @@ fun PlaylistScreen(
             ) {
                 when {
                     state.isLoading && state.playlists.isEmpty() && !state.isGenerating -> LoadingState()
-                    localSongsPlaylist == null && filteredPlaylists.isEmpty() && !state.isGenerating &&
+                    // The Local songs / Downloads hero cards only belong to the All and Imported
+                    // views; YT Music, Spotify, Generated and Pinned list their own playlists only.
+                    (localSongsPlaylist == null || (selectedFilter != PlaylistFilter.ALL && selectedFilter != PlaylistFilter.IMPORTED)) &&
+                        filteredPlaylists.isEmpty() && !state.isGenerating &&
                         effectiveSpotify.isEmpty() && (downloadedCount == 0 || !showDownloadsCard) -> EmptyState()
                     else -> LazyColumn(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = FloatingNavDefaults.contentBottomPadding()),
@@ -606,7 +612,9 @@ fun PlaylistScreen(
                             .fillMaxWidth()
                             .clip(TopCurvedSectionClipShape(horizontalInset = 16.dp, cornerRadius = 28.dp)),
                     ) {
-                        if (localSongsPlaylist != null || showDownloadsCard) {
+                        if ((localSongsPlaylist != null || showDownloadsCard) &&
+                            (selectedFilter == PlaylistFilter.ALL || selectedFilter == PlaylistFilter.IMPORTED)
+                        ) {
                             item(key = "heroes_side_by_side", contentType = "heroes_side_by_side") {
                                 Box(modifier = Modifier.animateItem()) {
                                     Row(
@@ -742,6 +750,9 @@ fun PlaylistScreen(
                                             isActivePlaylist = isActiveSp,
                                             linkedServices = state.linkedServicesBySpotifyId[pl.id].orEmpty(),
                                             onRefresh = viewModel::refreshLibrary,
+                                            onManageSpotifySync = linkedLocalBySpotify[pl.id]?.let { localId ->
+                                                { viewModel.openSpotifySyncDialog(localId) }
+                                            },
                                             onClick = {
                                                 val routeId = if (pl.id == "liked") "sp_liked" else "sp_${pl.id}"
                                                 com.lastwave.app.ui.feed.FeedPlaylistDetailViewModel.primeMetadataHint(
@@ -809,6 +820,14 @@ fun PlaylistScreen(
                                             onToggleSelect = {
                                                 selectedPlaylists = if (selectedPlaylists.contains(playlist.id)) selectedPlaylists - playlist.id else selectedPlaylists + playlist.id
                                             },
+                                            onSyncSpotify = if (
+                                                !playlist.isYouTubeOnly &&
+                                                playlist.mode != LIKED_SONGS_MODE &&
+                                                playlist.mode != LOCAL_SONGS_MODE &&
+                                                playlist.mode != com.lastwave.app.data.playlist.DETECTED_SONGS_MODE
+                                            ) {
+                                                { viewModel.openSpotifySyncDialog(playlist.id) }
+                                            } else null,
                                         )
                                     }
                                 }
@@ -838,6 +857,21 @@ fun PlaylistScreen(
                 dismissButton = {
                     TextButton(onClick = { showMultipleDeleteConfirm = false }) { Text(stringResource(R.string.common_cancel)) }
                 },
+            )
+        }
+
+        state.spotifySyncTarget?.let { target ->
+            SpotifyMirrorDialog(
+                playlist = target,
+                spotifyPlaylists = state.spotifyPlaylists,
+                linkedSpotifyId = state.linkedSpotifyByLocalId[target.id],
+                autoSync = state.spotifyAutoMirrorEnabled,
+                busy = state.spotifyMirrorBusy,
+                onLink = { spId -> viewModel.linkSpotifyPlaylist(target.id, spId) },
+                onSyncNow = { viewModel.syncSpotifyPlaylistNow(target.id) },
+                onUnlink = { viewModel.unlinkSpotifyPlaylist(target.id) },
+                onAutoSyncChange = viewModel::setSpotifyPlaylistAutoSync,
+                onDismiss = viewModel::dismissSpotifySyncDialog,
             )
         }
 

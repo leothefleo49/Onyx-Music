@@ -418,18 +418,46 @@ object LocalAudioFormats {
     fun mimeFor(name: String): String? = MIME_BY_EXTENSION[extensionOf(name)]
 
     /**
-     * Path or content URI of a local audio track, or null. Accepts the `file://` form too:
-     * a queue restored from Media3 carries the file URI.
+     * Normalizes a local audio reference to a form the player can open:
+     * - `content://...` URIs are returned unchanged.
+     * - `file:///...` URIs become their **decoded** absolute path. `Uri.fromFile()` percent-
+     *   encodes spaces (`/Music/Onyx%20Music/track/...`), and older builds stored that
+     *   `uri.path` as the playlist track URL. The literal `%20` file does not exist, so
+     *   downloaded songs failed with `ERROR_CODE_IO_FILE_NOT_FOUND(2005)` and were skipped.
+     * - bare `/...` paths are percent-decoded when they contain escapes.
+     *
+     * Returns null for http(s) URLs, provider manifests and anything not local.
      */
-    fun importedPathOrNull(url: String?): String? {
+    fun normalizeLocalAudioUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
         if (url.startsWith("http://") || url.startsWith("https://")) return null
         if (url.contains("tidal_mpd") || url.contains("segdrm_mpd")) return null
-        val clean = url.removePrefix("file://")
-        if (clean.startsWith("/") || clean.startsWith("content://") || url.startsWith("content://")) {
-            return if (url.startsWith("content://")) url else clean
+        if (url.startsWith("content://")) return url
+        val raw = when {
+            url.startsWith("file://") -> {
+                val parsed = runCatching { Uri.parse(url).path }.getOrNull()
+                if (!parsed.isNullOrBlank() && parsed.startsWith("/")) parsed else Uri.decode(url.removePrefix("file://"))
+            }
+            url.startsWith("/") -> url
+            else -> return null
         }
-        return null
+        return if ('%' in raw) runCatching { Uri.decode(raw) }.getOrDefault(raw) else raw
+    }
+
+    /**
+     * Path or content URI of a local audio track, or null. Accepts the `file://` form too:
+     * a queue restored from Media3 carries the file URI (percent-encoded).
+     */
+    fun importedPathOrNull(url: String?): String? = normalizeLocalAudioUrl(url)
+
+    /**
+     * Repairs old playlist rows that stored a percent-encoded local path as a track URL
+     * (`/storage/emulated/0/Music/Onyx%20Music/track/...` -> the real path with spaces).
+     */
+    fun repairStoredLocalUrl(url: String): String {
+        if (!url.startsWith("/") || '%' !in url) return url
+        val decoded = runCatching { Uri.decode(url) }.getOrDefault(url)
+        return decoded.ifBlank { url }
     }
 
     const val IMPORT_DIR = "local_music"

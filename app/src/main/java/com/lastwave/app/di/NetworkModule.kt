@@ -153,7 +153,14 @@ object NetworkModule {
             // still blocking abandoned feed/search requests from the UI.
             // Spotify liked-songs background sync uses fetchLibraryTracks on the
             // same pacing, so exempt only that operation when it is not visible.
+            // `X-Onyx-NowPlaying` marks the one-shot lookups for the song that is actually
+            // playing (lyrics / Spotify color-lyrics search / its Apple match). Those must
+            // still work on the lock screen, in the car or while another app is open —
+            // they used to fail with "Onyx metadata paused while app is in background",
+            // which is why lyrics for common songs often never showed up.
+            val nowPlayingLookup = request.header("X-Onyx-NowPlaying") != null
             val backgroundSync = request.header("X-Onyx-Background-Sync") != null ||
+                nowPlayingLookup ||
                 request.url.queryParameter("operationName") == "fetchLibraryTracks"
             if (com.lastwave.app.util.AppVisibility.isVisible) {
                 lastVisibleAt = SystemClock.elapsedRealtime()
@@ -253,11 +260,11 @@ object NetworkModule {
                     host.contains("itunes.apple.com") ||
                     host.contains("api.deezer.com") ||
                     host.contains("amp-api.music.apple.com") ||
-                    host.contains("mzstatic.com") ||
-                    host.contains("lrclib") ||
-                    host.contains("musixmatch") ||
-                    host.contains("genius") ||
-                    host.contains("lyrics") -> true
+                    host.contains("mzstatic.com") -> true
+                // Lyrics providers (lrclib, musixmatch, genius, lyrics-api.*, lyricsplus.*,
+                // spclient color-lyrics ...) are intentionally NOT here: they are one-shot
+                // lookups for the song that is currently playing, needed while the screen is
+                // off or another app is in front, and never form a feed/search storm.
                 else -> false
             }
         }

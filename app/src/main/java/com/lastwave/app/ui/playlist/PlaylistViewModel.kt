@@ -80,6 +80,12 @@ data class PlaylistUiState(
     val linkedServicesBySpotifyId: Map<String, List<String>> = emptyMap(),
     /** Service badges for Saved (Onyx / YouTube Music) cards, e.g. ["Onyx", "YouTube Music"]. */
     val savedServicesById: Map<Long, List<String>> = emptyMap(),
+    /** Onyx local playlist id -> linked Spotify playlist id ("Sync to Spotify"). */
+    val linkedSpotifyByLocalId: Map<Long, String> = emptyMap(),
+    /** Onyx playlist currently shown in the "Sync to Spotify" dialog. */
+    val spotifySyncTarget: SavedPlaylist? = null,
+    val spotifyMirrorBusy: Boolean = false,
+    val spotifyAutoMirrorEnabled: Boolean = true,
 )
 
 /**
@@ -116,6 +122,7 @@ class PlaylistViewModel @Inject constructor(
     private val playlistSyncLinkStore: com.lastwave.app.data.playlist.PlaylistSyncLinkStore,
     private val trackLikeController: com.lastwave.app.data.playlist.TrackLikeController,
     private val songPlayStatsDao: com.lastwave.app.data.local.db.SongPlayStatsDao,
+    private val spotifyPlaylistMirror: com.lastwave.app.data.spotify.SpotifyPlaylistMirror,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlaylistUiState())
@@ -242,6 +249,16 @@ class PlaylistViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            spotifyPlaylistMirror.messages.collect { message ->
+                _uiState.update { it.copy(toastMessage = message) }
+            }
+        }
+        viewModelScope.launch {
+            settingsPreferences.settings.map { it.spotifyPlaylistAutoSync }.distinctUntilChanged().collect { enabled ->
+                _uiState.update { it.copy(spotifyAutoMirrorEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
             combine(
                 spotifyLikedSongsSync.livePlaylists,
                 spotifyLikedSongsSync.likedCount,
@@ -301,6 +318,7 @@ class PlaylistViewModel @Inject constructor(
                             playlists = protectedPlaylists,
                             linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
                             savedServicesById = reconciled.savedServices,
+                            linkedSpotifyByLocalId = reconciled.linkedSpotifyByLocalId,
                             detailPlaylist = protectedDetail,
                         )
                     }
@@ -394,6 +412,7 @@ class PlaylistViewModel @Inject constructor(
                         spotifyPlaylists = if (reconciled.spotifyPlaylists.isNotEmpty()) reconciled.spotifyPlaylists else stateNow.spotifyPlaylists,
                         linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
                         savedServicesById = reconciled.savedServices,
+                        linkedSpotifyByLocalId = reconciled.linkedSpotifyByLocalId,
                         detailPlaylist = updatedDetail,
                     )
                 }
@@ -560,6 +579,7 @@ class PlaylistViewModel @Inject constructor(
                         playlists = if (canMergeWithLocal) reconciled.playlists else stateNow.playlists,
                         linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
                         savedServicesById = reconciled.savedServices,
+                        linkedSpotifyByLocalId = reconciled.linkedSpotifyByLocalId,
                         isSpotifyLoading = false,
                         toastMessage = if (raw.isEmpty() && likedCount == null && previous.none { pl -> pl.id != "liked" }) {
                             "Couldn't load Spotify playlists. Reconnect Spotify and try again."
@@ -638,6 +658,7 @@ class PlaylistViewModel @Inject constructor(
                     spotifyPlaylists = if (reconciled.spotifyPlaylists.isNotEmpty()) reconciled.spotifyPlaylists else current.spotifyPlaylists,
                     linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
                     savedServicesById = reconciled.savedServices,
+                    linkedSpotifyByLocalId = reconciled.linkedSpotifyByLocalId,
                     detailPlaylist = updatedDetail ?: current.detailPlaylist,
                     newestId = newest,
                     expandedIds = if (justGeneratedId != null) setOf(justGeneratedId) else current.expandedIds,
@@ -931,6 +952,7 @@ class PlaylistViewModel @Inject constructor(
                     spotifyPlaylists = if (reconciled.spotifyPlaylists.isNotEmpty()) reconciled.spotifyPlaylists else stateNow.spotifyPlaylists,
                     linkedServicesBySpotifyId = reconciled.spotifyLinkedServices,
                     savedServicesById = reconciled.savedServices,
+                    linkedSpotifyByLocalId = reconciled.linkedSpotifyByLocalId,
                     detailPlaylist = protectedDetail,
                 )
             }
@@ -1584,6 +1606,71 @@ class PlaylistViewModel @Inject constructor(
     }
 
     fun dismissDeleteScrobbleAuthRequired() = _uiState.update { it.copy(deleteScrobbleAuthRequired = false) }
+
+    // ---------------------------------------------------------------------------------
+    // "Sync to Spotify": mirror an Onyx playlist into one of the user's Spotify playlists.
+    // ---------------------------------------------------------------------------------
+
+    fun openSpotifySyncDialog(playlistId: Long) {
+        val state = _uiState.value
+        if (!state.isSpotifySyncEnabled) {
+            _uiState.update { it.copy(toastMessage = "Connect Spotify in Settings to sync playlists to Spotify") }
+            return
+        }
+        val known = state.playlists.firstOrNull { it.id == playlistId }
+            ?: state.detailPlaylist?.takeIf { it.id == playlistId }
+        if (known != null) {
+            loadSpotifyPlaylists()
+            _uiState.update { it.copy(spotifySyncTarget = known) }
+            return
+        }
+        // A linked playlist is folded into its Spotify card and no longer listed as a
+        // Saved item — load it straight from Room so the dialog still opens from there.
+        viewModelScope.launch {
+            val loaded = runCatching { playlistRepository.getById(playlistId) }.getOrNull() ?: return@launch
+            loadSpotifyPlaylists()
+            _uiState.update { it.copy(spotifySyncTarget = loaded) }
+        }
+    }
+
+    fun dismissSpotifySyncDialog() = _uiState.update { it.copy(spotifySyncTarget = null, spotifyMirrorBusy = false) }
+
+    fun linkSpotifyPlaylist(playlistId: Long, spotifyPlaylistId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(spotifyMirrorBusy = true) }
+            val result = runCatching { spotifyPlaylistMirror.linkAndSync(playlistId, spotifyPlaylistId) }.getOrNull()
+            _uiState.update {
+                it.copy(
+                    spotifyMirrorBusy = false,
+                    toastMessage = result?.message?.takeIf { msg -> msg.isNotBlank() } ?: it.toastMessage,
+                )
+            }
+        }
+    }
+
+    fun syncSpotifyPlaylistNow(playlistId: Long) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(spotifyMirrorBusy = true) }
+            val result = runCatching { spotifyPlaylistMirror.syncNow(playlistId) }.getOrNull()
+            _uiState.update {
+                it.copy(
+                    spotifyMirrorBusy = false,
+                    toastMessage = result?.message?.takeIf { msg -> msg.isNotBlank() } ?: it.toastMessage,
+                )
+            }
+        }
+    }
+
+    fun unlinkSpotifyPlaylist(playlistId: Long) {
+        spotifyPlaylistMirror.unlink(playlistId)
+        _uiState.update { it.copy(toastMessage = "Stopped syncing with Spotify", spotifySyncTarget = null) }
+    }
+
+    fun setSpotifyPlaylistAutoSync(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsPreferences.setSpotifyPlaylistAutoSync(enabled)
+        }
+    }
 
     fun refreshArtwork(name: String, artist: String) {
         viewModelScope.launch {
