@@ -79,9 +79,9 @@ jobs:
         with:
           name: onyx-desktop-${{ matrix.platform }}
           path: |
-            desktop/src-tauri/target/**/bundle/**/*.exe
-            desktop/src-tauri/target/**/bundle/**/*.msi
-            desktop/src-tauri/target/**/bundle/**/*.dmg
-            desktop/src-tauri/target/**/bundle/**/*.AppImage
+            desktop/target/**/bundle/**/*.exe
+            desktop/target/**/bundle/**/*.msi
+            desktop/target/**/bundle/**/*.dmg
+            desktop/target/**/bundle/**/*.AppImage
           if-no-files-found: error
           compression-level: 0
