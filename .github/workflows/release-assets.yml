@@ -39,6 +39,12 @@ jobs:
             output: release/app-release.apk
             package: com.tencent.qqmusic
             min_sdk: '29'
+          - variant: quest3
+            task: assembleRelease
+            arguments: '-PtargetAbis=arm64-v8a'
+            output: release/app-release.apk
+            package: com.leothefleo49.onyxmusic
+            min_sdk: '29'
     env:
       SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
       ADDON_CLIENT_SECRET: ${{ secrets.ADDON_CLIENT_SECRET }}
@@ -91,7 +97,7 @@ jobs:
         if: ${{ always() && matrix.variant == 'universal' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: LastWave-v5.2.1-regression-test-results
+          name: Onyx-Music-regression-test-results
           path: |
             app/build/reports/tests/testDebugUnitTest/
             app/build/test-results/testDebugUnitTest/
@@ -113,7 +119,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p final_apk
-          APK="final_apk/LastWave-v5.2.1-${VARIANT}.apk"
+          VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)
+          CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)
+          test -n "$VERSION"
+          test -n "$CODE"
+          APK="final_apk/Onyx-Music-${VERSION}-${VARIANT}.apk"
           cp "app/build/outputs/apk/${APK_OUTPUT}" "$APK"
           SDKROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           BUILD_TOOLS=$(find "$SDKROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
@@ -123,20 +133,20 @@ jobs:
           test -x "$AAPT"
           "$APKSIGNER" verify --print-certs "$APK" > signer.txt
           CERT_SHA=$(sed -n 's/.*certificate SHA-256 digest: //p' signer.txt | head -n1 | tr 'A-F' 'a-f')
-          EXPECTED_CERT_SHA256="${EXPECTED_CERT_SHA256:-ed79fe6fd316b592eed4aab8831ea83f8cd0923e6e5b08d1e6a7ac7fd20951d0}"
+          EXPECTED_CERT_SHA256="${EXPECTED_CERT_SHA256:-672f0695683bc0ce9c2acc37342202929996cd71af4c5c3016c24a7b4bd66819}"
           EXPECTED_CERT_SHA256=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr 'A-F' 'a-f')
           case "$CERT_SHA" in
             "${EXPECTED_CERT_SHA256}") echo "Release signer verified: $CERT_SHA" ;;
             *) echo "::error::Unexpected signing certificate for $APK"; exit 1 ;;
           esac
           "$AAPT" dump badging "$APK" > badging.txt
-          grep -F "package: name='${EXPECTED_PACKAGE}' versionCode='33' versionName='5.2.1'" badging.txt
+          grep -F "package: name='${EXPECTED_PACKAGE}' versionCode='${CODE}' versionName='${VERSION}'" badging.txt
           grep -Fx "sdkVersion:'${EXPECTED_MIN_SDK}'" badging.txt
 
       - name: Upload verified APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: LastWave-v5.2.1-${{ matrix.variant }}-verified
+          name: Onyx-Music-${{ matrix.variant }}-verified
           path: final_apk/*.apk
           if-no-files-found: error
           compression-level: 0
@@ -146,10 +156,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Download four verified APKs
+      - name: Download verified APKs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: LastWave-v5.2.1-*-verified
+          pattern: Onyx-Music-*-verified
           merge-multiple: true
           path: final_apk
 
@@ -157,7 +167,7 @@ jobs:
         working-directory: final_apk
         run: |
           set -euo pipefail
-          test "$(find . -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          test "$(find . -maxdepth 1 -name '*.apk' | wc -l)" -eq 5
           sha256sum *.apk > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           ls -lh
@@ -165,7 +175,7 @@ jobs:
       - name: Upload complete release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: LastWave-v5.2.1-release-assets
+          name: Onyx-Music-release-assets
           path: final_apk/*
           if-no-files-found: error
           compression-level: 0

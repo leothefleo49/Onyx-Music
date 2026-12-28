@@ -158,7 +158,7 @@ jobs:
             echo "::error::apksigner not found under $SDKROOT — refusing to publish unverified APKs"
             exit 1
           fi
-          EXPECTED_CERT_SHA256="${EXPECTED_CERT_SHA256:-ed79fe6f}"
+          EXPECTED_CERT_SHA256="${EXPECTED_CERT_SHA256:-672f0695683bc0ce9c2acc37342202929996cd71af4c5c3016c24a7b4bd66819}"
           for apk in final_apk/*.apk; do
             echo "Verifying $apk ..."
             "$APKSIGNER" verify --print-certs "$apk" > /dev/null || { echo "::error::APK failed signature verification: $apk"; exit 1; }
