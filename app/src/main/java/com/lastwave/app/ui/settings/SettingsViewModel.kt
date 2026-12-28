@@ -950,6 +950,15 @@ class SettingsViewModel @Inject constructor(
     fun setLyricsRotatingBackgroundEnabled(enabled: Boolean) = launchSettingsAction("update lyrics rotating background") {
         settingsPreferences.setLyricsRotatingBackgroundEnabled(enabled)
     }
+    fun setPlayerBackdropStyle(style: String) = launchSettingsAction("update player backdrop") {
+        settingsPreferences.setPlayerBackdropStyle(style)
+    }
+
+    fun setFlowResponse(sensitivity: Float, bass: Float, mids: Float, treble: Float) =
+        launchSettingsAction("update color flow response") {
+            settingsPreferences.setFlowResponse(sensitivity, bass, mids, treble)
+        }
+
     fun setFluidBeatSyncEnabled(enabled: Boolean) = launchSettingsAction("update fluid beat sync") {
         settingsPreferences.setFluidBeatSyncEnabled(enabled)
     }

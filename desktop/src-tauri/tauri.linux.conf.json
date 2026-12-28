@@ -1,6 +1,10 @@
 {
   "bundle": {
     "targets": ["deb", "rpm"],
+    "resources": {
+      "assets/po_token.html": "assets/po_token.html",
+      "resources/onyx-hub": "onyx-hub"
+    },
     "linux": {
       "deb": {
         "depends": ["libmpv2 | libmpv1"]

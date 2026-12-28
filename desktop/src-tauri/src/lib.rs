@@ -31,15 +31,16 @@ fn ensure_onyx_hub(app: &tauri::AppHandle) {
     if TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok() {
         return;
     }
+    let hub_name = if cfg!(windows) { "onyx-hub.exe" } else { "onyx-hub" };
     let resource = app
         .path()
         .resource_dir()
         .ok()
-        .map(|dir| dir.join("onyx-hub.exe"))
+        .map(|dir| dir.join(hub_name))
         .filter(|path| path.is_file());
     let development = std::env::current_dir()
         .ok()
-        .map(|dir| dir.join("resources").join("onyx-hub.exe"))
+        .map(|dir| dir.join("resources").join(hub_name))
         .filter(|path| path.is_file());
     let Some(exe) = resource.or(development) else {
         DiagnosticsLog::detail("Onyx Hub binary not found; sync will wait for the Hub to be installed");

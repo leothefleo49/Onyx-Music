@@ -374,7 +374,7 @@ class JamPlaybackSync @Inject constructor(
                 val targetPos = (event.positionMs + latency).coerceAtLeast(0L)
 
                 val localCurrent = musicPlayer.state.value.current
-                if (localCurrent == null && session.currentTrack != null) {
+                if (session.currentTrack != null && !isSameTrack(localCurrent, session.currentTrack)) {
                     applyTrackChange(session.currentTrack, targetPos, isPlaying = true)
                 } else {
                     quietUntilMs = SystemClock.elapsedRealtime() + 800L
@@ -413,7 +413,7 @@ class JamPlaybackSync @Inject constructor(
                     val latency = if (event.playback.serverTimeMs > 0 && now > event.playback.serverTimeMs) {
                         (now - event.playback.serverTimeMs).coerceAtMost(MAX_LATENCY_COMPENSATION_MS)
                     } else 0L
-                    val targetPos = (event.playback.positionMs + latency).coerceAtLeast(0L)
+                    val targetPos = (event.playback.positionMs + if (event.playback.isPlaying) latency else 0L).coerceAtLeast(0L)
                     applyTrackChange(remoteTrack, targetPos, event.playback.isPlaying)
                 }
             }
@@ -472,7 +472,14 @@ class JamPlaybackSync @Inject constructor(
 
     private fun isSameTrack(local: PlayableTrack?, remote: TrackInfoPayload): Boolean {
         if (local == null) return false
-        if (local.videoId != null && remote.id.isNotBlank() && local.videoId == remote.id) return true
+        // Distinct video IDs can be different edits with identical metadata.
+        if (!local.videoId.isNullOrBlank() && remote.id.matches(YOUTUBE_ID_REGEX)) {
+            return local.videoId == remote.id
+        }
+        val remoteDuration = remote.durationMs ?: 0L
+        val localDuration = local.durationMs ?: 0L
+        if (localDuration > 5000 && remoteDuration > 5000 &&
+            abs(localDuration - remoteDuration) > maxOf(2500L, remoteDuration / 40)) return false
         if (local.title.equals(remote.title, ignoreCase = true)) {
             if (local.artist.isBlank() || remote.artist.isBlank()) return true
             if (local.artist.equals(remote.artist, ignoreCase = true)) return true

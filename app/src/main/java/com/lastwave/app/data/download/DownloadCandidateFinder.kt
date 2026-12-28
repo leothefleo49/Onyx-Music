@@ -9,6 +9,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -37,6 +39,7 @@ internal object DownloadSearchCache {
     }
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<List<YouTubeMusicTrack>>>()
     private val paceLock = Mutex()
+    private val networkSlots = Semaphore(3)
     @Volatile private var lastNetworkAtMs = 0L
 
     fun cached(key: String, nowMs: Long = System.currentTimeMillis()): List<YouTubeMusicTrack>? =
@@ -63,16 +66,24 @@ internal object DownloadSearchCache {
         cached(key)?.let { return it }
         val mine = CompletableDeferred<List<YouTubeMusicTrack>>()
         val existing = inFlight.putIfAbsent(key, mine)
-        if (existing != null) return existing.await()
+        if (existing != null) {
+            return try {
+                existing.await()
+            } catch (e: CancellationException) {
+                // A different caller may have cancelled the shared request.
+                currentCoroutineContext().ensureActive()
+                inFlight.remove(key, existing)
+                search(key, loader)
+            }
+        }
         try {
-            val results = paceLock.withLock {
-                val wait = MIN_INTERVAL_MS - (System.currentTimeMillis() - lastNetworkAtMs)
-                if (wait > 0L) delay(wait)
-                try {
-                    loader()
-                } finally {
+            val results = networkSlots.withPermit {
+                paceLock.withLock {
+                    val wait = MIN_INTERVAL_MS - (System.currentTimeMillis() - lastNetworkAtMs)
+                    if (wait > 0L) delay(wait)
                     lastNetworkAtMs = System.currentTimeMillis()
                 }
+                loader()
             }
             put(key, results)
             mine.complete(results)

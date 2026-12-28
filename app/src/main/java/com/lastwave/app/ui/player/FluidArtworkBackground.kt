@@ -395,7 +395,7 @@ fun FluidArtworkBackground(
 
     LaunchedEffect(artworkUrl, agslRenderer == null) {
         val url = artworkUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        val bitmap = loadTexture(context, url, preBlur = (agslRenderer == null)) ?: return@LaunchedEffect
+        val bitmap = loadTexture(context, url, preBlur = (agslRenderer == null || !com.lastwave.app.ui.common.hwuiBlurSafe)) ?: return@LaunchedEffect
         val showing = current
         current = bitmap
         if (showing != null && showing !== bitmap) {
@@ -452,7 +452,7 @@ fun FluidArtworkBackground(
                                 scaleX = w.toFloat() / sw
                                 scaleY = h.toFloat() / sh
                                 transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && com.lastwave.app.ui.common.hwuiBlurSafe) {
                                     // Sigma from the FULL size, then scaled, so the blur matches the old look.
                                     val sigma = fluidBlurSigma(w.toFloat(), h.toFloat(), extraBlur) / FLUID_RENDER_SCALE
                                     if (sigma != cachedSigma || cachedRenderEffect == null) {

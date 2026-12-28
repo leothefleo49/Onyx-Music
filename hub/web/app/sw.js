@@ -1,5 +1,5 @@
 /* Onyx Web service worker: app-shell cache, never caches Hub API or audio blobs. */
-const CACHE = 'onyx-web-v2';
+const CACHE = 'onyx-web-v3';
 const SHELL = [
   '/app/',
   '/app/index.html',
@@ -19,7 +19,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('onyx-web-') && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

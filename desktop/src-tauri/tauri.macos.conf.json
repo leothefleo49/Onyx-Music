@@ -1,8 +1,14 @@
 {
+  "bundle": {
+    "resources": {
+      "assets/po_token.html": "assets/po_token.html",
+      "resources/onyx-hub": "onyx-hub"
+    }
+  },
   "app": {
     "windows": [
       {
-        "title": "LastWave",
+        "title": "Onyx Music",
         "width": 1280,
         "height": 800,
         "minWidth": 600,

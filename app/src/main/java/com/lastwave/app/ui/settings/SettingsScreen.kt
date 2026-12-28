@@ -476,6 +476,7 @@ fun SettingsScreen(
     var showEqSheet by remember { mutableStateOf(false) }
     var showAutoEq by remember { mutableStateOf(false) }
     var showSeekbarStyleDialog by remember { mutableStateOf(false) }
+    var showColorFlowDialog by remember { mutableStateOf(false) }
     var showPreviousNavDialog by remember { mutableStateOf(false) }
     var showExplicitHandlingDialog by remember { mutableStateOf(false) }
     var showAmbienceDialog by remember { mutableStateOf(false) }
@@ -2123,6 +2124,17 @@ fun SettingsScreen(
                                             )
                                         }
                                         add { position ->
+                                            SettingsActionCard(
+                                                icon = Icons.Filled.Waves,
+                                                iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
+                                                iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                title = "Player background",
+                                                subtitle = "Choose a background and tune its beat response",
+                                                onClick = { showColorFlowDialog = true },
+                                                position = position,
+                                            )
+                                        }
+                                        add { position ->
                                             SettingsToggleCard(
                                                 icon = Icons.Filled.PlayCircle,
                                                 iconContainer = MaterialTheme.colorScheme.secondaryContainer,
@@ -3714,6 +3726,16 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showColorFlowDialog) {
+        ColorFlowSettingsDialog(
+            settings = misc,
+            onStyle = viewModel::setPlayerBackdropStyle,
+            onResponse = viewModel::setFlowResponse,
+            onBeatSync = viewModel::setFluidBeatSyncEnabled,
+            onDismiss = { showColorFlowDialog = false },
+        )
     }
 
     // -- Seekbar visual style selector (Default, Wavy, Waveform) --

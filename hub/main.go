@@ -27,7 +27,7 @@ import (
 
 const (
 	appName    = "Onyx Hub"
-	appVersion = "0.2.8"
+	appVersion = "0.2.9"
 )
 
 func main() {

@@ -359,6 +359,11 @@ internal fun FullPlayer(
     rotatingBackgroundEnabled: Boolean = true,
     lyricsRotatingBackgroundEnabled: Boolean = false,
     fluidBeatSyncEnabled: Boolean = false,
+    playerBackdropStyle: String = "color_flow",
+    flowSensitivity: Float = 1f,
+    flowBass: Float = 1f,
+    flowMids: Float = 1f,
+    flowTreble: Float = 1f,
     lyricsOffsetMs: Long = 0L,
     onSetLyricsOffsetMs: ((Long) -> Unit)? = null,
     lyricsFontScale: Float = 1.0f,
@@ -466,7 +471,8 @@ internal fun FullPlayer(
     // landscape layout draws its own full-bleed art pane on the left
     // (LandscapeArtworkPane), so the portrait hero must not paint behind it.
     val fullBleedBlocked = isTabletLandscape
-    val showFullBleed = canvasFullBleedEnabled && !isVideoActive && !fullBleedBlocked
+    val showFullBleed = canvasFullBleedEnabled && !isVideoActive && !fullBleedBlocked &&
+        (playerBackdropStyle == "artwork" || isCanvasActive)
     val showSleeveCanvas = isCanvasActive && !showFullBleed && !isVideoActive
     // activeCanvas is the single gate every render branch below keys off, so it also
     // carries the Animated Album Canvas toggle. The ViewModel nulls canvasState
@@ -763,7 +769,23 @@ internal fun FullPlayer(
             )
             // Kept out of the glass capture: every motion step re-blurred each glass
             // control (~2x frame cost). The fluid is already blurred, so it shows through.
-            FluidArtworkBackground(
+            if (playerBackdropStyle == "color_flow" && rotatingBackgroundEnabled) {
+                ColorFlowBackground(
+                    colors = listOf(ambientColor, ambientCompanion, ambientDeep),
+                    isPlaying = state.isPlaying && currentTab != FullPlayerTab.QUEUE,
+                    beatSync = fluidBeatSyncEnabled,
+                    sensitivity = flowSensitivity,
+                    bass = flowBass,
+                    mids = flowMids,
+                    treble = flowTreble,
+                    extraDim = isLyricsTab,
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        alpha = (1f - lyricsVeil).coerceIn(0f, 1f)
+                    },
+                )
+            } else if (playerBackdropStyle == "plain") {
+                Box(Modifier.fillMaxSize().background(Color.Black))
+            } else FluidArtworkBackground(
                 track = track,
                 // The queue list covers it: motion there redrew a static list at ~13 fps.
                 isPlaying = state.isPlaying && currentTab != FullPlayerTab.QUEUE,
@@ -773,7 +795,8 @@ internal fun FullPlayer(
                 extraBlur = isLyricsTab,
                 rotatingBackgroundEnabled = if (isLyricsTab) showLyricsFluid else rotatingBackgroundEnabled,
                 lyricsRotatingBackgroundEnabled = lyricsRotatingBackgroundEnabled,
-                fluidBeatSyncEnabled = fluidBeatSyncEnabled,
+                // The artwork flow uses the classic renderer; color flow owns beat response.
+                fluidBeatSyncEnabled = false,
                 fallback = {
                     val staticBlurTransform = remember(currentTab) {
                         // Pre-S has no RenderEffect blur, and SDK 36+ skips GPU blur passes on the
@@ -874,7 +897,7 @@ internal fun FullPlayer(
                     )
                 }
                 // Beat sync skips both, as Lyra does: its shader already dims the flow.
-                if (!fluidBeatSyncEnabled) {
+                if (playerBackdropStyle != "plain") {
                     // Contrast scrim gradient (ensures text & controls are clear while preserving vibrant colors).
                     Box(
                         Modifier

@@ -430,3 +430,8 @@ body.in-jam .toast { bottom: calc(28px + env(safe-area-inset-bottom)); }
 .jam-nearby { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
 .jam-nearby .nearby-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); margin-top: 6px; }
 .jam-nearby .nearby-row .track-body { min-width: 0; }
+
+.web-lyrics { overflow-y: auto; max-height: min(50vh, 420px); padding: 8px 16px 18px; }
+.web-lyric-line { display: block; width: 100%; border: 0; background: transparent; color: var(--muted); text-align: left; font: inherit; padding: 8px 0; cursor: pointer; }
+.web-lyric-line.active { color: var(--text); font-weight: 700; }
+.web-lyric-plain { white-space: pre-wrap; color: var(--text); line-height: 1.6; }
